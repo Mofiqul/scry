@@ -6,9 +6,11 @@ pub mod filter;
 pub mod git;
 pub mod repository;
 pub mod status;
+pub mod watcher;
 
 pub use content::{Contents, Side};
 pub use diff::{DisplayRow, FOLD_CONTEXT, FileDiff, Hunk, Row, RowKind, fold_unchanged};
 pub use git::GitError;
 pub use repository::{Head, Repository};
 pub use status::{BranchInfo, Change, Counts, FileStatus, Group, Status};
+pub use watcher::{RepoWatcher, WatchEvent};

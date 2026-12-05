@@ -121,7 +121,14 @@ impl Workspace {
             return;
         }
         self.active = index;
-        self.projects[index].update(cx, |project, _| project.has_unseen_activity = false);
+        for (i, project) in self.projects.iter().enumerate() {
+            project.update(cx, |project, _| {
+                project.is_active = i == index;
+                if project.is_active {
+                    project.has_unseen_activity = false;
+                }
+            });
+        }
         cx.notify();
     }
 
@@ -132,6 +139,9 @@ impl Workspace {
         self.projects.remove(index);
         if self.active > index || self.active >= self.projects.len() {
             self.active = self.active.saturating_sub(1);
+        }
+        if !self.projects.is_empty() {
+            self.activate(self.active, cx);
         }
         cx.notify();
     }

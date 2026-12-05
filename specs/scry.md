@@ -60,8 +60,9 @@ using your preferred editor with a single click.
     (files | diff | agent) and status bar
   - Diff view: custom GPUI element drawing only visible rows (virtualized list)
 - Git: `git` CLI (`status --porcelain=v2 -z`, `show`, `rev-parse`)
-- File watching: `notify` + `notify-debouncer-full` (~100 ms) on the worktree and `.git`;
-  ignored paths filtered with the `ignore` crate
+- File watching: `notify` + `notify-debouncer-full` (~100 ms, no file-id cache) on the worktree
+  and the git directory; gitignored paths filtered with one `git check-ignore --stdin` per batch;
+  in the git directory only the index, HEAD, refs and merge/rebase state count
 - Diff: `imara-diff` (line, histogram), `similar` (word-level within changed line pairs)
 - Syntax highlighting: tree-sitter + `tree-sitter-highlight`, bundled grammars
 - Terminal: libghostty-vt (Ghostty's terminal core, MIT, stable 1.0 C ABI)

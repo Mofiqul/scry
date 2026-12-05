@@ -73,6 +73,22 @@ impl DiffView {
         cx.notify();
     }
 
+    /// Replaces the diff after a live change without moving the view: scroll position, open folds
+    /// and the current change are kept when possible.
+    pub fn update_content(&mut self, content: DiffContent, cx: &mut Context<Self>) {
+        let was_diff = matches!(self.content, DiffContent::Diff(_));
+        self.content = content;
+        self.rebuild();
+        if !was_diff {
+            // e.g. it was "Binary" or loading before: behave like a fresh load.
+            if let Some(&first) = self.change_starts.first() {
+                self.current_change = Some(0);
+                self.scroll.scroll_to_item(first.saturating_sub(FOLD_CONTEXT), ScrollStrategy::Top);
+            }
+        }
+        cx.notify();
+    }
+
     pub fn set_mode(&mut self, mode: DiffMode, cx: &mut Context<Self>) {
         if mode != self.mode {
             self.mode = mode;

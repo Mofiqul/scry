@@ -1,5 +1,7 @@
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fmt;
+use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -41,6 +43,41 @@ pub fn run_bytes(args: &[&str], dir: &Path) -> Result<Vec<u8>, GitError> {
         }));
     }
     Ok(output.stdout)
+}
+
+/// Which of `paths` (repo-relative) git ignores, via `git check-ignore --stdin`.
+/// Tracked files are never reported as ignored, matching what `git status` shows.
+pub fn check_ignore(paths: &[String], dir: &Path) -> Result<HashSet<String>, GitError> {
+    if paths.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let mut child = Command::new("git")
+        .args(["check-ignore", "-z", "--stdin"])
+        .current_dir(dir)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("PATH", search_path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| GitError(format!("could not run git: {e}")))?;
+
+    // Feed stdin from a thread so a large batch can't deadlock against git's stdout.
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    let input: Vec<u8> = paths.iter().flat_map(|p| p.bytes().chain([0])).collect();
+    let writer = std::thread::spawn(move || stdin.write_all(&input));
+    let output = child.wait_with_output().map_err(|e| GitError(format!("git check-ignore failed: {e}")))?;
+    let _ = writer.join();
+
+    // Exit 0: some paths ignored; 1: none ignored; anything else is an error.
+    match output.status.code() {
+        Some(0) | Some(1) => Ok(String::from_utf8_lossy(&output.stdout)
+            .split('\0')
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
+            .collect()),
+        _ => Err(GitError(String::from_utf8_lossy(&output.stderr).trim().to_string())),
+    }
 }
 
 /// Apps launched from Finder get a minimal PATH; append the usual places git lives.

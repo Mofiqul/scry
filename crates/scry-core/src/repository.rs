@@ -84,6 +84,13 @@ impl Repository {
         content::load(&self.root, change)
     }
 
+    /// The repository's git directory (usually `<root>/.git`; elsewhere for worktrees and submodules).
+    pub fn git_dir(&self) -> Result<PathBuf, GitError> {
+        let dir = git::run(&["rev-parse", "--absolute-git-dir"], &self.root)?;
+        let dir = PathBuf::from(dir.trim_end_matches(['\n', '\r']));
+        Ok(dir.canonicalize().unwrap_or(dir))
+    }
+
     /// The checked-out branch, or the short SHA when HEAD is detached.
     /// Works in a fresh repository with no commits (reports the unborn branch).
     pub fn head(&self) -> Result<Head, GitError> {

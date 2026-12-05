@@ -6,4 +6,5 @@ edition.workspace = true
 
 [dependencies]
 imara-diff = "0.2.0"
+notify-debouncer-full = "0.8.0"
 similar = "3.2.1"

@@ -7,7 +7,8 @@ use gpui::{
 };
 use std::sync::Arc;
 
-use scry_core::{Change, FileDiff, Head, Repository, Side, Status};
+use futures::StreamExt as _;
+use scry_core::{Change, FileDiff, Head, RepoWatcher, Repository, Side, Status, WatchEvent};
 
 use crate::diff_view::{DiffContent, DiffView};
 use crate::file_list::{FileList, FileListEvent, status_color};
@@ -54,6 +55,14 @@ const STATUS_BAR_HEIGHT: f32 = 24.0;
 const ICON_STRIP_HEIGHT: f32 = 32.0;
 const TITLE_ROW_HEIGHT: f32 = 30.0;
 
+/// The file watcher's state, shown in the status bar.
+#[derive(Clone, Debug, PartialEq)]
+pub enum WatchState {
+    Starting,
+    Live,
+    Error(String),
+}
+
 pub struct Project {
     pub repository: Repository,
     pub head: Option<Head>,
@@ -65,6 +74,9 @@ pub struct Project {
     pub change_count: usize,
     /// The repo changed while this tab was in the background.
     pub has_unseen_activity: bool,
+    /// Whether this project's tab is the one on screen (set by the workspace).
+    pub is_active: bool,
+    pub watch_state: WatchState,
     pub diff_mode: DiffMode,
     pub show_files: bool,
     pub show_agent: bool,
@@ -76,17 +88,24 @@ pub struct Project {
     pub selected: Option<Change>,
     pub diff_view: Entity<DiffView>,
     _diff_task: Option<Task<()>>,
+    /// A refresh is running; another one was requested meanwhile.
+    refreshing: bool,
+    refresh_again: bool,
+    _watcher: Option<RepoWatcher>,
+    _watch_task: Option<Task<()>>,
 }
 
 impl Project {
     pub fn new(repository: Repository, cx: &mut Context<Self>) -> Self {
-        let project = Self {
+        let mut project = Self {
             repository,
             head: None,
             status: None,
             status_error: None,
             change_count: 0,
             has_unseen_activity: false,
+            is_active: false,
+            watch_state: WatchState::Starting,
             diff_mode: DiffMode::SideBySide,
             show_files: true,
             show_agent: true,
@@ -97,6 +116,10 @@ impl Project {
             selected: None,
             diff_view: cx.new(DiffView::new),
             _diff_task: None,
+            refreshing: false,
+            refresh_again: false,
+            _watcher: None,
+            _watch_task: None,
         };
         cx.subscribe(&project.file_list, |this, _, event, cx| match event {
             FileListEvent::SelectionChanged(change) => this.select(change.clone(), cx),
@@ -106,6 +129,7 @@ impl Project {
         .detach();
         // The breadcrumb's "change n of m" follows the diff view.
         cx.observe(&project.diff_view, |_, _, cx| cx.notify()).detach();
+        project.start_watching(cx);
         project.refresh(cx);
         project
     }
@@ -118,9 +142,53 @@ impl Project {
         self.head.as_ref().map(|h| h.display_name().to_string()).unwrap_or_default()
     }
 
-    /// Reloads the branch and `git status` on a background thread.
-    /// (The file watcher will call this on every change in a later milestone.)
-    pub fn refresh(&self, cx: &mut Context<Self>) {
+    /// Starts the file watcher; each relevant change triggers a refresh (spec: update live).
+    fn start_watching(&mut self, cx: &mut Context<Self>) {
+        let (tx, mut rx) = futures::channel::mpsc::unbounded::<WatchEvent>();
+        match RepoWatcher::start(&self.repository, move |event| {
+            let _ = tx.unbounded_send(event);
+        }) {
+            Ok(watcher) => {
+                self._watcher = Some(watcher);
+                self.watch_state = WatchState::Live;
+            }
+            Err(error) => {
+                self.watch_state = WatchState::Error(error.to_string());
+                return;
+            }
+        }
+        self._watch_task = Some(cx.spawn(async move |this, cx| {
+            while let Some(mut event) = rx.next().await {
+                // Collapse a backlog into one refresh, keeping the latest error if any.
+                while let Ok(next) = rx.try_recv() {
+                    if event == WatchEvent::Changed {
+                        event = next;
+                    }
+                }
+                let alive = this
+                    .update(cx, |this, cx| match event {
+                        WatchEvent::Changed => this.refresh(cx),
+                        WatchEvent::Error(message) => {
+                            this.watch_state = WatchState::Error(message);
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// Reloads the branch, `git status` and the selected file's diff on a background thread.
+    /// Requests that arrive while a refresh runs are merged into one follow-up refresh.
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.refreshing {
+            self.refresh_again = true;
+            return;
+        }
+        self.refreshing = true;
         let repository = self.repository.clone();
         cx.spawn(async move |this, cx| {
             let (head, status) = cx
@@ -131,6 +199,11 @@ impl Project {
                 this.head = head;
                 match status {
                     Ok(status) => {
+                        let first_load = this.status.is_none();
+                        let changed = this.status.as_ref() != Some(&status);
+                        if changed && !first_load && !this.is_active {
+                            this.has_unseen_activity = true;
+                        }
                         this.change_count = status.counts().files;
                         this.file_list.update(cx, |list, cx| list.set_status(status.clone(), cx));
                         this.status = Some(status);
@@ -142,6 +215,14 @@ impl Project {
                         this.status_error = Some(message);
                     }
                 }
+                // The selected file may have changed on disk even if its status didn't.
+                if let Some(change) = this.selected.clone() {
+                    this.load_diff(change, true, cx);
+                }
+                this.refreshing = false;
+                if std::mem::take(&mut this.refresh_again) {
+                    this.refresh(cx);
+                }
                 cx.notify();
             })
             .ok();
@@ -152,13 +233,21 @@ impl Project {
     /// A file row was selected: load both sides and diff them in the background.
     fn select(&mut self, change: Option<Change>, cx: &mut Context<Self>) {
         self.selected = change.clone();
-        let Some(change) = change else {
-            self._diff_task = None;
-            self.diff_view.update(cx, |view, cx| view.set_content(DiffContent::Empty, cx));
-            cx.notify();
-            return;
-        };
-        self.diff_view.update(cx, |view, cx| view.set_content(DiffContent::Loading, cx));
+        match change {
+            Some(change) => {
+                self.diff_view.update(cx, |view, cx| view.set_content(DiffContent::Loading, cx));
+                self.load_diff(change, false, cx);
+            }
+            None => {
+                self._diff_task = None;
+                self.diff_view.update(cx, |view, cx| view.set_content(DiffContent::Empty, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Diffs `change` in the background. A live `update` keeps the diff view's scroll position.
+    fn load_diff(&mut self, change: Change, update: bool, cx: &mut Context<Self>) {
         let repository = self.repository.clone();
         self._diff_task = Some(cx.spawn(async move |this, cx| {
             let content = cx
@@ -176,11 +265,16 @@ impl Project {
                 })
                 .await;
             this.update(cx, |this, cx| {
-                this.diff_view.update(cx, |view, cx| view.set_content(content, cx));
+                this.diff_view.update(cx, |view, cx| {
+                    if update {
+                        view.update_content(content, cx)
+                    } else {
+                        view.set_content(content, cx)
+                    }
+                });
             })
             .ok();
         }));
-        cx.notify();
     }
 
     pub fn focus_file_list(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -425,9 +519,18 @@ impl Project {
                     .flex()
                     .items_center()
                     .gap_1()
-                    // The file watcher arrives in a later milestone.
-                    .child(icon(icons::CIRCLE_FILLED, 8.).text_color(theme.disabled))
-                    .child("Not watching"),
+                    .map(|d| match &self.watch_state {
+                        WatchState::Live => d
+                            .child(icon(icons::CIRCLE_FILLED, 8.).text_color(theme.live))
+                            .child("Live"),
+                        WatchState::Starting => d
+                            .child(icon(icons::CIRCLE_FILLED, 8.).text_color(theme.disabled))
+                            .child("Starting…"),
+                        WatchState::Error(message) => d
+                            .text_color(theme.git_deleted)
+                            .child(icon(icons::CIRCLE_FILLED, 8.).text_color(theme.git_deleted))
+                            .child(format!("Not watching: {message}")),
+                    }),
             )
     }
 }

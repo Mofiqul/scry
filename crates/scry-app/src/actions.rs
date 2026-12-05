@@ -33,6 +33,9 @@ actions!(
     [SelectNext, SelectPrevious, SelectFirst, SelectLast, Collapse, Expand, ToggleGroup, OpenSelected, FocusFilter]
 );
 
+// Diff view (key context "DiffView").
+actions!(diff_view, [NextChange, PreviousChange]);
+
 // Filter field (key context "FileFilter").
 actions!(file_filter, [ClearFilter, AcceptFilter]);
 
@@ -77,6 +80,13 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("o", OpenSelected, Some("FileList")),
         KeyBinding::new("/", FocusFilter, Some("FileList")),
         KeyBinding::new("cmd-f", FocusFilter, None),
+        // Diff: next/previous change (vim's ]c [c, VS Code's F7 / ⇧F7), from anywhere.
+        KeyBinding::new("] c", NextChange, Some("DiffView")),
+        KeyBinding::new("[ c", PreviousChange, Some("DiffView")),
+        KeyBinding::new("] c", NextChange, Some("FileList")),
+        KeyBinding::new("[ c", PreviousChange, Some("FileList")),
+        KeyBinding::new("f7", NextChange, None),
+        KeyBinding::new("shift-f7", PreviousChange, None),
         KeyBinding::new("escape", ClearFilter, Some("FileFilter")),
         KeyBinding::new("enter", AcceptFilter, Some("FileFilter")),
         KeyBinding::new("down", AcceptFilter, Some("FileFilter")),

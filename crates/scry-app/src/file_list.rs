@@ -74,9 +74,16 @@ impl FileList {
     }
 
     pub fn set_status(&mut self, status: Status, cx: &mut Context<Self>) {
+        let first_load = self.status.is_none();
         self.status = Some(status);
         self.error = None;
         self.rebuild(cx);
+        // Show a diff straight away: select the first changed file when the project opens.
+        if first_load && self.selected.is_none() {
+            if let Some(first_file) = self.rows.iter().position(|r| matches!(r, Row::File(_))) {
+                self.select(first_file, cx);
+            }
+        }
     }
 
     pub fn set_error(&mut self, error: String, cx: &mut Context<Self>) {
@@ -538,7 +545,14 @@ mod tests {
             .detach();
         });
         list.update(cx, |l, cx| l.set_status(sample(), cx));
+        events.borrow_mut().clear(); // drop the automatic first-file selection
         (list, events)
+    }
+
+    #[gpui::test]
+    fn first_load_selects_the_first_file(cx: &mut TestAppContext) {
+        let (list, _) = setup(cx);
+        list.read_with(cx, |l, _| assert_eq!(rows(l)[l.selected.unwrap()], "lib.rs"));
     }
 
     #[gpui::test]
@@ -555,9 +569,9 @@ mod tests {
     #[gpui::test]
     fn selecting_a_file_emits_it_and_headers_emit_none(cx: &mut TestAppContext) {
         let (list, events) = setup(cx);
-        list.update(cx, |l, cx| l.select(1, cx));
+        list.update(cx, |l, cx| l.select(3, cx));
         list.update(cx, |l, cx| l.select(2, cx));
-        assert_eq!(*events.borrow(), [Some("lib.rs".to_string()), None]);
+        assert_eq!(*events.borrow(), [Some("gone.txt".to_string()), None]);
     }
 
     #[gpui::test]

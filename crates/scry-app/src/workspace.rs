@@ -220,6 +220,12 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_side_by_side))
             .on_action(cx.listener(Self::on_inline))
             .on_action(cx.listener(Self::on_toggle_diff_mode))
+            .on_action(cx.listener(|this, _: &NextChange, _, cx| {
+                this.with_active(cx, |p, cx| p.diff_view.update(cx, |v, cx| v.next_change(cx)))
+            }))
+            .on_action(cx.listener(|this, _: &PreviousChange, _, cx| {
+                this.with_active(cx, |p, cx| p.diff_view.update(cx, |v, cx| v.previous_change(cx)))
+            }))
             .on_action(cx.listener(|this, _: &FocusFilter, window, cx| {
                 if let Some(project) = this.active_project().cloned() {
                     project.update(cx, |p, cx| p.focus_filter(window, cx));

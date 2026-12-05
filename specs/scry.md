@@ -12,6 +12,7 @@ using your preferred editor with a single click.
   Staged / Changes / Merge Changes
 - View inline and side-by-side diffs of the selected file (switchable), with syntax and
   word-level highlights
+- When a project opens, its first changed file is selected so a diff shows right away
 - Update live (within ~200 ms) as files change on disk or in the git index
 - Open the selected file in your editor of choice by click or keybind, at the current line
 - Support tabs: each tab opens one project (git repo)

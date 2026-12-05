@@ -145,6 +145,58 @@ impl FileDiff {
     }
 }
 
+/// A row as displayed: a line, or a fold standing in for a run of hidden unchanged lines
+/// (VS Code's "hide unchanged regions").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DisplayRow {
+    Line(Row),
+    /// `hidden` unchanged rows starting at row index `start` (in the unfolded row list).
+    /// `start` doubles as the fold's id for expanding it.
+    Fold { start: usize, hidden: usize },
+}
+
+/// Unchanged lines kept visible around each change.
+pub const FOLD_CONTEXT: usize = 3;
+/// Shorter unchanged runs aren't worth folding.
+const MIN_FOLDED: usize = 4;
+
+/// Collapses long runs of `Equal` rows, keeping `context` lines next to each change.
+/// Folds whose `start` is in `expanded` stay open. A diff without changes isn't folded.
+pub fn fold_unchanged(rows: Vec<Row>, context: usize, expanded: &std::collections::HashSet<usize>) -> Vec<DisplayRow> {
+    if rows.iter().all(|r| r.kind == RowKind::Equal) {
+        return rows.into_iter().map(DisplayRow::Line).collect();
+    }
+    let len = rows.len();
+    let mut out = Vec::with_capacity(len);
+    let mut rows = rows.into_iter().enumerate().peekable();
+    while let Some((index, row)) = rows.next() {
+        if row.kind != RowKind::Equal {
+            out.push(DisplayRow::Line(row));
+            continue;
+        }
+        // Collect the whole run of unchanged rows.
+        let mut run = vec![row];
+        while let Some((_, next)) = rows.next_if(|(_, r)| r.kind == RowKind::Equal) {
+            run.push(next);
+        }
+        let at_start = index == 0;
+        let at_end = index + run.len() == len;
+        let keep_before = if at_start { 0 } else { context };
+        let keep_after = if at_end { 0 } else { context };
+        let hidden = run.len().saturating_sub(keep_before + keep_after);
+        let fold_start = index + keep_before;
+        if hidden < MIN_FOLDED || expanded.contains(&fold_start) {
+            out.extend(run.into_iter().map(DisplayRow::Line));
+            continue;
+        }
+        let mut run = run.into_iter();
+        out.extend(run.by_ref().take(keep_before).map(DisplayRow::Line));
+        out.push(DisplayRow::Fold { start: fold_start, hidden });
+        out.extend(run.skip(hidden).map(DisplayRow::Line));
+    }
+    out
+}
+
 /// Splits text into lines without endings (`\n` or `\r\n`); a trailing newline adds no empty line.
 fn split_lines(text: &str) -> Vec<String> {
     text.lines().map(str::to_string).collect()
@@ -267,6 +319,54 @@ mod tests {
         let diff = FileDiff::compute("a\r\nb", "a\r\nb\n");
         assert_eq!(diff.old_lines, ["a", "b"]);
         assert_eq!(diff.new_lines, ["a", "b"]);
+    }
+
+    fn numbered(n: usize) -> String {
+        (1..=n).map(|i| format!("line {i}\n")).collect()
+    }
+
+    fn shape(rows: &[DisplayRow]) -> Vec<String> {
+        rows.iter()
+            .map(|r| match r {
+                DisplayRow::Line(row) => format!("{:?}", row.kind),
+                DisplayRow::Fold { start, hidden } => format!("Fold({start},{hidden})"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn folds_long_unchanged_runs_around_a_change() {
+        // 20 lines, line 10 changed: keep 3 lines of context on each side.
+        let old = numbered(20);
+        let new = old.replace("line 10\n", "LINE 10\n");
+        let diff = FileDiff::compute(&old, &new);
+        let rows = fold_unchanged(diff.side_by_side(), FOLD_CONTEXT, &Default::default());
+        assert_eq!(
+            shape(&rows),
+            ["Fold(0,6)", "Equal", "Equal", "Equal", "Modify", "Equal", "Equal", "Equal", "Fold(13,7)"]
+        );
+    }
+
+    #[test]
+    fn expanded_folds_stay_open() {
+        let old = numbered(20);
+        let new = old.replace("line 10\n", "LINE 10\n");
+        let diff = FileDiff::compute(&old, &new);
+        let expanded = [0usize].into_iter().collect();
+        let rows = fold_unchanged(diff.side_by_side(), FOLD_CONTEXT, &expanded);
+        assert_eq!(rows.len(), 9 + 6 - 1, "the first fold is replaced by its 6 lines");
+        assert!(matches!(rows.last(), Some(DisplayRow::Fold { start: 13, hidden: 7 })));
+    }
+
+    #[test]
+    fn short_runs_and_identical_files_are_not_folded() {
+        let diff = FileDiff::compute("a\nb\nc\nd\ne\n", "a\nb\nX\nd\ne\n");
+        let rows = fold_unchanged(diff.side_by_side(), FOLD_CONTEXT, &Default::default());
+        assert!(rows.iter().all(|r| matches!(r, DisplayRow::Line(_))));
+
+        let same = FileDiff::compute(&numbered(50), &numbered(50));
+        let rows = fold_unchanged(same.side_by_side(), FOLD_CONTEXT, &Default::default());
+        assert_eq!(rows.len(), 50);
     }
 
     #[test]

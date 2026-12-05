@@ -8,7 +8,7 @@ pub mod repository;
 pub mod status;
 
 pub use content::{Contents, Side};
-pub use diff::{FileDiff, Hunk, Row, RowKind};
+pub use diff::{DisplayRow, FOLD_CONTEXT, FileDiff, Hunk, Row, RowKind, fold_unchanged};
 pub use git::GitError;
 pub use repository::{Head, Repository};
 pub use status::{BranchInfo, Change, Counts, FileStatus, Group, Status};

@@ -5,8 +5,11 @@ use gpui::{
     AnyElement, Context, Div, Entity, FontWeight, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, Render, Task, Window, div, prelude::*, px,
 };
+use std::sync::Arc;
+
 use scry_core::{Change, FileDiff, Head, Repository, Side, Status};
 
+use crate::diff_view::{DiffContent, DiffView};
 use crate::file_list::{FileList, FileListEvent, status_color};
 use crate::icons::{self, icon};
 use crate::theme::{MONO_FONT, Theme};
@@ -31,15 +34,6 @@ impl DiffMode {
             DiffMode::Inline => DiffMode::SideBySide,
         }
     }
-}
-
-/// What the diff card shows for the selected file until the diff view lands (phase 4).
-#[derive(Clone, Debug)]
-pub enum Summary {
-    Loading,
-    Text { added: usize, removed: usize, hunks: usize },
-    Binary,
-    TooLarge(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,8 +74,8 @@ pub struct Project {
     pub file_list: Entity<FileList>,
     /// The selected file row, if any.
     pub selected: Option<Change>,
-    summary: Option<Summary>,
-    _summary_task: Option<Task<()>>,
+    pub diff_view: Entity<DiffView>,
+    _diff_task: Option<Task<()>>,
 }
 
 impl Project {
@@ -101,8 +95,8 @@ impl Project {
             dragging: None,
             file_list: cx.new(FileList::new),
             selected: None,
-            summary: None,
-            _summary_task: None,
+            diff_view: cx.new(DiffView::new),
+            _diff_task: None,
         };
         cx.subscribe(&project.file_list, |this, _, event, cx| match event {
             FileListEvent::SelectionChanged(change) => this.select(change.clone(), cx),
@@ -110,6 +104,8 @@ impl Project {
             FileListEvent::Open(_) => {}
         })
         .detach();
+        // The breadcrumb's "change n of m" follows the diff view.
+        cx.observe(&project.diff_view, |_, _, cx| cx.notify()).detach();
         project.refresh(cx);
         project
     }
@@ -153,38 +149,37 @@ impl Project {
         .detach();
     }
 
-    /// A file row was selected: load both sides and summarize the diff in the background.
+    /// A file row was selected: load both sides and diff them in the background.
     fn select(&mut self, change: Option<Change>, cx: &mut Context<Self>) {
         self.selected = change.clone();
-        self.summary = change.as_ref().map(|_| Summary::Loading);
-        self._summary_task = change.map(|change| {
-            let repository = self.repository.clone();
-            cx.spawn(async move |this, cx| {
-                let summary = cx
-                    .background_executor()
-                    .spawn(async move {
-                        let contents = repository.contents(&change);
-                        match (&contents.old, &contents.new) {
-                            (Side::TooLarge(n), _) | (_, Side::TooLarge(n)) => Summary::TooLarge(*n),
-                            (Side::Binary, _) | (_, Side::Binary) => Summary::Binary,
-                            _ => {
-                                let diff = FileDiff::compute(
-                                    contents.old.text().unwrap_or(""),
-                                    contents.new.text().unwrap_or(""),
-                                );
-                                let (added, removed) = diff.stats();
-                                Summary::Text { added, removed, hunks: diff.hunks.len() }
-                            }
-                        }
-                    })
-                    .await;
-                this.update(cx, |this, cx| {
-                    this.summary = Some(summary);
-                    cx.notify();
+        let Some(change) = change else {
+            self._diff_task = None;
+            self.diff_view.update(cx, |view, cx| view.set_content(DiffContent::Empty, cx));
+            cx.notify();
+            return;
+        };
+        self.diff_view.update(cx, |view, cx| view.set_content(DiffContent::Loading, cx));
+        let repository = self.repository.clone();
+        self._diff_task = Some(cx.spawn(async move |this, cx| {
+            let content = cx
+                .background_executor()
+                .spawn(async move {
+                    let contents = repository.contents(&change);
+                    match (&contents.old, &contents.new) {
+                        (Side::TooLarge(n), _) | (_, Side::TooLarge(n)) => DiffContent::TooLarge(*n),
+                        (Side::Binary, _) | (_, Side::Binary) => DiffContent::Binary,
+                        _ => DiffContent::Diff(Arc::new(FileDiff::compute(
+                            contents.old.text().unwrap_or(""),
+                            contents.new.text().unwrap_or(""),
+                        ))),
+                    }
                 })
-                .ok();
+                .await;
+            this.update(cx, |this, cx| {
+                this.diff_view.update(cx, |view, cx| view.set_content(content, cx));
             })
-        });
+            .ok();
+        }));
         cx.notify();
     }
 
@@ -198,6 +193,7 @@ impl Project {
 
     pub fn set_diff_mode(&mut self, mode: DiffMode, cx: &mut Context<Self>) {
         self.diff_mode = mode;
+        self.diff_view.update(cx, |view, cx| view.set_mode(mode, cx));
         cx.notify();
     }
 
@@ -261,7 +257,7 @@ impl Render for Project {
                     this.dragging = Some(Divider::Files)
                 })));
         }
-        cards = cards.child(self.render_diff(&theme));
+        cards = cards.child(self.render_diff(&theme, cx));
         if show_agent {
             cards = cards
                 .child(gap_handle("agent-gap", cx.listener(|this, _: &MouseDownEvent, _, _| {
@@ -292,7 +288,8 @@ impl Project {
             .child(self.file_list.clone())
     }
 
-    fn render_diff(&self, theme: &Theme) -> impl IntoElement {
+    fn render_diff(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let position = self.diff_view.read(cx).change_position();
         let breadcrumb = div()
             .flex()
             .flex_none()
@@ -307,23 +304,23 @@ impl Project {
             .child(self.name())
             .children(self.breadcrumb_parts(theme))
             .child(div().flex_1())
-            .child(icon_button(theme, icons::CHEVRON_LEFT, false))
-            .child(icon_button(theme, icons::CHEVRON_RIGHT, false));
-
-        card(theme)
-            .flex_1()
-            .min_w_0()
-            .child(breadcrumb)
+            .when_some(position, |d, (current, total)| {
+                d.child(div().pr_1().child(format!("{current} of {total}")))
+            })
             .child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .items_center()
-                    .justify_center()
-                    .gap_1()
-                    .children(self.render_summary(theme)),
+                    .id("previous-change")
+                    .child(icon_button(theme, icons::CHEVRON_LEFT, position.is_some()))
+                    .on_click(cx.listener(|this, _, _, cx| this.diff_view.update(cx, |v, cx| v.previous_change(cx)))),
             )
+            .child(
+                div()
+                    .id("next-change")
+                    .child(icon_button(theme, icons::CHEVRON_RIGHT, position.is_some()))
+                    .on_click(cx.listener(|this, _, _, cx| this.diff_view.update(cx, |v, cx| v.next_change(cx)))),
+            );
+
+        card(theme).flex_1().min_w_0().child(breadcrumb).child(self.diff_view.clone())
     }
 
     /// `› folder › file` after the repo name.
@@ -342,32 +339,6 @@ impl Project {
             parts.push(div().text_color(color).child(last).into_any_element());
         }
         parts
-    }
-
-    fn render_summary(&self, theme: &Theme) -> Vec<AnyElement> {
-        let line = |text: String, size: f32, color| div().text_size(px(size)).text_color(color).child(text).into_any_element();
-        let (Some(change), Some(summary)) = (&self.selected, &self.summary) else {
-            return vec![
-                line("No file selected".into(), 16., theme.description),
-                line("Select a changed file in Source Control to see its diff.".into(), 12., theme.disabled),
-            ];
-        };
-        let name = change.path.rsplit('/').next().unwrap_or(&change.path).to_string();
-        let detail = match summary {
-            Summary::Loading => line("Loading…".into(), 12., theme.disabled),
-            Summary::Binary => line("Binary file".into(), 12., theme.description),
-            Summary::TooLarge(bytes) => line(format!("Too large to diff ({:.1} MB)", *bytes as f64 / 1_048_576.0), 12., theme.description),
-            Summary::Text { added: 0, removed: 0, .. } => line("No textual changes".into(), 12., theme.description),
-            Summary::Text { added, removed, hunks } => div()
-                .flex()
-                .gap_2()
-                .text_size(px(13.))
-                .child(div().text_color(theme.git_added).child(format!("+{added}")))
-                .child(div().text_color(theme.git_deleted).child(format!("−{removed}")))
-                .child(div().text_color(theme.description).child(format!("in {hunks} {}", if *hunks == 1 { "change" } else { "changes" })))
-                .into_any_element(),
-        };
-        vec![line(name, 16., status_color(theme, change.status)), detail]
     }
 
     fn render_agent(&self, theme: &Theme) -> impl IntoElement {

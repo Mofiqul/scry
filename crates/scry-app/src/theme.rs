@@ -38,6 +38,16 @@ pub struct Theme {
     pub status_bar: Rgba,
     pub status_bar_fg: Rgba,
 
+    /// Diff editor (VS Code diffEditor.* colors): line backgrounds, stronger word highlights.
+    pub diff_inserted_line: Rgba,
+    pub diff_removed_line: Rgba,
+    pub diff_inserted_text: Rgba,
+    pub diff_removed_text: Rgba,
+    pub diff_filler: Rgba,
+    pub diff_fold_bg: Rgba,
+    pub line_number: Rgba,
+    pub code_fg: Rgba,
+
     /// Lists (VS Code list.* colors).
     pub list_hover_bg: Rgba,
     pub list_active_bg: Rgba,
@@ -105,6 +115,15 @@ impl Theme {
             status_bar: rgb(0x181818),
             status_bar_fg: rgb(0xcccccc),
 
+            diff_inserted_line: rgba(0x9bb95524),
+            diff_removed_line: rgba(0xff00001f),
+            diff_inserted_text: rgba(0x9ccc2c4d),
+            diff_removed_text: rgba(0xff000052),
+            diff_filler: rgba(0x8080800d),
+            diff_fold_bg: rgba(0x8080801a),
+            line_number: rgb(0x6e7681),
+            code_fg: rgb(0xcccccc),
+
             list_hover_bg: rgb(0x2a2d2e),
             list_active_bg: rgb(0x04395e),
             list_inactive_bg: rgb(0x37373d),
@@ -156,6 +175,15 @@ impl Theme {
 
             status_bar: rgb(0xf8f8f8),
             status_bar_fg: rgb(0x3b3b3b),
+
+            diff_inserted_line: rgba(0x9bb95533),
+            diff_removed_line: rgba(0xff000026),
+            diff_inserted_text: rgba(0x9ccc2c66),
+            diff_removed_text: rgba(0xff00004d),
+            diff_filler: rgba(0x8080800f),
+            diff_fold_bg: rgba(0x8080801f),
+            line_number: rgb(0x6e7681),
+            code_fg: rgb(0x3b3b3b),
 
             list_hover_bg: rgb(0xf2f2f2),
             list_active_bg: rgb(0xe4e6f1),

@@ -5,7 +5,7 @@ use gpui::{
     AnyElement, Context, Div, FontWeight, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, Render, Window, div, prelude::*, px,
 };
-use scry_core::{Head, Repository};
+use scry_core::{Head, Repository, Status};
 
 use crate::icons::{self, icon};
 use crate::theme::{MONO_FONT, Theme};
@@ -53,7 +53,11 @@ const TITLE_ROW_HEIGHT: f32 = 30.0;
 pub struct Project {
     pub repository: Repository,
     pub head: Option<Head>,
-    /// Number of changed files (filled in by the status milestone).
+    /// Latest `git status`; `None` until the first load finishes.
+    pub status: Option<Status>,
+    /// Why the last status load failed, shown in the status bar.
+    pub status_error: Option<String>,
+    /// Distinct changed files, for the tab badge.
     pub change_count: usize,
     /// The repo changed while this tab was in the background.
     pub has_unseen_activity: bool,
@@ -70,6 +74,8 @@ impl Project {
         let project = Self {
             repository,
             head: None,
+            status: None,
+            status_error: None,
             change_count: 0,
             has_unseen_activity: false,
             diff_mode: DiffMode::SideBySide,
@@ -79,7 +85,7 @@ impl Project {
             agent_width: 400.0,
             dragging: None,
         };
-        project.load_head(cx);
+        project.refresh(cx);
         project
     }
 
@@ -91,16 +97,25 @@ impl Project {
         self.head.as_ref().map(|h| h.display_name().to_string()).unwrap_or_default()
     }
 
-    /// Reads the current branch on a background thread.
-    fn load_head(&self, cx: &mut Context<Self>) {
+    /// Reloads the branch and `git status` on a background thread.
+    /// (The file watcher will call this on every change in a later milestone.)
+    pub fn refresh(&self, cx: &mut Context<Self>) {
         let repository = self.repository.clone();
         cx.spawn(async move |this, cx| {
-            let head = cx
+            let (head, status) = cx
                 .background_executor()
-                .spawn(async move { repository.head().ok() })
+                .spawn(async move { (repository.head().ok(), repository.status()) })
                 .await;
             this.update(cx, |this, cx| {
                 this.head = head;
+                match status {
+                    Ok(status) => {
+                        this.change_count = status.counts().files;
+                        this.status = Some(status);
+                        this.status_error = None;
+                    }
+                    Err(error) => this.status_error = Some(error.to_string()),
+                }
                 cx.notify();
             })
             .ok();
@@ -208,7 +223,13 @@ impl Project {
                     .items_center()
                     .justify_center()
                     .text_color(theme.description)
-                    .child("No changes"),
+                    .child(match (&self.status_error, &self.status) {
+                        (Some(error), _) => error.clone(),
+                        (None, None) => "Loading…".to_string(),
+                        (None, Some(_)) if self.change_count == 0 => "No changes".to_string(),
+                        (None, Some(_)) if self.change_count == 1 => "1 changed file".to_string(),
+                        (None, Some(_)) => format!("{} changed files", self.change_count),
+                    }),
             )
             .child(
                 // Filter field (becomes a real input with the file list milestone).
@@ -293,7 +314,12 @@ impl Project {
     }
 
     fn render_status_bar(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        let branch = self.head.as_ref().map(|h| h.display_name().to_string()).unwrap_or_else(|| "…".into());
+        let mut branch = self.head.as_ref().map(|h| h.display_name().to_string()).unwrap_or_else(|| "…".into());
+        let counts = self.status.as_ref().map(|s| s.counts()).unwrap_or_default();
+        // Ahead/behind the upstream, like VS Code's sync indicator.
+        if let Some(info) = self.status.as_ref().map(|s| &s.branch).filter(|b| b.upstream.is_some()) {
+            branch = format!("{branch} ↑{} ↓{}", info.ahead, info.behind);
+        }
         let branch_icon = if matches!(self.head, Some(Head::Detached(_))) { icons::GIT_COMMIT } else { icons::GIT_BRANCH };
         let count = |letter: &str, n: usize, color| {
             div().text_color(if n > 0 { color } else { theme.disabled }).child(format!("{letter} {n}"))
@@ -323,9 +349,10 @@ impl Project {
                 div()
                     .flex()
                     .gap_2()
-                    .child(count("M", 0, theme.git_modified))
-                    .child(count("A", 0, theme.git_added))
-                    .child(count("D", 0, theme.git_deleted)),
+                    .child(count("M", counts.modified, theme.git_modified))
+                    .child(count("A", counts.added, theme.git_added))
+                    .child(count("D", counts.deleted, theme.git_deleted))
+                    .when(counts.conflicted > 0, |d| d.child(count("!", counts.conflicted, theme.git_conflict))),
             )
             .child(div().flex_1())
             .child("No file")

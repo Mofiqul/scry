@@ -1,6 +1,8 @@
 use std::path::{Path, PathBuf};
 
+use crate::content::{self, Contents};
 use crate::git::{self, GitError};
+use crate::status::{self, Change, Status};
 
 /// A git working tree, identified by its top-level folder.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -66,6 +68,20 @@ impl Repository {
             return Err(GitError(format!("{} is not inside a Git working tree", dir.display())));
         }
         Ok(Self::new(top))
+    }
+
+    /// Current status, grouped for the file list. Includes every untracked file (not just folders).
+    pub fn status(&self) -> Result<Status, GitError> {
+        let out = git::run(
+            &["status", "--porcelain=v2", "-z", "--branch", "--untracked-files=all"],
+            &self.root,
+        )?;
+        Ok(status::parse_porcelain_v2(&out))
+    }
+
+    /// The old and new text of a change, ready to diff.
+    pub fn contents(&self, change: &Change) -> Contents {
+        content::load(&self.root, change)
     }
 
     /// The checked-out branch, or the short SHA when HEAD is detached.

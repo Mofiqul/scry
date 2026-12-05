@@ -15,8 +15,13 @@ impl fmt::Display for GitError {
 
 impl std::error::Error for GitError {}
 
-/// Runs `git <args>` in `dir` and returns stdout.
+/// Runs `git <args>` in `dir` and returns stdout as text.
 pub fn run(args: &[&str], dir: &Path) -> Result<String, GitError> {
+    run_bytes(args, dir).map(|out| String::from_utf8_lossy(&out).into_owned())
+}
+
+/// Runs `git <args>` in `dir` and returns raw stdout (for file contents, which may be binary).
+pub fn run_bytes(args: &[&str], dir: &Path) -> Result<Vec<u8>, GitError> {
     let output = Command::new("git")
         .args(args)
         .current_dir(dir)
@@ -35,7 +40,7 @@ pub fn run(args: &[&str], dir: &Path) -> Result<String, GitError> {
             message
         }));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(output.stdout)
 }
 
 /// Apps launched from Finder get a minimal PATH; append the usual places git lives.

@@ -1,14 +1,18 @@
 //! Scry's core: everything that doesn't touch the UI. Unit-tested with `cargo test`.
 
+pub mod config;
 pub mod content;
 pub mod diff;
+pub mod editor;
 pub mod filter;
 pub mod git;
 pub mod repository;
 pub mod status;
 pub mod watcher;
 
+pub use config::Config;
 pub use content::{Contents, Side};
+pub use editor::{Editor, Invocation};
 pub use diff::{DisplayRow, FOLD_CONTEXT, FileDiff, Hunk, Row, RowKind, fold_unchanged};
 pub use git::GitError;
 pub use repository::{Head, Repository};

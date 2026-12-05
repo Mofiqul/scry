@@ -75,6 +75,14 @@ using your preferred editor with a single click.
 - CLI: `clap`; `scry <path>...` opens tabs. Single instance: a second `scry` sends its paths over a
   Unix socket (`~/.config/scry/scry.sock`) to the running app, which opens or focuses the tabs
 - Config and session: TOML (`serde` + `toml`) in `~/.config/scry/` (`config.toml`, `session.toml`)
+  - `config.toml` keys: `editor` (preset: code, cursor, zed, subl, idea, nvim, vim, hx, nano, open,
+    or a template with `{file}` `{line}` `{column}`), `vim_mode`, `agent_command`. Unknown keys and
+    wrong types are reported at startup and the defaults are used
+  - No `editor` set: `$VISUAL`, `$EDITOR`, then the first installed of VS Code, Cursor, Zed, Sublime,
+    then macOS `open`. Commands are split like a shell command but never run through a shell
+  - Terminal editors open in Terminal.app until the agent terminal exists, then in Scry's terminal
+- Open in editor: Enter / `o` / double-click in the file list, ⌘E, Enter / `o` in the diff, the
+  breadcrumb button (at the current change), or double-click a diff line (at that line)
 - Packaging: `cargo-bundle` for the macOS `.app`
 
 ## UI mockup

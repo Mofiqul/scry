@@ -5,6 +5,7 @@ mod diff_view;
 mod file_list;
 mod icons;
 mod project;
+mod settings;
 mod tab_strip;
 mod theme;
 mod workspace;
@@ -18,6 +19,7 @@ use gpui::{
 use scry_core::Repository;
 
 use crate::actions::*;
+use crate::settings::Settings;
 use crate::theme::Theme;
 use crate::workspace::{TITLE_BAR_HEIGHT, Workspace};
 
@@ -33,6 +35,7 @@ fn main() {
 
     Application::new().with_assets(icons::Assets).run(move |cx: &mut App| {
         cx.set_global(Theme::dark_modern());
+        cx.set_global(Settings::load());
         actions::bind_keys(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
         set_menus(cx);
@@ -62,6 +65,10 @@ fn main() {
             .update(cx, |workspace, window, cx| {
                 window.focus(&workspace.focus_handle(cx));
                 workspace.open_paths(&paths, window, cx);
+                if let Some(error) = cx.global::<Settings>().error.clone() {
+                    let detail = format!("{error}\n\nUsing the default settings.");
+                    let _ = window.prompt(gpui::PromptLevel::Warning, "Scry’s config file has a problem", Some(&detail), &["OK"], cx);
+                }
                 if workspace.is_empty() {
                     workspace.prompt_open(window, cx);
                 }
@@ -94,6 +101,8 @@ fn set_menus(cx: &mut App) {
             items: vec![
                 MenuItem::action("New Tab", OpenProject),
                 MenuItem::action("Open Folder…", OpenProject),
+                MenuItem::separator(),
+                MenuItem::action("Open in Editor", OpenInEditor),
                 MenuItem::separator(),
                 MenuItem::action("Close Tab", CloseTab),
             ],

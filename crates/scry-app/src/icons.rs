@@ -46,6 +46,7 @@ icons! {
     ELLIPSIS => "ellipsis",
     FILE => "file",
     GIT_BRANCH => "git-branch",
+    GO_TO_FILE => "go-to-file",
     GIT_COMMIT => "git-commit",
     LAYOUT_SIDEBAR_LEFT => "layout-sidebar-left",
     LAYOUT_SIDEBAR_LEFT_OFF => "layout-sidebar-left-off",

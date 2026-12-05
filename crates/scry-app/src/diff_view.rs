@@ -32,6 +32,13 @@ pub enum DiffContent {
     Diff(Arc<FileDiff>),
 }
 
+/// Double-click on a line: open the file there (1-based line on the new side).
+pub enum DiffViewEvent {
+    OpenAt(usize),
+}
+
+impl gpui::EventEmitter<DiffViewEvent> for DiffView {}
+
 pub struct DiffView {
     content: DiffContent,
     mode: DiffMode,
@@ -99,6 +106,34 @@ impl DiffView {
             }
             cx.notify();
         }
+    }
+
+    pub fn focus(&self, window: &mut Window) {
+        window.focus(&self.focus);
+    }
+
+    pub fn is_focused(&self, window: &Window) -> bool {
+        self.focus.is_focused(window)
+    }
+
+    /// The 1-based new-side line of the current change, for "open in editor".
+    pub fn current_line(&self) -> Option<usize> {
+        let row = *self.change_starts.get(self.current_change?)?;
+        self.new_line_near(row)
+    }
+
+    /// The new-side line at display row `index`; for a deleted line, the next line that exists on
+    /// the new side (or the previous one at the end of the file). 1-based.
+    fn new_line_near(&self, index: usize) -> Option<usize> {
+        let new_line = |r: &DisplayRow| match r {
+            DisplayRow::Line(row) => row.new,
+            DisplayRow::Fold { .. } => None,
+        };
+        self.rows[index..]
+            .iter()
+            .find_map(new_line)
+            .or_else(|| self.rows[..index].iter().rev().find_map(new_line))
+            .map(|n| n + 1)
     }
 
     /// "change 2 of 5" for the breadcrumb.
@@ -230,7 +265,7 @@ impl DiffView {
             }
         };
 
-        match mode {
+        let content = match mode {
             DiffMode::SideBySide => div()
                 .flex()
                 .h(px(ROW_HEIGHT))
@@ -240,7 +275,19 @@ impl DiffView {
                 .child(half(theme, gutter, side(diff, row, Side::New), row.kind, Side::New))
                 .into_any_element(),
             DiffMode::Inline => inline_row(theme, gutter, diff, row),
-        }
+        };
+        // Double-click a line to open the file there.
+        div()
+            .id(("diff-row", index))
+            .child(content)
+            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                if event.click_count() == 2 {
+                    if let Some(line) = this.new_line_near(index) {
+                        cx.emit(DiffViewEvent::OpenAt(line));
+                    }
+                }
+            }))
+            .into_any_element()
     }
 
     /// Change markers along the right edge, positioned like the rows they stand for.

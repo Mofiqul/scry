@@ -8,9 +8,10 @@ use gpui::{
 use std::sync::Arc;
 
 use futures::StreamExt as _;
-use scry_core::{Change, FileDiff, Head, RepoWatcher, Repository, Side, Status, WatchEvent};
+use scry_core::{Change, Editor, FileDiff, FileStatus, Head, RepoWatcher, Repository, Side, Status, WatchEvent};
 
-use crate::diff_view::{DiffContent, DiffView};
+use crate::diff_view::{DiffContent, DiffView, DiffViewEvent};
+use crate::settings::Settings;
 use crate::file_list::{FileList, FileListEvent, status_color};
 use crate::icons::{self, icon};
 use crate::theme::{MONO_FONT, Theme};
@@ -93,6 +94,9 @@ pub struct Project {
     refresh_again: bool,
     _watcher: Option<RepoWatcher>,
     _watch_task: Option<Task<()>>,
+    /// A short message in the status bar (e.g. "Opened in code"), and whether it's an error.
+    message: Option<(String, bool)>,
+    _message_task: Option<Task<()>>,
 }
 
 impl Project {
@@ -120,11 +124,27 @@ impl Project {
             refresh_again: false,
             _watcher: None,
             _watch_task: None,
+            message: None,
+            _message_task: None,
         };
         cx.subscribe(&project.file_list, |this, _, event, cx| match event {
             FileListEvent::SelectionChanged(change) => this.select(change.clone(), cx),
-            // Opening in the editor arrives with the editor milestone.
-            FileListEvent::Open(_) => {}
+            FileListEvent::Open(change) => {
+                // At the current change when it's the file on screen, else the top.
+                let line = (this.selected.as_ref() == Some(change))
+                    .then(|| this.diff_view.read(cx).current_line())
+                    .flatten()
+                    .unwrap_or(1);
+                this.open_in_editor(change.clone(), line, cx);
+            }
+        })
+        .detach();
+        cx.subscribe(&project.diff_view, |this, _, event, cx| match event {
+            DiffViewEvent::OpenAt(line) => {
+                if let Some(change) = this.selected.clone() {
+                    this.open_in_editor(change, *line, cx);
+                }
+            }
         })
         .detach();
         // The breadcrumb's "change n of m" follows the diff view.
@@ -277,6 +297,72 @@ impl Project {
         }));
     }
 
+    /// Opens the selected file in the editor at the current change (⌘E, Enter / o in the diff).
+    pub fn open_selected(&mut self, cx: &mut Context<Self>) {
+        match self.selected.clone() {
+            Some(change) => {
+                let line = self.diff_view.read(cx).current_line().unwrap_or(1);
+                self.open_in_editor(change, line, cx);
+            }
+            None => self.show_message("Select a file to open it".into(), true, cx),
+        }
+    }
+
+    /// Launches the configured editor on a background thread (spec: open in editor at the line).
+    pub fn open_in_editor(&mut self, change: Change, line: usize, cx: &mut Context<Self>) {
+        if change.status == FileStatus::Deleted {
+            self.show_message(format!("{} was deleted; nothing to open", change.path), true, cx);
+            return;
+        }
+        let setting = cx.global::<Settings>().config.editor.clone();
+        let editor = Editor::resolve(setting.as_deref(), |var| std::env::var(var).ok());
+        let root = self.repository.root().to_path_buf();
+        let file = root.join(&change.path);
+        let name = change.path.rsplit('/').next().unwrap_or(&change.path).to_string();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let invocation = editor.invocation(&file, line, 1)?;
+                    invocation.spawn(&root)?;
+                    Ok::<_, String>(invocation.program)
+                })
+                .await;
+            this.update(cx, |this, cx| match result {
+                Ok(program) => {
+                    let program = program.rsplit('/').next().unwrap_or(&program).to_string();
+                    this.show_message(format!("Opened {name}:{line} in {program}"), false, cx)
+                }
+                Err(error) => this.show_message(format!("Couldn't open the editor: {error}"), true, cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Shows `text` in the status bar for a few seconds.
+    pub fn show_message(&mut self, text: String, error: bool, cx: &mut Context<Self>) {
+        self.message = Some((text, error));
+        self._message_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_secs(if error { 8 } else { 3 })).await;
+            this.update(cx, |this, cx| {
+                this.message = None;
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    /// Tab: file list ⇄ diff.
+    pub fn focus_other_pane(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.diff_view.read(cx).is_focused(window) {
+            self.focus_file_list(window, cx);
+        } else {
+            self.diff_view.read(cx).focus(window);
+        }
+    }
+
     pub fn focus_file_list(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.file_list.read(cx).focus_list(window);
     }
@@ -403,6 +489,12 @@ impl Project {
             })
             .child(
                 div()
+                    .id("open-in-editor")
+                    .child(icon_button(theme, icons::GO_TO_FILE, self.selected.is_some()))
+                    .on_click(cx.listener(|this, _, _, cx| this.open_selected(cx))),
+            )
+            .child(
+                div()
                     .id("previous-change")
                     .child(icon_button(theme, icons::CHEVRON_LEFT, position.is_some()))
                     .on_click(cx.listener(|this, _, _, cx| this.diff_view.update(cx, |v, cx| v.previous_change(cx)))),
@@ -500,6 +592,9 @@ impl Project {
                     .when(counts.conflicted > 0, |d| d.child(count("!", counts.conflicted, theme.git_conflict))),
             )
             .child(div().flex_1())
+            .when_some(self.message.clone(), |d, (text, error)| {
+                d.child(div().truncate().text_color(if error { theme.git_deleted } else { theme.foreground }).child(text))
+            })
             .child(self.selected.as_ref().map(|c| c.path.clone()).unwrap_or_else(|| "No file".into()))
             .child(
                 div()

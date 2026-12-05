@@ -24,6 +24,9 @@ actions!(
         ShowSideBySide,
         ShowInline,
         ToggleDiffMode,
+        OpenInEditor,
+        FocusOtherPane,
+        FocusFileList,
     ]
 );
 
@@ -62,6 +65,13 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-alt-b", ToggleAgentPanel, None),
         KeyBinding::new("ctrl-cmd-1", ShowSideBySide, None),
         KeyBinding::new("ctrl-cmd-2", ShowInline, None),
+        KeyBinding::new("cmd-e", OpenInEditor, None),
+        // Tab switches between the file list and the diff; Esc in the diff goes back to the list.
+        KeyBinding::new("tab", FocusOtherPane, Some("FileList")),
+        KeyBinding::new("tab", FocusOtherPane, Some("DiffView")),
+        KeyBinding::new("escape", FocusFileList, Some("DiffView")),
+        KeyBinding::new("enter", OpenInEditor, Some("DiffView")),
+        KeyBinding::new("o", OpenInEditor, Some("DiffView")),
         // File list: arrows plus vim keys.
         KeyBinding::new("down", SelectNext, Some("FileList")),
         KeyBinding::new("j", SelectNext, Some("FileList")),

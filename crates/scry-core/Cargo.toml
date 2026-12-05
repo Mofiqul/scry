@@ -7,4 +7,7 @@ edition.workspace = true
 [dependencies]
 imara-diff = "0.2.0"
 notify-debouncer-full = "0.8.0"
+serde = { version = "1.0.229", features = ["derive"] }
+shlex = "2.0.1"
 similar = "3.2.1"
+toml = "1.2.3"

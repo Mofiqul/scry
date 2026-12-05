@@ -10,7 +10,7 @@ use std::sync::Arc;
 use futures::StreamExt as _;
 use scry_core::{Change, Editor, FileDiff, FileStatus, Head, RepoWatcher, Repository, Side, Status, WatchEvent};
 
-use crate::diff_view::{DiffContent, DiffView, DiffViewEvent};
+use crate::diff_view::{DiffContent, DiffData, DiffView, DiffViewEvent};
 use crate::settings::Settings;
 use crate::file_list::{FileList, FileListEvent, status_color};
 use crate::icons::{self, icon};
@@ -277,10 +277,16 @@ impl Project {
                     match (&contents.old, &contents.new) {
                         (Side::TooLarge(n), _) | (_, Side::TooLarge(n)) => DiffContent::TooLarge(*n),
                         (Side::Binary, _) | (_, Side::Binary) => DiffContent::Binary,
-                        _ => DiffContent::Diff(Arc::new(FileDiff::compute(
-                            contents.old.text().unwrap_or(""),
-                            contents.new.text().unwrap_or(""),
-                        ))),
+                        _ => {
+                            let old = contents.old.text().unwrap_or("");
+                            let new = contents.new.text().unwrap_or("");
+                            let old_path = change.orig_path.as_deref().unwrap_or(&change.path);
+                            DiffContent::Diff(Arc::new(DiffData {
+                                diff: FileDiff::compute(old, new),
+                                old_syntax: scry_core::highlight::highlight(old_path, old),
+                                new_syntax: scry_core::highlight::highlight(&change.path, new),
+                            }))
+                        }
                     }
                 })
                 .await;

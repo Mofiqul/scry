@@ -64,7 +64,10 @@ using your preferred editor with a single click.
   and the git directory; gitignored paths filtered with one `git check-ignore --stdin` per batch;
   in the git directory only the index, HEAD, refs and merge/rebase state count
 - Diff: `imara-diff` (line, histogram), `similar` (word-level within changed line pairs)
-- Syntax highlighting: tree-sitter + `tree-sitter-highlight`, bundled grammars
+- Syntax highlighting: tree-sitter + `tree-sitter-highlight`, whole-file highlighting of both sides
+  (computed in the background with the diff), VS Code Dark+/Light+ token colors. Bundled grammars:
+  Rust, JavaScript/JSX, TypeScript/TSX, Python, Go, JSON, TOML, YAML, Bash, CSS, HTML, C. Other
+  files show uncolored; language injections (e.g. `<script>` in HTML) aren't highlighted yet
 - Terminal: libghostty-vt (Ghostty's terminal core, MIT, stable 1.0 C ABI)
   - Provides VT parsing, screen state, scrollback, and key/mouse encoding (incl. Kitty keyboard protocol)
   - Rust bindings: community crates (safe `libghostty-vt` wrapper, or `ghostty-vt-sys` raw

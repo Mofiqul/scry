@@ -205,6 +205,47 @@ impl Theme {
     }
 }
 
+impl Theme {
+    /// VS Code's Dark+ / Light+ token colors.
+    pub fn token_color(&self, token: scry_core::Token) -> Rgba {
+        use scry_core::Token::*;
+        let hex = if self.is_dark {
+            match token {
+                Keyword | VariableBuiltin | Tag => 0x569cd6,
+                Control => 0xc586c0,
+                String => 0xce9178,
+                Escape => 0xd7ba7d,
+                Comment => 0x6a9955,
+                Function => 0xdcdcaa,
+                Type => 0x4ec9b0,
+                Number => 0xb5cea8,
+                Constant => 0x4fc1ff,
+                Variable | Property | Attribute => 0x9cdcfe,
+                Operator | Punctuation => 0xcccccc,
+                Label => 0xc8c8c8,
+            }
+        } else {
+            match token {
+                Keyword | VariableBuiltin => 0x0000ff,
+                Control => 0xaf00db,
+                String => 0xa31515,
+                Escape => 0xee0000,
+                Comment => 0x008000,
+                Function => 0x795e26,
+                Type => 0x267f99,
+                Number => 0x098658,
+                Constant => 0x0070c1,
+                Variable | Property => 0x001080,
+                Attribute => 0xe50000,
+                Tag => 0x800000,
+                Operator | Punctuation => 0x3b3b3b,
+                Label => 0x000000,
+            }
+        };
+        rgb(hex)
+    }
+}
+
 /// UI and code fonts (spec: system font for UI, monospace for code).
 pub const UI_FONT: &str = ".SystemUIFont";
 pub const MONO_FONT: &str = "Menlo";

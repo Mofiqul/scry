@@ -10,7 +10,7 @@ use gpui::{
     AnyElement, Context, FocusHandle, HighlightStyle, IntoElement, Render, Rgba, ScrollStrategy, SharedString,
     StyledText, UniformListScrollHandle, Window, div, prelude::*, px, relative, uniform_list,
 };
-use scry_core::{DisplayRow, FOLD_CONTEXT, FileDiff, Row, RowKind, fold_unchanged};
+use scry_core::{DisplayRow, FOLD_CONTEXT, FileDiff, LineSpans, Row, RowKind, Token, fold_unchanged};
 
 use crate::icons::{self, icon};
 use crate::project::DiffMode;
@@ -21,6 +21,20 @@ const CODE_SIZE: f32 = 12.0;
 const TAB_WIDTH: usize = 4;
 const RULER_WIDTH: f32 = 10.0;
 
+/// A computed diff plus syntax highlighting for each side (when the language is supported).
+pub struct DiffData {
+    pub diff: FileDiff,
+    pub old_syntax: Option<LineSpans>,
+    pub new_syntax: Option<LineSpans>,
+}
+
+impl std::ops::Deref for DiffData {
+    type Target = FileDiff;
+    fn deref(&self) -> &FileDiff {
+        &self.diff
+    }
+}
+
 /// What the diff card is showing.
 #[derive(Clone)]
 pub enum DiffContent {
@@ -29,7 +43,7 @@ pub enum DiffContent {
     Loading,
     Binary,
     TooLarge(usize),
-    Diff(Arc<FileDiff>),
+    Diff(Arc<DiffData>),
 }
 
 /// Double-click on a line: open the file there (1-based line on the new side).
@@ -241,7 +255,7 @@ impl Render for DiffView {
 }
 
 impl DiffView {
-    fn render_row(&self, index: usize, diff: &FileDiff, mode: DiffMode, gutter: gpui::Pixels, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn render_row(&self, index: usize, diff: &DiffData, mode: DiffMode, gutter: gpui::Pixels, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let row = match &self.rows[index] {
             DisplayRow::Line(row) => row,
             DisplayRow::Fold { start, hidden } => {
@@ -338,14 +352,19 @@ struct LineSide<'a> {
     number: Option<usize>,
     text: Option<&'a str>,
     highlights: &'a [Range<usize>],
+    syntax: &'a [(Range<usize>, Token)],
 }
 
-fn side<'a>(diff: &'a FileDiff, row: &'a Row, which: Side) -> LineSide<'a> {
-    let (number, lines, highlights) = match which {
-        Side::Old => (row.old, &diff.old_lines, &row.old_highlights),
-        Side::New => (row.new, &diff.new_lines, &row.new_highlights),
+fn side<'a>(diff: &'a DiffData, row: &'a Row, which: Side) -> LineSide<'a> {
+    let (number, lines, highlights, syntax) = match which {
+        Side::Old => (row.old, &diff.old_lines, &row.old_highlights, &diff.old_syntax),
+        Side::New => (row.new, &diff.new_lines, &row.new_highlights, &diff.new_syntax),
     };
-    LineSide { number, text: number.map(|n| lines[n].as_str()), highlights }
+    let syntax = match (number, syntax) {
+        (Some(n), Some(lines)) => lines.get(n).map(Vec::as_slice).unwrap_or(&[]),
+        _ => &[],
+    };
+    LineSide { number, text: number.map(|n| lines[n].as_str()), highlights, syntax }
 }
 
 /// One half of a side-by-side row.
@@ -375,10 +394,10 @@ fn half(theme: &Theme, gutter: gpui::Pixels, line: LineSide, kind: RowKind, whic
         .overflow_hidden()
         .when_some(bg, |d, bg| d.bg(bg))
         .child(line_number(theme, gutter, line.number))
-        .child(code(theme, line.text, line.highlights, text_bg))
+        .child(code(theme, &line, text_bg))
 }
 
-fn inline_row(theme: &Theme, gutter: gpui::Pixels, diff: &FileDiff, row: &Row) -> AnyElement {
+fn inline_row(theme: &Theme, gutter: gpui::Pixels, diff: &DiffData, row: &Row) -> AnyElement {
     let (marker, bg, text_bg, line) = match row.kind {
         RowKind::Delete => ("−", Some(theme.diff_removed_line), theme.diff_removed_text, side(diff, row, Side::Old)),
         RowKind::Insert => ("+", Some(theme.diff_inserted_line), theme.diff_inserted_text, side(diff, row, Side::New)),
@@ -393,7 +412,7 @@ fn inline_row(theme: &Theme, gutter: gpui::Pixels, diff: &FileDiff, row: &Row) -
         .child(line_number(theme, gutter, row.old))
         .child(line_number(theme, gutter, row.new))
         .child(div().flex_none().w(px(14.)).text_color(theme.line_number).child(marker))
-        .child(code(theme, line.text, line.highlights, text_bg))
+        .child(code(theme, &line, text_bg))
         .into_any_element()
 }
 
@@ -408,14 +427,20 @@ fn line_number(theme: &Theme, gutter: gpui::Pixels, number: Option<usize>) -> im
         .child(number.map(|n| (n + 1).to_string()).unwrap_or_default())
 }
 
-fn code(theme: &Theme, text: Option<&str>, highlights: &[Range<usize>], highlight_bg: Rgba) -> impl IntoElement {
-    let content: AnyElement = match text {
+/// A line of code: syntax colors plus the stronger word-level diff backgrounds on top.
+fn code(theme: &Theme, line: &LineSide, highlight_bg: Rgba) -> impl IntoElement {
+    let content: AnyElement = match line.text {
         Some(text) => {
-            let (text, highlights) = expand_tabs(text, highlights);
-            let style = HighlightStyle { background_color: Some(highlight_bg.into()), ..Default::default() };
-            StyledText::new(SharedString::from(text))
-                .with_highlights(highlights.into_iter().map(|r| (r, style)))
-                .into_any_element()
+            let syntax_ranges: Vec<Range<usize>> = line.syntax.iter().map(|(r, _)| r.clone()).collect();
+            let (expanded, word_ranges) = expand_tabs(text, line.highlights);
+            let (_, syntax_ranges) = expand_tabs(text, &syntax_ranges);
+            let word_style = HighlightStyle { background_color: Some(highlight_bg.into()), ..Default::default() };
+            let syntax = syntax_ranges.into_iter().zip(line.syntax.iter()).map(|(range, (_, token))| {
+                (range, HighlightStyle { color: Some(theme.token_color(*token).into()), ..Default::default() })
+            });
+            let highlights: Vec<_> =
+                gpui::combine_highlights(syntax, word_ranges.into_iter().map(|r| (r, word_style))).collect();
+            StyledText::new(SharedString::from(expanded)).with_highlights(highlights).into_any_element()
         }
         None => div().into_any_element(),
     };

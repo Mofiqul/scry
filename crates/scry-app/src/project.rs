@@ -2,11 +2,12 @@
 //! Stays alive while its tab is in the background.
 
 use gpui::{
-    AnyElement, Context, Div, FontWeight, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Render, Window, div, prelude::*, px,
+    AnyElement, Context, Div, Entity, FontWeight, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Render, Task, Window, div, prelude::*, px,
 };
-use scry_core::{Head, Repository, Status};
+use scry_core::{Change, FileDiff, Head, Repository, Side, Status};
 
+use crate::file_list::{FileList, FileListEvent, status_color};
 use crate::icons::{self, icon};
 use crate::theme::{MONO_FONT, Theme};
 
@@ -30,6 +31,15 @@ impl DiffMode {
             DiffMode::Inline => DiffMode::SideBySide,
         }
     }
+}
+
+/// What the diff card shows for the selected file until the diff view lands (phase 4).
+#[derive(Clone, Debug)]
+pub enum Summary {
+    Loading,
+    Text { added: usize, removed: usize, hunks: usize },
+    Binary,
+    TooLarge(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,6 +77,11 @@ pub struct Project {
     files_width: f32,
     agent_width: f32,
     dragging: Option<Divider>,
+    pub file_list: Entity<FileList>,
+    /// The selected file row, if any.
+    pub selected: Option<Change>,
+    summary: Option<Summary>,
+    _summary_task: Option<Task<()>>,
 }
 
 impl Project {
@@ -84,7 +99,17 @@ impl Project {
             files_width: 280.0,
             agent_width: 400.0,
             dragging: None,
+            file_list: cx.new(FileList::new),
+            selected: None,
+            summary: None,
+            _summary_task: None,
         };
+        cx.subscribe(&project.file_list, |this, _, event, cx| match event {
+            FileListEvent::SelectionChanged(change) => this.select(change.clone(), cx),
+            // Opening in the editor arrives with the editor milestone.
+            FileListEvent::Open(_) => {}
+        })
+        .detach();
         project.refresh(cx);
         project
     }
@@ -111,16 +136,64 @@ impl Project {
                 match status {
                     Ok(status) => {
                         this.change_count = status.counts().files;
+                        this.file_list.update(cx, |list, cx| list.set_status(status.clone(), cx));
                         this.status = Some(status);
                         this.status_error = None;
                     }
-                    Err(error) => this.status_error = Some(error.to_string()),
+                    Err(error) => {
+                        let message = error.to_string();
+                        this.file_list.update(cx, |list, cx| list.set_error(message.clone(), cx));
+                        this.status_error = Some(message);
+                    }
                 }
                 cx.notify();
             })
             .ok();
         })
         .detach();
+    }
+
+    /// A file row was selected: load both sides and summarize the diff in the background.
+    fn select(&mut self, change: Option<Change>, cx: &mut Context<Self>) {
+        self.selected = change.clone();
+        self.summary = change.as_ref().map(|_| Summary::Loading);
+        self._summary_task = change.map(|change| {
+            let repository = self.repository.clone();
+            cx.spawn(async move |this, cx| {
+                let summary = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let contents = repository.contents(&change);
+                        match (&contents.old, &contents.new) {
+                            (Side::TooLarge(n), _) | (_, Side::TooLarge(n)) => Summary::TooLarge(*n),
+                            (Side::Binary, _) | (_, Side::Binary) => Summary::Binary,
+                            _ => {
+                                let diff = FileDiff::compute(
+                                    contents.old.text().unwrap_or(""),
+                                    contents.new.text().unwrap_or(""),
+                                );
+                                let (added, removed) = diff.stats();
+                                Summary::Text { added, removed, hunks: diff.hunks.len() }
+                            }
+                        }
+                    })
+                    .await;
+                this.update(cx, |this, cx| {
+                    this.summary = Some(summary);
+                    cx.notify();
+                })
+                .ok();
+            })
+        });
+        cx.notify();
+    }
+
+    pub fn focus_file_list(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.file_list.read(cx).focus_list(window);
+    }
+
+    pub fn focus_filter(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.file_list.read(cx).focus_filter(window);
     }
 
     pub fn set_diff_mode(&mut self, mode: DiffMode, cx: &mut Context<Self>) {
@@ -216,37 +289,7 @@ impl Project {
             .flex_none()
             .child(icon_strip(theme, vec![strip_icon(theme, icons::SOURCE_CONTROL, true)]))
             .child(title_row(theme, "Source Control", vec![icon_button(theme, icons::ELLIPSIS, true)]))
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .items_center()
-                    .justify_center()
-                    .text_color(theme.description)
-                    .child(match (&self.status_error, &self.status) {
-                        (Some(error), _) => error.clone(),
-                        (None, None) => "Loading…".to_string(),
-                        (None, Some(_)) if self.change_count == 0 => "No changes".to_string(),
-                        (None, Some(_)) if self.change_count == 1 => "1 changed file".to_string(),
-                        (None, Some(_)) => format!("{} changed files", self.change_count),
-                    }),
-            )
-            .child(
-                // Filter field (becomes a real input with the file list milestone).
-                div().p_2().child(
-                    div()
-                        .h(px(26.))
-                        .px_2()
-                        .flex()
-                        .items_center()
-                        .rounded_md()
-                        .bg(theme.input_bg)
-                        .border_1()
-                        .border_color(theme.input_border)
-                        .text_color(theme.input_placeholder)
-                        .child("Filter (e.g. text, *.rs)"),
-                ),
-            )
+            .child(self.file_list.clone())
     }
 
     fn render_diff(&self, theme: &Theme) -> impl IntoElement {
@@ -262,8 +305,7 @@ impl Project {
             .text_size(px(12.))
             .text_color(theme.description)
             .child(self.name())
-            .child(icon(icons::CHEVRON_RIGHT, 12.).text_color(theme.description))
-            .child("No file selected")
+            .children(self.breadcrumb_parts(theme))
             .child(div().flex_1())
             .child(icon_button(theme, icons::CHEVRON_LEFT, false))
             .child(icon_button(theme, icons::CHEVRON_RIGHT, false));
@@ -280,14 +322,52 @@ impl Project {
                     .items_center()
                     .justify_center()
                     .gap_1()
-                    .child(div().text_size(px(16.)).text_color(theme.description).child("No file selected"))
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(theme.disabled)
-                            .child("Select a changed file in Source Control to see its diff."),
-                    ),
+                    .children(self.render_summary(theme)),
             )
+    }
+
+    /// `› folder › file` after the repo name.
+    fn breadcrumb_parts(&self, theme: &Theme) -> Vec<AnyElement> {
+        let chevron = || icon(icons::CHEVRON_RIGHT, 12.).text_color(theme.description).into_any_element();
+        let Some(change) = &self.selected else {
+            return vec![chevron(), div().child("No file selected").into_any_element()];
+        };
+        let mut parts = Vec::new();
+        for segment in change.path.split('/') {
+            parts.push(chevron());
+            parts.push(div().child(segment.to_string()).into_any_element());
+        }
+        if let Some(last) = parts.pop() {
+            let color = status_color(theme, change.status);
+            parts.push(div().text_color(color).child(last).into_any_element());
+        }
+        parts
+    }
+
+    fn render_summary(&self, theme: &Theme) -> Vec<AnyElement> {
+        let line = |text: String, size: f32, color| div().text_size(px(size)).text_color(color).child(text).into_any_element();
+        let (Some(change), Some(summary)) = (&self.selected, &self.summary) else {
+            return vec![
+                line("No file selected".into(), 16., theme.description),
+                line("Select a changed file in Source Control to see its diff.".into(), 12., theme.disabled),
+            ];
+        };
+        let name = change.path.rsplit('/').next().unwrap_or(&change.path).to_string();
+        let detail = match summary {
+            Summary::Loading => line("Loading…".into(), 12., theme.disabled),
+            Summary::Binary => line("Binary file".into(), 12., theme.description),
+            Summary::TooLarge(bytes) => line(format!("Too large to diff ({:.1} MB)", *bytes as f64 / 1_048_576.0), 12., theme.description),
+            Summary::Text { added: 0, removed: 0, .. } => line("No textual changes".into(), 12., theme.description),
+            Summary::Text { added, removed, hunks } => div()
+                .flex()
+                .gap_2()
+                .text_size(px(13.))
+                .child(div().text_color(theme.git_added).child(format!("+{added}")))
+                .child(div().text_color(theme.git_deleted).child(format!("−{removed}")))
+                .child(div().text_color(theme.description).child(format!("in {hunks} {}", if *hunks == 1 { "change" } else { "changes" })))
+                .into_any_element(),
+        };
+        vec![line(name, 16., status_color(theme, change.status)), detail]
     }
 
     fn render_agent(&self, theme: &Theme) -> impl IntoElement {
@@ -355,7 +435,7 @@ impl Project {
                     .when(counts.conflicted > 0, |d| d.child(count("!", counts.conflicted, theme.git_conflict))),
             )
             .child(div().flex_1())
-            .child("No file")
+            .child(self.selected.as_ref().map(|c| c.path.clone()).unwrap_or_else(|| "No file".into()))
             .child(
                 div()
                     .id("diff-mode")

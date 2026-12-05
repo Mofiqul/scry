@@ -1,0 +1,608 @@
+//! VS Code's Source Control file list (spec: File list): collapsible groups with counts, rows with
+//! icon / name / dimmed folder / colored status letter, keyboard selection (arrows + vim keys),
+//! and the filter field at the bottom.
+
+use std::collections::HashSet;
+
+use gpui::{
+    AnyElement, Context, EventEmitter, FocusHandle, FontWeight, IntoElement, KeyDownEvent, Render, Rgba,
+    ScrollStrategy, UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
+};
+use scry_core::{Change, FileStatus, Group, Status, filter};
+
+use crate::actions::*;
+use crate::icons::{self, icon};
+use crate::theme::Theme;
+
+const ROW_HEIGHT: f32 = 22.0;
+const GROUPS: [Group; 3] = [Group::Merge, Group::Staged, Group::Changes];
+
+/// What the project needs to know about.
+pub enum FileListEvent {
+    /// A file row was selected (`None`: a group header, or nothing).
+    SelectionChanged(Option<Change>),
+    /// Enter / `o` / double-click on a file (opens it in the editor, later milestone).
+    #[allow(dead_code)] // read once open-in-editor lands
+    Open(Change),
+}
+
+#[derive(Clone)]
+enum Row {
+    Header { group: Group, count: usize },
+    File(Change),
+}
+
+impl Row {
+    /// Identity that survives refreshes, so the selection sticks to the same file.
+    fn key(&self) -> (Group, Option<&str>) {
+        match self {
+            Row::Header { group, .. } => (*group, None),
+            Row::File(change) => (change.group, Some(change.path.as_str())),
+        }
+    }
+}
+
+pub struct FileList {
+    status: Option<Status>,
+    error: Option<String>,
+    filter: String,
+    collapsed: HashSet<Group>,
+    rows: Vec<Row>,
+    selected: Option<usize>,
+    selected_key: Option<(Group, Option<String>)>,
+    list_focus: FocusHandle,
+    filter_focus: FocusHandle,
+    scroll: UniformListScrollHandle,
+}
+
+impl EventEmitter<FileListEvent> for FileList {}
+
+impl FileList {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        Self {
+            status: None,
+            error: None,
+            filter: String::new(),
+            collapsed: HashSet::new(),
+            rows: Vec::new(),
+            selected: None,
+            selected_key: None,
+            list_focus: cx.focus_handle(),
+            filter_focus: cx.focus_handle(),
+            scroll: UniformListScrollHandle::new(),
+        }
+    }
+
+    pub fn set_status(&mut self, status: Status, cx: &mut Context<Self>) {
+        self.status = Some(status);
+        self.error = None;
+        self.rebuild(cx);
+    }
+
+    pub fn set_error(&mut self, error: String, cx: &mut Context<Self>) {
+        self.error = Some(error);
+        cx.notify();
+    }
+
+    pub fn focus_list(&self, window: &mut Window) {
+        window.focus(&self.list_focus);
+    }
+
+    pub fn focus_filter(&self, window: &mut Window) {
+        window.focus(&self.filter_focus);
+    }
+
+    /// Recomputes the visible rows from status + filter + collapsed groups, keeping the selection
+    /// on the same file when it's still there.
+    fn rebuild(&mut self, cx: &mut Context<Self>) {
+        let mut rows = Vec::new();
+        if let Some(status) = &self.status {
+            for group in GROUPS {
+                let files: Vec<&Change> =
+                    status.group(group).filter(|c| filter::matches(&c.path, &self.filter)).collect();
+                if files.is_empty() {
+                    continue;
+                }
+                rows.push(Row::Header { group, count: files.len() });
+                if !self.collapsed.contains(&group) {
+                    rows.extend(files.into_iter().cloned().map(Row::File));
+                }
+            }
+        }
+        self.rows = rows;
+
+        let previous = self.selected;
+        self.selected = match &self.selected_key {
+            Some((group, path)) => self
+                .rows
+                .iter()
+                .position(|r| r.key() == (*group, path.as_deref()))
+                // The file went away: stay at the same position, clamped.
+                .or_else(|| previous.map(|i| i.min(self.rows.len().saturating_sub(1))))
+                .filter(|_| !self.rows.is_empty()),
+            None => None,
+        };
+        self.after_selection_change(cx);
+        cx.notify();
+    }
+
+    fn select(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.rows.len() {
+            return;
+        }
+        self.selected = Some(index);
+        self.scroll.scroll_to_item(index, ScrollStrategy::Top);
+        self.after_selection_change(cx);
+        cx.notify();
+    }
+
+    /// Records the selection's identity and tells the project when the selected file changed.
+    fn after_selection_change(&mut self, cx: &mut Context<Self>) {
+        let row = self.selected.and_then(|i| self.rows.get(i));
+        let key = row.map(|r| {
+            let (group, path) = r.key();
+            (group, path.map(str::to_string))
+        });
+        if key != self.selected_key {
+            self.selected_key = key;
+            let change = match row {
+                Some(Row::File(change)) => Some(change.clone()),
+                _ => None,
+            };
+            cx.emit(FileListEvent::SelectionChanged(change));
+        }
+    }
+
+    fn selected_group(&self) -> Option<Group> {
+        self.selected.and_then(|i| self.rows.get(i)).map(|r| r.key().0)
+    }
+
+    fn set_collapsed(&mut self, group: Group, collapsed: bool, cx: &mut Context<Self>) {
+        if collapsed {
+            self.collapsed.insert(group);
+            // Keep the selection on the group's header rather than a hidden file.
+            self.selected_key = Some((group, None));
+        } else {
+            self.collapsed.remove(&group);
+        }
+        self.rebuild(cx);
+    }
+
+    // MARK: Actions
+
+    fn select_next(&mut self, _: &SelectNext, _: &mut Window, cx: &mut Context<Self>) {
+        let next = self.selected.map_or(0, |i| (i + 1).min(self.rows.len().saturating_sub(1)));
+        self.select(next, cx);
+    }
+    fn select_previous(&mut self, _: &SelectPrevious, _: &mut Window, cx: &mut Context<Self>) {
+        let previous = self.selected.map_or(0, |i| i.saturating_sub(1));
+        self.select(previous, cx);
+    }
+    fn select_first(&mut self, _: &SelectFirst, _: &mut Window, cx: &mut Context<Self>) {
+        self.select(0, cx);
+    }
+    fn select_last(&mut self, _: &SelectLast, _: &mut Window, cx: &mut Context<Self>) {
+        self.select(self.rows.len().saturating_sub(1), cx);
+    }
+    fn collapse(&mut self, _: &Collapse, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(group) = self.selected_group() {
+            self.set_collapsed(group, true, cx);
+        }
+    }
+    fn expand(&mut self, _: &Expand, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(group) = self.selected_group() {
+            self.set_collapsed(group, false, cx);
+        }
+    }
+    fn toggle_group(&mut self, _: &ToggleGroup, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(Row::Header { group, .. }) = self.selected.and_then(|i| self.rows.get(i)).cloned() {
+            let collapsed = self.collapsed.contains(&group);
+            self.set_collapsed(group, !collapsed, cx);
+        }
+    }
+    fn open_selected(&mut self, _: &OpenSelected, _: &mut Window, cx: &mut Context<Self>) {
+        match self.selected.and_then(|i| self.rows.get(i)).cloned() {
+            Some(Row::File(change)) => cx.emit(FileListEvent::Open(change)),
+            Some(Row::Header { group, .. }) => {
+                let collapsed = self.collapsed.contains(&group);
+                self.set_collapsed(group, !collapsed, cx);
+            }
+            None => {}
+        }
+    }
+    fn on_focus_filter(&mut self, _: &FocusFilter, window: &mut Window, _: &mut Context<Self>) {
+        self.focus_filter(window);
+    }
+
+    // MARK: Filter field (a minimal single-line input)
+
+    fn set_filter(&mut self, filter: String, cx: &mut Context<Self>) {
+        if filter != self.filter {
+            self.filter = filter;
+            self.rebuild(cx);
+        }
+    }
+
+    fn filter_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let keystroke = &event.keystroke;
+        let modifiers = &keystroke.modifiers;
+        if keystroke.key == "backspace" {
+            let mut filter = self.filter.clone();
+            if modifiers.platform || modifiers.alt {
+                filter.clear(); // ⌘⌫ / ⌥⌫: clear
+            } else {
+                filter.pop();
+            }
+            self.set_filter(filter, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if modifiers.platform || modifiers.control {
+            return; // shortcuts, not text
+        }
+        if let Some(text) = keystroke.key_char.as_deref().filter(|t| !t.chars().any(char::is_control)) {
+            let filter = format!("{}{}", self.filter, text);
+            self.set_filter(filter, cx);
+            cx.stop_propagation();
+        }
+    }
+
+    fn clear_filter(&mut self, _: &ClearFilter, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_filter(String::new(), cx);
+        self.focus_list(window);
+    }
+
+    fn accept_filter(&mut self, _: &AcceptFilter, window: &mut Window, cx: &mut Context<Self>) {
+        // Jump into the list on the first matching file.
+        if let Some(first_file) = self.rows.iter().position(|r| matches!(r, Row::File(_))) {
+            self.select(first_file, cx);
+        }
+        self.focus_list(window);
+    }
+}
+
+impl Render for FileList {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::get(cx).clone();
+        let list_focused = self.list_focus.is_focused(window);
+        let filter_focused = self.filter_focus.is_focused(window);
+
+        let body: AnyElement = if let Some(error) = &self.error {
+            placeholder(&theme, error.clone())
+        } else if self.status.is_none() {
+            placeholder(&theme, "Loading…".into())
+        } else if self.rows.is_empty() {
+            placeholder(&theme, if self.filter.is_empty() { "No changes".into() } else { "No files match the filter".into() })
+        } else {
+            uniform_list(
+                "file-rows",
+                self.rows.len(),
+                cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                    let theme = Theme::get(cx).clone();
+                    range
+                        .map(|index| this.render_row(index, list_focused, &theme, cx))
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .track_scroll(self.scroll.clone())
+            .flex_1()
+            .into_any_element()
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(
+                div()
+                    .id("file-list")
+                    .key_context("FileList")
+                    .track_focus(&self.list_focus)
+                    .on_action(cx.listener(Self::select_next))
+                    .on_action(cx.listener(Self::select_previous))
+                    .on_action(cx.listener(Self::select_first))
+                    .on_action(cx.listener(Self::select_last))
+                    .on_action(cx.listener(Self::collapse))
+                    .on_action(cx.listener(Self::expand))
+                    .on_action(cx.listener(Self::toggle_group))
+                    .on_action(cx.listener(Self::open_selected))
+                    .on_action(cx.listener(Self::on_focus_filter))
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .child(body),
+            )
+            .child(self.render_filter(&theme, filter_focused, cx))
+    }
+}
+
+impl FileList {
+    fn render_row(&self, index: usize, list_focused: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let is_selected = self.selected == Some(index);
+        let row = div()
+            .id(("file-row", index))
+            .flex()
+            .items_center()
+            .h(px(ROW_HEIGHT))
+            .w_full()
+            .pr_3()
+            .gap_1p5()
+            .cursor_pointer()
+            .when(is_selected && list_focused, |d| {
+                d.bg(theme.list_active_bg).border_1().border_color(theme.list_focus_outline)
+            })
+            .when(is_selected && !list_focused, |d| d.bg(theme.list_inactive_bg))
+            .when(!is_selected, |d| d.hover(|s| s.bg(theme.list_hover_bg)));
+
+        match &self.rows[index] {
+            Row::Header { group, count } => {
+                let group = *group;
+                let collapsed = self.collapsed.contains(&group);
+                row.pl_1()
+                    .child(icon(if collapsed { icons::CHEVRON_RIGHT } else { icons::CHEVRON_DOWN }, 16.).text_color(theme.foreground))
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(group_title(group)),
+                    )
+                    .child(
+                        div()
+                            .px_1p5()
+                            .rounded_full()
+                            .text_size(px(11.))
+                            .bg(theme.badge_bg)
+                            .text_color(theme.badge_fg)
+                            .child(count.to_string()),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.focus_list(window);
+                        this.select(index, cx);
+                        let collapsed = this.collapsed.contains(&group);
+                        this.set_collapsed(group, !collapsed, cx);
+                    }))
+                    .into_any_element()
+            }
+            Row::File(change) => {
+                let color = status_color(theme, change.status);
+                let (dir, name) = match change.path.rsplit_once('/') {
+                    Some((dir, name)) => (dir.to_string(), name.to_string()),
+                    None => (String::new(), change.path.clone()),
+                };
+                let deleted = change.status == FileStatus::Deleted;
+                let change_for_open = change.clone();
+                row.pl(px(22.))
+                    .child(icon(icons::FILE, 16.).text_color(theme.description))
+                    .child(div().flex_none().text_color(color).when(deleted, |d| d.line_through()).child(name))
+                    .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(theme.description).child(dir))
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(14.))
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(color)
+                            .child(change.status.letter().to_string()),
+                    )
+                    .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                        this.focus_list(window);
+                        this.select(index, cx);
+                        if event.click_count() == 2 {
+                            cx.emit(FileListEvent::Open(change_for_open.clone()));
+                        }
+                    }))
+                    .into_any_element()
+            }
+        }
+    }
+
+    fn render_filter(&self, theme: &Theme, focused: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let text: AnyElement = if self.filter.is_empty() {
+            div()
+                .flex()
+                .items_center()
+                .when(focused, |d| d.child(caret(theme)))
+                .child(div().text_color(theme.input_placeholder).child("Filter (e.g. text, *.rs)"))
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .items_center()
+                .child(self.filter.clone())
+                .when(focused, |d| d.child(caret(theme)))
+                .into_any_element()
+        };
+
+        div().p_2().child(
+            div()
+                .id("file-filter")
+                .key_context("FileFilter")
+                .track_focus(&self.filter_focus)
+                .on_key_down(cx.listener(Self::filter_key_down))
+                .on_action(cx.listener(Self::clear_filter))
+                .on_action(cx.listener(Self::accept_filter))
+                .on_click(cx.listener(|this, _, window, _| this.focus_filter(window)))
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .h(px(26.))
+                .px_2()
+                .rounded_md()
+                .bg(theme.input_bg)
+                .border_1()
+                .border_color(if focused { theme.focus_border } else { theme.input_border })
+                .cursor_text()
+                .child(icon(icons::SEARCH, 14.).text_color(theme.input_placeholder))
+                .child(div().flex_1().min_w_0().overflow_hidden().child(text))
+                .when(!self.filter.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .id("clear-filter")
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.button_hover_bg))
+                            .child(icon(icons::CLOSE, 14.).text_color(theme.description))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.set_filter(String::new(), cx);
+                                this.focus_filter(window);
+                            })),
+                    )
+                }),
+        )
+    }
+}
+
+fn group_title(group: Group) -> &'static str {
+    match group {
+        Group::Merge => "Merge Changes",
+        Group::Staged => "Staged Changes",
+        Group::Changes => "Changes",
+    }
+}
+
+/// VS Code's git decoration colors.
+pub fn status_color(theme: &Theme, status: FileStatus) -> Rgba {
+    match status {
+        FileStatus::Modified | FileStatus::TypeChanged => theme.git_modified,
+        FileStatus::Added | FileStatus::Untracked | FileStatus::Renamed | FileStatus::Copied => theme.git_added,
+        FileStatus::Deleted => theme.git_deleted,
+        FileStatus::Conflicted => theme.git_conflict,
+    }
+}
+
+fn caret(theme: &Theme) -> impl IntoElement {
+    div().w(px(1.)).h(px(14.)).bg(theme.foreground)
+}
+
+fn placeholder(theme: &Theme, text: String) -> AnyElement {
+    div()
+        .flex()
+        .flex_1()
+        .items_center()
+        .justify_center()
+        .px_4()
+        .text_color(theme.description)
+        .child(text)
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{AppContext as _, TestAppContext};
+    use scry_core::status::parse_porcelain_v2;
+
+    const OID: &str = "1111111111111111111111111111111111111111";
+
+    fn status(entries: &[(&str, &str)]) -> Status {
+        let out: String = entries
+            .iter()
+            .map(|(xy, path)| match *xy {
+                "??" => format!("? {path}\0"),
+                _ => format!("1 {xy} N... 100644 100644 100644 {OID} {OID} {path}\0"),
+            })
+            .collect();
+        parse_porcelain_v2(&out)
+    }
+
+    fn sample() -> Status {
+        status(&[("A.", "lib.rs"), (".M", "src/main.rs"), (".D", "gone.txt"), ("??", "notes.md")])
+    }
+
+    /// Visible rows as strings: "# Group (n)" for headers, paths for files.
+    fn rows(list: &FileList) -> Vec<String> {
+        list.rows
+            .iter()
+            .map(|r| match r {
+                Row::Header { group, count } => format!("# {} ({count})", group_title(*group)),
+                Row::File(c) => c.path.clone(),
+            })
+            .collect()
+    }
+
+    fn setup(cx: &mut TestAppContext) -> (gpui::Entity<FileList>, std::rc::Rc<std::cell::RefCell<Vec<Option<String>>>>) {
+        let list = cx.new(FileList::new);
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let sink = events.clone();
+        cx.update(|cx| {
+            cx.subscribe(&list, move |_, event: &FileListEvent, _| {
+                if let FileListEvent::SelectionChanged(change) = event {
+                    sink.borrow_mut().push(change.as_ref().map(|c| c.path.clone()));
+                }
+            })
+            .detach();
+        });
+        list.update(cx, |l, cx| l.set_status(sample(), cx));
+        (list, events)
+    }
+
+    #[gpui::test]
+    fn groups_files_with_counts(cx: &mut TestAppContext) {
+        let (list, _) = setup(cx);
+        list.read_with(cx, |l, _| {
+            assert_eq!(
+                rows(l),
+                ["# Staged Changes (1)", "lib.rs", "# Changes (3)", "gone.txt", "notes.md", "src/main.rs"]
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn selecting_a_file_emits_it_and_headers_emit_none(cx: &mut TestAppContext) {
+        let (list, events) = setup(cx);
+        list.update(cx, |l, cx| l.select(1, cx));
+        list.update(cx, |l, cx| l.select(2, cx));
+        assert_eq!(*events.borrow(), [Some("lib.rs".to_string()), None]);
+    }
+
+    #[gpui::test]
+    fn selection_follows_the_file_across_refreshes(cx: &mut TestAppContext) {
+        let (list, events) = setup(cx);
+        list.update(cx, |l, cx| l.select(5, cx)); // src/main.rs
+        // A new file appears above it: the selection stays on src/main.rs, no new event.
+        let refreshed = status(&[("A.", "lib.rs"), ("??", "a-new.rs"), (".M", "src/main.rs"), (".D", "gone.txt"), ("??", "notes.md")]);
+        list.update(cx, |l, cx| l.set_status(refreshed, cx));
+        list.read_with(cx, |l, _| assert_eq!(rows(l)[l.selected.unwrap()], "src/main.rs"));
+        assert_eq!(events.borrow().len(), 1);
+    }
+
+    #[gpui::test]
+    fn selection_moves_to_a_neighbour_when_the_file_goes_away(cx: &mut TestAppContext) {
+        let (list, events) = setup(cx);
+        list.update(cx, |l, cx| l.select(4, cx)); // notes.md
+        list.update(cx, |l, cx| l.set_status(status(&[("A.", "lib.rs"), (".M", "src/main.rs"), (".D", "gone.txt")]), cx));
+        list.read_with(cx, |l, _| assert_eq!(rows(l)[l.selected.unwrap()], "src/main.rs"));
+        assert_eq!(events.borrow().last().unwrap().as_deref(), Some("src/main.rs"));
+    }
+
+    #[gpui::test]
+    fn collapsing_hides_files_and_selects_the_header(cx: &mut TestAppContext) {
+        let (list, _) = setup(cx);
+        list.update(cx, |l, cx| {
+            l.select(3, cx); // gone.txt in Changes
+            l.set_collapsed(Group::Changes, true, cx);
+        });
+        list.read_with(cx, |l, _| {
+            assert_eq!(rows(l), ["# Staged Changes (1)", "lib.rs", "# Changes (3)"]);
+            assert_eq!(l.selected, Some(2));
+        });
+        list.update(cx, |l, cx| l.set_collapsed(Group::Changes, false, cx));
+        list.read_with(cx, |l, _| assert_eq!(rows(l).len(), 6));
+    }
+
+    #[gpui::test]
+    fn filter_narrows_groups_and_hides_empty_ones(cx: &mut TestAppContext) {
+        let (list, _) = setup(cx);
+        list.update(cx, |l, cx| l.set_filter("*.md".into(), cx));
+        list.read_with(cx, |l, _| assert_eq!(rows(l), ["# Changes (1)", "notes.md"]));
+        list.update(cx, |l, cx| l.set_filter("nothing-matches".into(), cx));
+        list.read_with(cx, |l, _| assert!(l.rows.is_empty()));
+        list.update(cx, |l, cx| l.set_filter(String::new(), cx));
+        list.read_with(cx, |l, _| assert_eq!(rows(l).len(), 6));
+    }
+}

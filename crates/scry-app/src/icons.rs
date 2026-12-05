@@ -36,6 +36,7 @@ macro_rules! icons {
 
 icons! {
     ADD => "add",
+    CHEVRON_DOWN => "chevron-down",
     CHEVRON_LEFT => "chevron-left",
     CHEVRON_RIGHT => "chevron-right",
     CIRCLE_FILLED => "circle-filled",
@@ -43,6 +44,7 @@ icons! {
     CLOSE => "close",
     DIFF_SINGLE => "diff-single",
     ELLIPSIS => "ellipsis",
+    FILE => "file",
     GIT_BRANCH => "git-branch",
     GIT_COMMIT => "git-commit",
     LAYOUT_SIDEBAR_LEFT => "layout-sidebar-left",
@@ -50,6 +52,7 @@ icons! {
     LAYOUT_SIDEBAR_RIGHT => "layout-sidebar-right",
     LAYOUT_SIDEBAR_RIGHT_OFF => "layout-sidebar-right-off",
     REFRESH => "refresh",
+    SEARCH => "search",
     SOURCE_CONTROL => "source-control",
     SPLIT_HORIZONTAL => "split-horizontal",
     TERMINAL => "terminal",

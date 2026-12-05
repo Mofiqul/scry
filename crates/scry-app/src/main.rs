@@ -1,6 +1,7 @@
 //! Scry: a live Git diff viewer for you and your AI agents (see specs/scry.md).
 
 mod actions;
+mod file_list;
 mod icons;
 mod project;
 mod tab_strip;

@@ -81,6 +81,7 @@ impl Workspace {
         }
         let project = cx.new(|cx| Project::new(repository, cx));
         cx.observe(&project, |_, _, cx| cx.notify()).detach();   // title and tabs follow project state
+        project.update(cx, |p, cx| p.focus_file_list(window, cx));
         self.projects.push(project);
         self.activate(self.projects.len() - 1, cx);
     }
@@ -219,6 +220,11 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_side_by_side))
             .on_action(cx.listener(Self::on_inline))
             .on_action(cx.listener(Self::on_toggle_diff_mode))
+            .on_action(cx.listener(|this, _: &FocusFilter, window, cx| {
+                if let Some(project) = this.active_project().cloned() {
+                    project.update(cx, |p, cx| p.focus_filter(window, cx));
+                }
+            }))
             .flex()
             .flex_col()
             .size_full()

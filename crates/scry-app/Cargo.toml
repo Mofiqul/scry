@@ -12,3 +12,6 @@ path = "src/main.rs"
 scry-core.workspace = true
 gpui.workspace = true
 anyhow = "1"
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }

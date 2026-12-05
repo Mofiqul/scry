@@ -2,6 +2,7 @@
 
 pub mod content;
 pub mod diff;
+pub mod filter;
 pub mod git;
 pub mod repository;
 pub mod status;

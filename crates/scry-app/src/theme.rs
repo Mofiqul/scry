@@ -38,6 +38,12 @@ pub struct Theme {
     pub status_bar: Rgba,
     pub status_bar_fg: Rgba,
 
+    /// Lists (VS Code list.* colors).
+    pub list_hover_bg: Rgba,
+    pub list_active_bg: Rgba,
+    pub list_inactive_bg: Rgba,
+    pub list_focus_outline: Rgba,
+
     /// Floating-panel layout: window background behind the pane cards.
     pub window_bg: Rgba,
     pub card_bg: Rgba,
@@ -99,6 +105,11 @@ impl Theme {
             status_bar: rgb(0x181818),
             status_bar_fg: rgb(0xcccccc),
 
+            list_hover_bg: rgb(0x2a2d2e),
+            list_active_bg: rgb(0x04395e),
+            list_inactive_bg: rgb(0x37373d),
+            list_focus_outline: rgb(0x0078d4),
+
             window_bg: rgb(0x1f1f1f),
             card_bg: rgb(0x181818),
             card_border: rgb(0x2b2b2b),
@@ -145,6 +156,11 @@ impl Theme {
 
             status_bar: rgb(0xf8f8f8),
             status_bar_fg: rgb(0x3b3b3b),
+
+            list_hover_bg: rgb(0xf2f2f2),
+            list_active_bg: rgb(0xe4e6f1),
+            list_inactive_bg: rgb(0xe4e6f1),
+            list_focus_outline: rgb(0x005fb8),
 
             window_bg: rgb(0xeeeeee),
             card_bg: rgb(0xffffff),

@@ -27,6 +27,15 @@ actions!(
     ]
 );
 
+// File list (key context "FileList"; spec: Vim mode › File list).
+actions!(
+    file_list,
+    [SelectNext, SelectPrevious, SelectFirst, SelectLast, Collapse, Expand, ToggleGroup, OpenSelected, FocusFilter]
+);
+
+// Filter field (key context "FileFilter").
+actions!(file_filter, [ClearFilter, AcceptFilter]);
+
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
@@ -50,5 +59,26 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-alt-b", ToggleAgentPanel, None),
         KeyBinding::new("ctrl-cmd-1", ShowSideBySide, None),
         KeyBinding::new("ctrl-cmd-2", ShowInline, None),
+        // File list: arrows plus vim keys.
+        KeyBinding::new("down", SelectNext, Some("FileList")),
+        KeyBinding::new("j", SelectNext, Some("FileList")),
+        KeyBinding::new("up", SelectPrevious, Some("FileList")),
+        KeyBinding::new("k", SelectPrevious, Some("FileList")),
+        KeyBinding::new("g g", SelectFirst, Some("FileList")),
+        KeyBinding::new("home", SelectFirst, Some("FileList")),
+        KeyBinding::new("shift-g", SelectLast, Some("FileList")),
+        KeyBinding::new("end", SelectLast, Some("FileList")),
+        KeyBinding::new("left", Collapse, Some("FileList")),
+        KeyBinding::new("h", Collapse, Some("FileList")),
+        KeyBinding::new("right", Expand, Some("FileList")),
+        KeyBinding::new("l", Expand, Some("FileList")),
+        KeyBinding::new("space", ToggleGroup, Some("FileList")),
+        KeyBinding::new("enter", OpenSelected, Some("FileList")),
+        KeyBinding::new("o", OpenSelected, Some("FileList")),
+        KeyBinding::new("/", FocusFilter, Some("FileList")),
+        KeyBinding::new("cmd-f", FocusFilter, None),
+        KeyBinding::new("escape", ClearFilter, Some("FileFilter")),
+        KeyBinding::new("enter", AcceptFilter, Some("FileFilter")),
+        KeyBinding::new("down", AcceptFilter, Some("FileFilter")),
     ]);
 }

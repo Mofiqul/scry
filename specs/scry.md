@@ -1,0 +1,152 @@
+# Scry
+
+Scry is a lightweight, real-time Git source-control viewer that monitors your repositories for
+live changes made by you or your AI coding agents. It looks like VS Code's Source Control view,
+shows side-by-side and inline diffs outside your editor, and lets you jump straight into any file
+using your preferred editor with a single click.
+
+## Expectations
+
+- Must look like VS Code's Source Control view (see Look and feel), using the UI mockup layout
+- List changed files in a sidebar with git status letter and color, grouped as
+  Staged / Changes / Merge Changes
+- View inline and side-by-side diffs of the selected file (switchable), with syntax and
+  word-level highlights
+- Update live (within ~200 ms) as files change on disk or in the git index
+- Open the selected file in your editor of choice by click or keybind, at the current line
+- Support tabs: each tab opens one project (git repo)
+  - Open via folder picker, drag and drop, or `scry <path>...` from the CLI
+  - `scry <path>` while running adds a tab to the open window (single instance)
+  - Background tabs show when their repo has new changes
+  - Open tabs are restored on relaunch
+- AI agent panel: an embedded terminal on the right of each project tab
+  - Starts in the repo root; run any agent in it (claude, codex, aider, ...)
+  - Each project tab has its own terminal session, kept alive when you switch tabs
+  - Optional startup command per project or globally (e.g. `agent_command = "claude"`)
+  - Full terminal support: colors, mouse, scrollback, copy/paste, resize
+- Vim mode: vim-style keys across the file list and the diff view (the diff stays read-only)
+  - Motions: `hjkl`, `w b e`, `0 ^ $`, `gg G`, `{ }`, `Ctrl-d/u/f/b`, counts (`5j`)
+  - Search: `/ ?`, `n N`, `* #`
+  - Visual: `v V`, `y` copies to the system clipboard
+  - Diff: `]c [c` next/previous change, `zo zc` open/close collapsed regions,
+    `Enter`/`o` open the file at the cursor line in your editor
+  - File list: `j k gg G`, `/` filter, `Tab` switches focus between list and diff
+  - Commands: `:inline`, `:split`, `:q`, `:tabnext`/`:tabprev`, `:{line}`
+  - Mode indicator (NORMAL / VISUAL / SEARCH / COMMAND) in the status bar (see UI mockup)
+  - Vim keys are off in the terminal panel, which gets all keys
+  - Can be switched off in config (`vim_mode = false`) to use plain arrow/mouse navigation
+  - To edit files with vim, set `editor` to nvim and it opens in the built-in terminal
+
+## Constraints
+
+- Native desktop app with a GPU-rendered UI (GPUI: Metal on macOS)
+- No web technology: no webview, Electron, Tauri, HTML/CSS/JS, or Monaco
+- No GPL dependencies (so no code from Zed's `editor`, `vim` or `terminal` crates; GPUI itself is
+  Apache-2.0)
+- Lightweight: small binary, near 0% CPU when idle, fast startup
+- macOS first; keep the code portable so Linux and Windows can follow without a rewrite
+
+## Tech stack
+
+- Language: Rust (stable), Cargo workspace
+  - `crates/scry-core`: no UI (git, status, diff, watching, config, vim engine), unit-tested with `cargo test`
+  - `crates/scry-app`: the GPUI application
+- UI: GPUI, Zed's GPU UI framework (official `gpui` crate from crates.io, Apache-2.0), version pinned.
+  No third-party component kits; Scry draws its own VS Code-style widgets
+  - Window: one window holds many project tabs; transparent titlebar with the traffic lights inside
+    Scry's own title bar (like VS Code's custom title bar on macOS)
+  - Layout: title bar holding the project tabs, then the active tab's three resizable pane cards
+    (files | diff | agent) and status bar
+  - Diff view: custom GPUI element drawing only visible rows (virtualized list)
+- Git: `git` CLI (`status --porcelain=v2 -z`, `show`, `rev-parse`)
+- File watching: `notify` + `notify-debouncer-full` (~100 ms) on the worktree and `.git`;
+  ignored paths filtered with the `ignore` crate
+- Diff: `imara-diff` (line, histogram), `similar` (word-level within changed line pairs)
+- Syntax highlighting: tree-sitter + `tree-sitter-highlight`, bundled grammars
+- Terminal: libghostty-vt (Ghostty's terminal core, MIT, stable 1.0 C ABI)
+  - Provides VT parsing, screen state, scrollback, and key/mouse encoding (incl. Kitty keyboard protocol)
+  - Rust bindings: community crates (safe `libghostty-vt` wrapper, or `ghostty-vt-sys` raw
+    bindings linking the official prebuilt library, so no Zig toolchain is needed); version pinned
+  - PTY: `portable-pty` (MIT, from WezTerm), since libghostty-vt doesn't spawn processes
+  - Our own GPUI terminal element drawing libghostty-vt's render state
+  - Known gaps in libghostty-vt today: Kitty graphics and OSC 52 clipboard; not needed for v1
+- CLI: `clap`; `scry <path>...` opens tabs. Single instance: a second `scry` sends its paths over a
+  Unix socket (`~/.config/scry/scry.sock`) to the running app, which opens or focuses the tabs
+- Config and session: TOML (`serde` + `toml`) in `~/.config/scry/` (`config.toml`, `session.toml`)
+- Packaging: `cargo-bundle` for the macOS `.app`
+
+## UI mockup
+
+```
++--------------------------------------------------------------------------------------------+
+| ● ● ●  ▪ scry  main ×   ▪ api  feat/x ●   +                            [◧] [◫▤] [◨]     |  title bar + tabs
+|  ╭───────────────╮ ╭─────────────────────────────────────────╮ ╭──────────────────────────╮ |
+|  │ [⎇]           │ │ scry › app.rs                   [‹] [›] │ │ [>_]                     │ |  card top rows
+|  │ Source Control⋯│ │                                         │ │ Agent            [↻] [⌫] │ |
+|  │ ▾ Staged    1 │ │  12  let a = 1       │  12  let a = 1     │ │ $ claude                 │ |
+|  │   app.rs    M │ │  13 -let b = 2       │  13 +let b = 3     │ │ > fix the bug            │ |
+|  │ ▾ Changes   3 │ │                                         │ │                          │ |
+|  │ [⌕ Filter   ] │ │                                         │ │                          │ |
+|  ╰───────────────╯ ╰─────────────────────────────────────────╯ ╰──────────────────────────╯ |
+|  NORMAL  ⎇ main ↑2 ↓0  M 3 A 1 D 0              app.rs  Ln 13   Side by Side   ● Live       |  status bar
++--------------------------------------------------------------------------------------------+
+```
+
+## Look and feel (VS Code style)
+
+Each part of the mockup maps to the VS Code element it should feel like:
+
+- **Theme**: VS Code's default "Dark Modern" and "Light Modern" colors, following the OS appearance.
+  UI font: system font (SF Pro on macOS); code font: a monospace font (SF Mono / Menlo by default,
+  configurable). Icons: VS Code's Codicons (CC-BY 4.0), bundled as SVGs (GPUI won't load the Codicons font
+  because it has no `m` glyph)
+- **Window** (like VS Code with floating panels): a thin title bar on top, then the three panes as
+  rounded cards (1-px border, ~8 px radius) separated by small gaps on a slightly different window
+  background, then the status bar. The gaps between cards are the resize handles
+- **Title bar**: traffic lights on the left, then the project tabs, and on the right: toggle file
+  list, Side-by-side / Inline switch, toggle agent panel. Drag empty space to move the window,
+  double-click to zoom
+- **Project tabs** live in the title bar; each tab holds a whole project (all three pane cards and
+  its status bar). Styled like VS Code editor tabs: small
+  colored icon, repo name, dimmed branch, change count. The active tab is darker than the title
+  bar (it has the body's color and flows into it), with rounded top corners and concave rounded
+  bottom corners curving out into the title bar, and a close `×`; others are dimmed and show `×` on hover (or a `●` when their repo changed in the background);
+  "+" opens a project. Drag tabs to reorder
+- **Side cards** start with a small icon strip (like VS Code's activity bar moved into the card),
+  then a title row with actions on the right
+- **File list = VS Code's Source Control view**:
+  - "Source Control" title row with a `⋯` menu; collapsible groups (Staged Changes / Changes /
+    Merge Changes) with count badges
+  - Rows: file icon, file name, dimmed folder path, and the status letter on the right
+    (M, A, D, R, U, C) in VS Code's git decoration colors: modified `#E2C08D`, added/untracked
+    `#73C991`, deleted `#C74E39`, renamed `#73C991`, conflict `#E4676B`, ignored `#8C8C8C`
+  - List / tree view toggle; filter field at the bottom
+- **Diff view = VS Code's diff editor**:
+  - Side-by-side: two panes with line numbers, synced scrolling, filler rows for alignment
+  - Inline: removed lines above added lines
+  - VS Code diff colors: line backgrounds plus stronger word-level highlights; overview ruler with
+    change markers; "⋯ N unchanged lines" for long unchanged stretches
+  - Breadcrumb above the diff (`file › folder`) with ‹ › buttons for previous/next change
+- **AI agent panel = VS Code's secondary side bar** holding a terminal: icon strip (one icon per
+  terminal session), then an "Agent" title row with restart and clear buttons; terminal colors from
+  the theme's terminal palette
+- **Status bar**: VS Code's status bar without a border, on the window background (small
+  Codicons, compact labels)
+
+Status bar, from left to right:
+- Vim mode: NORMAL / VISUAL / SEARCH / COMMAND, colored per mode (hidden when `vim_mode = false`).
+  In COMMAND and SEARCH mode the bar becomes the `:` / `/` input line, like vim's command line
+- Branch with ahead/behind counts against upstream (↑ ahead, ↓ behind); detached HEAD shows the short SHA
+- Change counts by status (M / A / D / U / conflicts), colored with the status colors
+- Selected file path and cursor line (`Ln 13`), plus "n of m" while searching
+- Diff mode: Side-by-side / Inline; clicking it switches between them
+- Watcher state: ● Live (green), Paused, or an error message (e.g. not a git repo, git not found)
+- Clicking the branch or counts focuses the file list; the bar is per project tab
+
+Keys and layout behavior:
+- Tabs: ⌘T / ⌘O open a project in a new tab, ⌘W closes the tab, ⌘1…⌘9 select a tab (⌘9 = last),
+  ⌃Tab / ⌃⇧Tab next/previous
+- Panes: ⌘B toggles the file list, ⌥⌘B toggles the agent panel (VS Code's sidebar shortcuts)
+- ⌘` moves focus to the terminal; Esc or a click returns focus to the file list
+- All three panes can be resized by dragging their dividers; sizes are saved per project
+- Narrow windows: the agent panel collapses first, then the file list

@@ -1,0 +1,7 @@
+[package]
+name = "scry-core"
+description = "Scry's UI-free core: git, status, diff, watching, config, vim engine."
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

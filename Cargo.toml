@@ -1,0 +1,19 @@
+[workspace]
+resolver = "3"
+members = ["crates/scry-core", "crates/scry-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+scry-core = { path = "crates/scry-core" }
+# GPUI is pre-1.0: pin exactly and update deliberately.
+# `runtime_shaders`: compile the Metal shaders at launch instead of at build time, so building
+# doesn't need Xcode's separately-downloaded Metal Toolchain.
+gpui = { version = "=0.2.2", features = ["runtime_shaders"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

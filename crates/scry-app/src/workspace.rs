@@ -1,0 +1,322 @@
+//! The window: title bar with the project tabs, above the active project (spec: Window / Title bar).
+
+use std::path::{Path, PathBuf};
+
+use gpui::{
+    Context, Entity, FocusHandle, Focusable, IntoElement, PathPromptOptions, PromptLevel, Render, Window,
+    div, prelude::*, px,
+};
+use scry_core::Repository;
+
+use crate::actions::*;
+use crate::project::{DiffMode, Project};
+use crate::tab_strip::{TabInfo, TabStrip};
+use crate::icons::{self, icon};
+use crate::theme::{Theme, UI_FONT};
+
+/// Height of the title bar (it holds the project tabs); the traffic lights are centred in it.
+pub const TITLE_BAR_HEIGHT: f32 = 38.0;
+/// Room left of the first tab for the traffic lights.
+const TRAFFIC_LIGHT_SPACE: f32 = 76.0;
+
+pub struct Workspace {
+    projects: Vec<Entity<Project>>,
+    active: usize,
+    tab_strip: Entity<TabStrip>,
+    focus_handle: FocusHandle,
+}
+
+impl Workspace {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        // Follow the OS light/dark appearance.
+        cx.observe_window_appearance(window, |_, window, cx| {
+            cx.set_global(Theme::for_appearance(window.appearance()));
+            cx.notify();
+        })
+        .detach();
+
+        let weak = cx.entity().downgrade();
+        let tab_strip = cx.new(|_| TabStrip::new(weak));
+        // The tab strip redraws whenever the workspace changes (tabs added, closed, activated).
+        cx.observe_self(|this, cx| this.tab_strip.update(cx, |_, cx| cx.notify())).detach();
+
+        Self { projects: Vec::new(), active: 0, tab_strip, focus_handle: cx.focus_handle() }
+    }
+
+    fn active_project(&self) -> Option<&Entity<Project>> {
+        self.projects.get(self.active)
+    }
+
+    /// Tab labels for the tab strip, plus the active index.
+    pub fn tab_infos(&self, cx: &gpui::App) -> (Vec<TabInfo>, usize) {
+        let tabs = self
+            .projects
+            .iter()
+            .map(|p| {
+                let p = p.read(cx);
+                TabInfo {
+                    name: p.name(),
+                    branch: p.branch(),
+                    changes: p.change_count,
+                    activity: p.has_unseen_activity,
+                }
+            })
+            .collect();
+        (tabs, self.active)
+    }
+
+    /// Opens the repository containing `path` as a tab, or focuses its tab if already open.
+    pub fn open_path(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let repository = match Repository::discover(path) {
+            Ok(repository) => repository,
+            Err(error) => {
+                let message = error.to_string();
+                let _ = window.prompt(PromptLevel::Warning, "Can’t Open Folder", Some(&message), &["OK"], cx);
+                return;
+            }
+        };
+        if let Some(index) = self.projects.iter().position(|p| p.read(cx).repository == repository) {
+            self.activate(index, cx);
+            return;
+        }
+        let project = cx.new(|cx| Project::new(repository, cx));
+        cx.observe(&project, |_, _, cx| cx.notify()).detach();   // title and tabs follow project state
+        self.projects.push(project);
+        self.activate(self.projects.len() - 1, cx);
+    }
+
+    /// Shows the folder picker; each chosen folder opens as a tab.
+    pub fn prompt_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: true,
+            prompt: Some("Open".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else { return };
+            this.update_in(cx, |this, window, cx| {
+                for path in paths {
+                    this.open_path(&path, window, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn open_paths(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
+        for path in paths {
+            self.open_path(path, window, cx);
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.projects.is_empty()
+    }
+
+    pub fn activate(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.projects.len() {
+            return;
+        }
+        self.active = index;
+        self.projects[index].update(cx, |project, _| project.has_unseen_activity = false);
+        cx.notify();
+    }
+
+    pub fn close(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.projects.len() {
+            return;
+        }
+        self.projects.remove(index);
+        if self.active > index || self.active >= self.projects.len() {
+            self.active = self.active.saturating_sub(1);
+        }
+        cx.notify();
+    }
+
+    fn with_active(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Project, &mut Context<Project>)) {
+        if let Some(project) = self.active_project().cloned() {
+            project.update(cx, f);
+        }
+    }
+
+    // MARK: Action handlers
+
+    fn on_open(&mut self, _: &OpenProject, window: &mut Window, cx: &mut Context<Self>) {
+        self.prompt_open(window, cx);
+    }
+    fn on_close(&mut self, _: &CloseTab, _: &mut Window, cx: &mut Context<Self>) {
+        self.close(self.active, cx);
+    }
+    fn on_next(&mut self, _: &NextTab, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.projects.is_empty() {
+            self.activate((self.active + 1) % self.projects.len(), cx);
+        }
+    }
+    fn on_previous(&mut self, _: &PreviousTab, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.projects.is_empty() {
+            self.activate((self.active + self.projects.len() - 1) % self.projects.len(), cx);
+        }
+    }
+    fn on_toggle_files(&mut self, _: &ToggleFileList, _: &mut Window, cx: &mut Context<Self>) {
+        self.with_active(cx, |p, cx| p.toggle_files(cx));
+    }
+    fn on_toggle_agent(&mut self, _: &ToggleAgentPanel, _: &mut Window, cx: &mut Context<Self>) {
+        self.with_active(cx, |p, cx| p.toggle_agent(cx));
+    }
+    fn on_side_by_side(&mut self, _: &ShowSideBySide, _: &mut Window, cx: &mut Context<Self>) {
+        self.with_active(cx, |p, cx| p.set_diff_mode(DiffMode::SideBySide, cx));
+    }
+    fn on_inline(&mut self, _: &ShowInline, _: &mut Window, cx: &mut Context<Self>) {
+        self.with_active(cx, |p, cx| p.set_diff_mode(DiffMode::Inline, cx));
+    }
+    fn on_toggle_diff_mode(&mut self, _: &ToggleDiffMode, _: &mut Window, cx: &mut Context<Self>) {
+        self.with_active(cx, |p, cx| {
+            let mode = p.diff_mode.toggled();
+            p.set_diff_mode(mode, cx)
+        });
+    }
+}
+
+impl Focusable for Workspace {
+    fn focus_handle(&self, _: &gpui::App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for Workspace {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::get(cx).clone();
+
+        let body = match self.active_project() {
+            Some(project) => project.clone().into_any_element(),
+            None => self.render_empty(&theme, cx).into_any_element(),
+        };
+
+        div()
+            .id("workspace")
+            .key_context("Workspace")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::on_open))
+            .on_action(cx.listener(Self::on_close))
+            .on_action(cx.listener(Self::on_next))
+            .on_action(cx.listener(Self::on_previous))
+            .on_action(cx.listener(|this, _: &ActivateTab1, _, cx| this.activate(0, cx)))
+            .on_action(cx.listener(|this, _: &ActivateTab2, _, cx| this.activate(1, cx)))
+            .on_action(cx.listener(|this, _: &ActivateTab3, _, cx| this.activate(2, cx)))
+            .on_action(cx.listener(|this, _: &ActivateTab4, _, cx| this.activate(3, cx)))
+            .on_action(cx.listener(|this, _: &ActivateTab5, _, cx| this.activate(4, cx)))
+            .on_action(cx.listener(|this, _: &ActivateTab6, _, cx| this.activate(5, cx)))
+            .on_action(cx.listener(|this, _: &ActivateTab7, _, cx| this.activate(6, cx)))
+            .on_action(cx.listener(|this, _: &ActivateTab8, _, cx| this.activate(7, cx)))
+            .on_action(cx.listener(|this, _: &ActivateLastTab, _, cx| {
+                let last = this.projects.len().saturating_sub(1);
+                this.activate(last, cx)
+            }))
+            .on_action(cx.listener(Self::on_toggle_files))
+            .on_action(cx.listener(Self::on_toggle_agent))
+            .on_action(cx.listener(Self::on_side_by_side))
+            .on_action(cx.listener(Self::on_inline))
+            .on_action(cx.listener(Self::on_toggle_diff_mode))
+            .flex()
+            .flex_col()
+            .size_full()
+            .font_family(UI_FONT)
+            .text_size(px(13.))
+            .text_color(theme.foreground)
+            .bg(theme.window_bg)
+            .child(self.render_title_bar(&theme, cx))
+            .child(div().flex().flex_col().flex_1().min_h_0().child(body))
+    }
+}
+
+impl Workspace {
+    fn render_title_bar(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let active = self.active_project().map(|p| p.read(cx));
+        let (files_on, agent_on, mode) = active
+            .map(|p| (p.show_files, p.show_agent, p.diff_mode))
+            .unwrap_or((true, true, DiffMode::SideBySide));
+
+        div()
+            .id("title-bar")
+            .relative()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(px(TITLE_BAR_HEIGHT))
+            .bg(theme.title_bar)
+            // Double-click zooms, like a native title bar.
+            .on_click(|event, window, _| {
+                if event.click_count() == 2 {
+                    window.titlebar_double_click();
+                }
+            })
+            .child(div().flex_none().w(px(TRAFFIC_LIGHT_SPACE)).h_full())
+            .child(self.tab_strip.clone())
+            .child(div().flex_1().h_full())
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .gap_0p5()
+                    .pr_2()
+                    .child(title_button(theme, "toggle-files",
+                        if files_on { icons::LAYOUT_SIDEBAR_LEFT } else { icons::LAYOUT_SIDEBAR_LEFT_OFF }, files_on,
+                        cx.listener(|this, _, _, cx| this.with_active(cx, |p, cx| p.toggle_files(cx)))))
+                    .child(title_button(theme, "diff-mode",
+                        if mode == DiffMode::SideBySide { icons::SPLIT_HORIZONTAL } else { icons::DIFF_SINGLE }, true,
+                        cx.listener(|this, _, _, cx| this.with_active(cx, |p, cx| {
+                            let mode = p.diff_mode.toggled();
+                            p.set_diff_mode(mode, cx)
+                        }))))
+                    .child(title_button(theme, "toggle-agent",
+                        if agent_on { icons::LAYOUT_SIDEBAR_RIGHT } else { icons::LAYOUT_SIDEBAR_RIGHT_OFF }, agent_on,
+                        cx.listener(|this, _, _, cx| this.with_active(cx, |p, cx| p.toggle_agent(cx))))),
+            )
+    }
+
+    /// VS Code-style welcome when no project is open.
+    fn render_empty(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .child(div().text_size(px(20.)).text_color(theme.description).child("No repository open"))
+            .child(
+                div()
+                    .id("open-folder")
+                    .px_3()
+                    .py_1()
+                    .rounded_md()
+                    .bg(theme.focus_border)
+                    .text_color(gpui::white())
+                    .cursor_pointer()
+                    .child("Open Folder…  ⌘O")
+                    .on_click(cx.listener(|this, _, window, cx| this.prompt_open(window, cx))),
+            )
+    }
+}
+
+fn title_button(
+    theme: &Theme,
+    id: &'static str,
+    glyph: &'static str,
+    on: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(26.))
+        .rounded_md()
+        .cursor_pointer()
+        .hover(|s| s.bg(theme.button_hover_bg))
+        .child(icon(glyph, 16.).text_color(if on { theme.foreground } else { theme.description }))
+        .on_click(on_click)
+}

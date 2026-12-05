@@ -1,0 +1,14 @@
+[package]
+name = "scry-app"
+description = "Scry: a live Git diff viewer for you and your AI agents."
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "scry"
+path = "src/main.rs"
+
+[dependencies]
+scry-core.workspace = true
+gpui.workspace = true
+anyhow = "1"

@@ -304,7 +304,7 @@ impl Render for FileList {
             .child(
                 div()
                     .id("file-list")
-                    .key_context("FileList")
+                    .key_context(if cx.global::<crate::settings::Settings>().config.vim_mode { "FileList vim" } else { "FileList" })
                     .track_focus(&self.list_focus)
                     .on_action(cx.listener(Self::select_next))
                     .on_action(cx.listener(Self::select_previous))

@@ -65,6 +65,13 @@ pub struct Theme {
     pub git_conflict: Rgba,
 
     pub mode_normal: Rgba,
+    pub mode_visual: Rgba,
+    pub mode_search: Rgba,
+    pub mode_command: Rgba,
+    /// Vim block cursor, visual selection and current line in the diff.
+    pub cursor: Rgba,
+    pub selection_bg: Rgba,
+    pub cursor_line_bg: Rgba,
     pub live: Rgba,
 }
 
@@ -139,6 +146,12 @@ impl Theme {
             git_conflict: rgb(0xe4676b),
 
             mode_normal: rgb(0x0078d4),
+            mode_visual: rgb(0xc27d1a),
+            mode_search: rgb(0x388a34),
+            mode_command: rgb(0x8e5bd6),
+            cursor: rgb(0xaeafad),
+            selection_bg: rgba(0x264f78cc),
+            cursor_line_bg: rgba(0xffffff0a),
             live: rgb(0x73c991),
         }
     }
@@ -200,6 +213,12 @@ impl Theme {
             git_conflict: rgb(0xad0707),
 
             mode_normal: rgb(0x005fb8),
+            mode_visual: rgb(0xb36b00),
+            mode_search: rgb(0x2e7d32),
+            mode_command: rgb(0x7b4fc2),
+            cursor: rgb(0x000000),
+            selection_bg: rgba(0xadd6ffcc),
+            cursor_line_bg: rgba(0x0000000a),
             live: rgb(0x388a34),
         }
     }

@@ -1,5 +1,6 @@
 //! The diff editor (spec: Diff view): side-by-side or inline rows with line numbers, VS Code's diff
-//! colors, word-level highlights, folded unchanged regions, change navigation and an overview ruler.
+//! colors, syntax and word-level highlights, folded unchanged regions, change navigation, an
+//! overview ruler, and vim keys with a cursor and visual selection (spec: Vim mode).
 //! Only visible rows are drawn (virtualized list), so large files scroll smoothly.
 
 use std::collections::HashSet;
@@ -7,13 +8,17 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, Context, FocusHandle, HighlightStyle, IntoElement, Render, Rgba, ScrollStrategy, SharedString,
-    StyledText, UniformListScrollHandle, Window, div, prelude::*, px, relative, uniform_list,
+    AnyElement, ClipboardItem, Context, FocusHandle, HighlightStyle, IntoElement, KeyDownEvent, Keystroke, Render,
+    Rgba, ScrollStrategy, SharedString, StyledText, UniformListScrollHandle, Window, div, prelude::*, px, relative,
+    uniform_list,
 };
+use scry_core::vim::{Buffer, Command, Cursor, Effect, Key, Vim};
 use scry_core::{DisplayRow, FOLD_CONTEXT, FileDiff, LineSpans, Row, RowKind, Token, fold_unchanged};
 
+use crate::actions::{CloseTab, FocusFileList, FocusOtherPane, NextTab, PreviousTab, ShowInline, ShowSideBySide};
 use crate::icons::{self, icon};
 use crate::project::DiffMode;
+use crate::settings::Settings;
 use crate::theme::{MONO_FONT, Theme};
 
 const ROW_HEIGHT: f32 = 19.0;
@@ -46,12 +51,21 @@ pub enum DiffContent {
     Diff(Arc<DiffData>),
 }
 
-/// Double-click on a line: open the file there (1-based line on the new side).
 pub enum DiffViewEvent {
+    /// Open the file at this 1-based new-side line (double-click, Enter / `o`, `:e`).
     OpenAt(usize),
+    /// A short status-bar message (copied lines, search misses, unknown commands), and whether
+    /// it's an error.
+    Message(String, bool),
 }
 
 impl gpui::EventEmitter<DiffViewEvent> for DiffView {}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Side {
+    Old,
+    New,
+}
 
 pub struct DiffView {
     content: DiffContent,
@@ -61,8 +75,39 @@ pub struct DiffView {
     change_starts: Vec<usize>,
     current_change: Option<usize>,
     expanded: HashSet<usize>,
+    expand_all: bool,
     scroll: UniformListScrollHandle,
     focus: FocusHandle,
+    vim: Vim,
+    /// The side the cursor is on in side-by-side mode.
+    active_side: Side,
+}
+
+/// The lines the vim cursor moves over: the active side of each display row.
+struct ViewBuffer<'a> {
+    rows: &'a [DisplayRow],
+    data: Option<&'a DiffData>,
+    mode: DiffMode,
+    side: Side,
+}
+
+impl Buffer for ViewBuffer<'_> {
+    fn line_count(&self) -> usize {
+        self.rows.len()
+    }
+
+    fn line(&self, row: usize) -> Option<&str> {
+        let data = self.data?;
+        let DisplayRow::Line(row) = self.rows.get(row)? else { return None };
+        let (number, lines) = match (self.mode, self.side) {
+            // Inline rows carry one side each: removed lines are old, everything else new.
+            (DiffMode::Inline, _) if row.kind == RowKind::Delete => (row.old, &data.old_lines),
+            (DiffMode::Inline, _) => (row.new, &data.new_lines),
+            (DiffMode::SideBySide, Side::Old) => (row.old, &data.old_lines),
+            (DiffMode::SideBySide, Side::New) => (row.new, &data.new_lines),
+        };
+        number.map(|n| lines[n].as_str())
+    }
 }
 
 impl DiffView {
@@ -74,19 +119,40 @@ impl DiffView {
             change_starts: Vec::new(),
             current_change: None,
             expanded: HashSet::new(),
+            expand_all: false,
             scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
+            vim: Vim::default(),
+            active_side: Side::New,
         }
     }
 
-    /// Shows a new file (or state), scrolled to its first change.
+    fn data(&self) -> Option<Arc<DiffData>> {
+        match &self.content {
+            DiffContent::Diff(data) => Some(data.clone()),
+            _ => None,
+        }
+    }
+
+    fn vim_enabled(&self, cx: &gpui::App) -> bool {
+        cx.global::<Settings>().config.vim_mode
+    }
+
+    /// Shows a new file (or state), with the cursor on its first change.
     pub fn set_content(&mut self, content: DiffContent, cx: &mut Context<Self>) {
         self.content = content;
         self.expanded.clear();
+        self.expand_all = false;
         self.rebuild();
         self.current_change = None;
+        // A new file: back to normal mode at the top (the last search is kept, like vim).
+        self.vim.mode = scry_core::vim::Mode::Normal;
+        self.vim.input.clear();
+        self.vim.cursor = Cursor::default();
+        self.vim.anchor = Cursor::default();
         if let Some(&first) = self.change_starts.first() {
             self.current_change = Some(0);
+            self.set_cursor_row(first);
             self.scroll.scroll_to_item(first.saturating_sub(FOLD_CONTEXT), ScrollStrategy::Top);
         } else {
             self.scroll.scroll_to_item(0, ScrollStrategy::Top);
@@ -94,30 +160,37 @@ impl DiffView {
         cx.notify();
     }
 
-    /// Replaces the diff after a live change without moving the view: scroll position, open folds
-    /// and the current change are kept when possible.
+    /// Replaces the diff after a live change without moving the view: scroll position, open folds,
+    /// the cursor's line and the current change are kept when possible.
     pub fn update_content(&mut self, content: DiffContent, cx: &mut Context<Self>) {
         let was_diff = matches!(self.content, DiffContent::Diff(_));
+        let cursor_line = self.cursor_new_line();
         self.content = content;
         self.rebuild();
         if !was_diff {
-            // e.g. it was "Binary" or loading before: behave like a fresh load.
             if let Some(&first) = self.change_starts.first() {
                 self.current_change = Some(0);
+                self.set_cursor_row(first);
                 self.scroll.scroll_to_item(first.saturating_sub(FOLD_CONTEXT), ScrollStrategy::Top);
             }
+        } else if let Some(line) = cursor_line {
+            self.relocate_cursor(line);
         }
+        self.clamp_cursor();
         cx.notify();
     }
 
     pub fn set_mode(&mut self, mode: DiffMode, cx: &mut Context<Self>) {
         if mode != self.mode {
+            let cursor_line = self.cursor_new_line();
             self.mode = mode;
             self.expanded.clear();
+            self.expand_all = false;
             self.rebuild();
-            if let Some(start) = self.current_change.and_then(|i| self.change_starts.get(i)) {
-                self.scroll.scroll_to_item(*start, ScrollStrategy::Center);
+            if let Some(line) = cursor_line {
+                self.relocate_cursor(line);
             }
+            self.scroll.scroll_to_item(self.vim.cursor.row, ScrollStrategy::Center);
             cx.notify();
         }
     }
@@ -130,10 +203,25 @@ impl DiffView {
         self.focus.is_focused(window)
     }
 
-    /// The 1-based new-side line of the current change, for "open in editor".
+    /// The mode badge and `:`/`/` line for the status bar (`None` when vim keys are off).
+    pub fn vim_status(&self, cx: &gpui::App) -> Option<(&'static str, Option<String>)> {
+        self.vim_enabled(cx).then(|| (self.vim.mode_label(), self.vim.command_line()))
+    }
+
+    /// The 1-based new-side line to open in the editor: the cursor's line with vim keys,
+    /// otherwise the current change.
     pub fn current_line(&self) -> Option<usize> {
-        let row = *self.change_starts.get(self.current_change?)?;
-        self.new_line_near(row)
+        if self.rows.is_empty() {
+            return None;
+        }
+        self.cursor_new_line().or_else(|| {
+            let row = *self.change_starts.get(self.current_change?)?;
+            self.new_line_near(row)
+        })
+    }
+
+    fn cursor_new_line(&self) -> Option<usize> {
+        (!self.rows.is_empty()).then(|| self.new_line_near(self.vim.cursor.row.min(self.rows.len() - 1))).flatten()
     }
 
     /// The new-side line at display row `index`; for a deleted line, the next line that exists on
@@ -143,6 +231,7 @@ impl DiffView {
             DisplayRow::Line(row) => row.new,
             DisplayRow::Fold { .. } => None,
         };
+        let index = index.min(self.rows.len());
         self.rows[index..]
             .iter()
             .find_map(new_line)
@@ -157,20 +246,72 @@ impl DiffView {
     }
 
     pub fn next_change(&mut self, cx: &mut Context<Self>) {
-        let next = self.current_change.map_or(0, |i| (i + 1).min(self.change_starts.len().saturating_sub(1)));
-        self.go_to_change(next, cx);
+        self.jump_changes(1, true, cx);
     }
 
     pub fn previous_change(&mut self, cx: &mut Context<Self>) {
-        let previous = self.current_change.map_or(0, |i| i.saturating_sub(1));
-        self.go_to_change(previous, cx);
+        self.jump_changes(1, false, cx);
     }
 
-    fn go_to_change(&mut self, index: usize, cx: &mut Context<Self>) {
-        if let Some(&row) = self.change_starts.get(index) {
-            self.current_change = Some(index);
-            self.scroll.scroll_to_item(row, ScrollStrategy::Center);
-            cx.notify();
+    /// `]c` / `[c` (with a count), F7, the breadcrumb arrows: from the cursor to the next change.
+    fn jump_changes(&mut self, count: usize, forward: bool, cx: &mut Context<Self>) {
+        if self.change_starts.is_empty() {
+            return;
+        }
+        let row = self.vim.cursor.row;
+        let mut index = if forward {
+            self.change_starts.iter().position(|&s| s > row).unwrap_or(self.change_starts.len() - 1)
+        } else {
+            self.change_starts.iter().rposition(|&s| s < row).unwrap_or(0)
+        };
+        for _ in 1..count {
+            index = if forward { (index + 1).min(self.change_starts.len() - 1) } else { index.saturating_sub(1) };
+        }
+        self.current_change = Some(index);
+        let target = self.change_starts[index];
+        self.set_cursor_row(target);
+        self.scroll.scroll_to_item(target, ScrollStrategy::Center);
+        cx.notify();
+    }
+
+    fn buffer<'a>(&'a self, data: Option<&'a DiffData>) -> ViewBuffer<'a> {
+        ViewBuffer { rows: &self.rows, data, mode: self.mode, side: self.active_side }
+    }
+
+    fn set_cursor_row(&mut self, row: usize) {
+        let data = self.data();
+        let buf = ViewBuffer { rows: &self.rows, data: data.as_deref(), mode: self.mode, side: self.active_side };
+        let col = buf.line(row).map_or(0, |l| l.find(|c: char| !c.is_whitespace()).unwrap_or(0));
+        self.vim.set_cursor(Cursor { row, col }, &buf);
+    }
+
+    fn clamp_cursor(&mut self) {
+        let data = self.data();
+        let buf = ViewBuffer { rows: &self.rows, data: data.as_deref(), mode: self.mode, side: self.active_side };
+        self.vim.clamp(&buf);
+    }
+
+    /// Puts the cursor back on new-side line `line` after the rows changed (folds, mode, live update).
+    fn relocate_cursor(&mut self, line: usize) {
+        let target = self
+            .rows
+            .iter()
+            .position(|r| matches!(r, DisplayRow::Line(row) if row.new == Some(line - 1)))
+            .or_else(|| self.rows.iter().position(|r| matches!(r, DisplayRow::Line(row) if row.new.is_some_and(|n| n + 1 >= line))));
+        if let Some(row) = target {
+            let col = self.vim.cursor.col;
+            let data = self.data();
+            let buf = ViewBuffer { rows: &self.rows, data: data.as_deref(), mode: self.mode, side: self.active_side };
+            self.vim.set_cursor(Cursor { row, col }, &buf);
+        }
+        self.sync_current_change();
+    }
+
+    /// The breadcrumb's "change n of m" follows the cursor.
+    fn sync_current_change(&mut self) {
+        let row = self.vim.cursor.row;
+        if !self.change_starts.is_empty() {
+            self.current_change = Some(self.change_starts.iter().rposition(|&s| s <= row).unwrap_or(0));
         }
     }
 
@@ -181,7 +322,11 @@ impl DiffView {
                     DiffMode::SideBySide => diff.side_by_side(),
                     DiffMode::Inline => diff.inline(),
                 };
-                fold_unchanged(rows, FOLD_CONTEXT, &self.expanded)
+                if self.expand_all {
+                    rows.into_iter().map(DisplayRow::Line).collect()
+                } else {
+                    fold_unchanged(rows, FOLD_CONTEXT, &self.expanded)
+                }
             }
             _ => Vec::new(),
         };
@@ -195,19 +340,201 @@ impl DiffView {
     }
 
     fn expand(&mut self, fold_start: usize, cx: &mut Context<Self>) {
+        let cursor_line = self.cursor_new_line();
         self.expanded.insert(fold_start);
         self.rebuild();
+        if let Some(line) = cursor_line {
+            self.relocate_cursor(line);
+        }
         cx.notify();
+    }
+
+    /// `:N`: the cursor to new-side line N, opening the fold that hides it if needed.
+    fn go_to_line(&mut self, line: usize, cx: &mut Context<Self>) {
+        let Some(data) = self.data() else { return };
+        let line = line.clamp(1, data.new_lines.len().max(1));
+        let unfolded = match self.mode {
+            DiffMode::SideBySide => data.side_by_side(),
+            DiffMode::Inline => data.inline(),
+        };
+        if let Some(index) = unfolded.iter().position(|r| r.new == Some(line - 1)) {
+            let hiding = self.rows.iter().find_map(|r| match r {
+                DisplayRow::Fold { start, hidden } if (*start..start + hidden).contains(&index) => Some(*start),
+                _ => None,
+            });
+            if let Some(start) = hiding {
+                self.expanded.insert(start);
+                self.rebuild();
+            }
+        }
+        self.relocate_cursor(line);
+        // Like vim's `:N`: first non-blank character of the line.
+        self.set_cursor_row(self.vim.cursor.row);
+        self.scroll.scroll_to_item(self.vim.cursor.row, ScrollStrategy::Center);
+        cx.notify();
+    }
+
+    // MARK: Vim keys
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.vim_enabled(cx) {
+            return;
+        }
+        let Some(key) = decode(&event.keystroke) else { return };
+        let data = self.data();
+        if data.is_none() && !matches!(key, Key::Tab | Key::Escape) {
+            return;
+        }
+        cx.stop_propagation();
+        // Page size for Ctrl-d/u/f/b from the visible height.
+        let height = f32::from(self.scroll.0.borrow().base_handle.bounds().size.height);
+        self.vim.page_rows = ((height / ROW_HEIGHT) as usize).max(1);
+
+        let effect = if data.is_none() {
+            match key {
+                Key::Tab => Effect::FocusOtherPane,
+                _ => Effect::FocusFileList,
+            }
+        } else {
+            let buf = ViewBuffer { rows: &self.rows, data: data.as_deref(), mode: self.mode, side: self.active_side };
+            self.vim.handle(key, &buf)
+        };
+        self.apply(effect, window, cx);
+    }
+
+    fn apply(&mut self, effect: Effect, window: &mut Window, cx: &mut Context<Self>) {
+        match effect {
+            Effect::None => {}
+            Effect::Moved => {
+                self.scroll.scroll_to_item(self.vim.cursor.row, ScrollStrategy::Top);
+                self.sync_current_change();
+            }
+            Effect::Yank { text, lines } => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                let what = if lines == 1 { "1 line".to_string() } else { format!("{lines} lines") };
+                cx.emit(DiffViewEvent::Message(format!("Copied {what}"), false));
+            }
+            Effect::Run(command) => self.run(command, window, cx),
+            Effect::NextChange(count) => self.jump_changes(count, true, cx),
+            Effect::PreviousChange(count) => self.jump_changes(count, false, cx),
+            Effect::OpenFold | Effect::ToggleFold => {
+                if let Some(DisplayRow::Fold { start, .. }) = self.rows.get(self.vim.cursor.row).cloned() {
+                    self.expand(start, cx);
+                } else if effect == Effect::ToggleFold {
+                    self.close_folds();
+                }
+            }
+            Effect::CloseFolds => self.close_folds(),
+            Effect::OpenAllFolds => {
+                let cursor_line = self.cursor_new_line();
+                self.expand_all = true;
+                self.rebuild();
+                if let Some(line) = cursor_line {
+                    self.relocate_cursor(line);
+                }
+            }
+            Effect::OpenInEditor => {
+                if let Some(line) = self.cursor_new_line() {
+                    cx.emit(DiffViewEvent::OpenAt(line));
+                }
+            }
+            Effect::SwitchSide => {
+                if self.mode == DiffMode::SideBySide {
+                    self.active_side = if self.active_side == Side::New { Side::Old } else { Side::New };
+                    self.clamp_cursor();
+                }
+            }
+            Effect::FocusOtherPane => window.dispatch_action(Box::new(FocusOtherPane), cx),
+            Effect::FocusFileList => window.dispatch_action(Box::new(FocusFileList), cx),
+            Effect::Message(text) => cx.emit(DiffViewEvent::Message(text, true)),
+        }
+        cx.notify();
+    }
+
+    fn close_folds(&mut self) {
+        let cursor_line = self.cursor_new_line();
+        self.expanded.clear();
+        self.expand_all = false;
+        self.rebuild();
+        if let Some(line) = cursor_line {
+            self.relocate_cursor(line);
+        }
+        self.scroll.scroll_to_item(self.vim.cursor.row, ScrollStrategy::Center);
+    }
+
+    fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        match command {
+            Command::Inline => window.dispatch_action(Box::new(ShowInline), cx),
+            Command::SideBySide => window.dispatch_action(Box::new(ShowSideBySide), cx),
+            Command::Quit => window.dispatch_action(Box::new(CloseTab), cx),
+            Command::NextTab => window.dispatch_action(Box::new(NextTab), cx),
+            Command::PreviousTab => window.dispatch_action(Box::new(PreviousTab), cx),
+            Command::GoToLine(line) => self.go_to_line(line, cx),
+            Command::Edit => {
+                if let Some(line) = self.cursor_new_line() {
+                    cx.emit(DiffViewEvent::OpenAt(line));
+                }
+            }
+            Command::Unknown(name) if name.is_empty() => {}
+            Command::Unknown(name) => cx.emit(DiffViewEvent::Message(format!("Not a command: {name}"), true)),
+        }
     }
 }
 
+/// GPUI keystroke → vim key. Shortcuts with ⌘ are left to the app.
+fn decode(keystroke: &Keystroke) -> Option<Key> {
+    let modifiers = &keystroke.modifiers;
+    if modifiers.platform {
+        return None;
+    }
+    if modifiers.control {
+        let mut chars = keystroke.key.chars();
+        let c = chars.next()?;
+        return chars.next().is_none().then(|| Key::Ctrl(c.to_ascii_lowercase()));
+    }
+    Some(match keystroke.key.as_str() {
+        "escape" => Key::Escape,
+        "enter" => Key::Enter,
+        "backspace" => Key::Backspace,
+        "tab" if !modifiers.shift => Key::Tab,
+        "up" => Key::Up,
+        "down" => Key::Down,
+        "left" => Key::Left,
+        "right" => Key::Right,
+        "pageup" => Key::PageUp,
+        "pagedown" => Key::PageDown,
+        "home" => Key::Home,
+        "end" => Key::End,
+        "space" => Key::Char(' '),
+        _ => {
+            // Real key events carry the typed character; synthesized ones may only name the key.
+            let fallback;
+            let text = match keystroke.key_char.as_deref() {
+                Some(text) => text,
+                None => {
+                    fallback = if modifiers.shift { keystroke.key.to_uppercase() } else { keystroke.key.clone() };
+                    &fallback
+                }
+            };
+            let mut chars = text.chars();
+            let c = chars.next()?;
+            if chars.next().is_some() || c.is_control() {
+                return None;
+            }
+            Key::Char(c)
+        }
+    })
+}
+
 impl Render for DiffView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx).clone();
+        let vim_on = self.vim_enabled(cx);
         let root = div()
             .id("diff-view")
-            .key_context("DiffView")
+            .key_context(if vim_on { "DiffView vim" } else { "DiffView" })
             .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key_down))
             .on_click(cx.listener(|this, _, window, _| window.focus(&this.focus)))
             .relative()
             .flex()
@@ -236,13 +563,16 @@ impl Render for DiffView {
         let digits = diff.old_lines.len().max(diff.new_lines.len()).max(1).to_string().len();
         let gutter = px(digits as f32 * 7.5 + 18.);
         let mode = self.mode;
+        let focused = self.focus.is_focused(window);
 
         let list = uniform_list(
             "diff-rows",
             self.rows.len(),
             cx.processor(move |this, range: Range<usize>, _window, cx| {
                 let theme = Theme::get(cx).clone();
-                range.map(|i| this.render_row(i, &diff, mode, gutter, &theme, cx)).collect::<Vec<_>>()
+                range
+                    .map(|i| this.render_row(i, &diff, mode, gutter, vim_on, focused, &theme, cx))
+                    .collect::<Vec<_>>()
             }),
         )
         .track_scroll(self.scroll.clone())
@@ -254,8 +584,42 @@ impl Render for DiffView {
     }
 }
 
+/// Cursor and selection to draw on one line.
+#[derive(Default, Clone)]
+struct Decor {
+    cursor: Option<usize>,
+    selection: Option<Range<usize>>,
+    cursor_line: bool,
+    /// Dimmed when the diff doesn't have keyboard focus.
+    focused: bool,
+}
+
 impl DiffView {
-    fn render_row(&self, index: usize, diff: &DiffData, mode: DiffMode, gutter: gpui::Pixels, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    #[allow(clippy::too_many_arguments)]
+    fn render_row(
+        &self,
+        index: usize,
+        diff: &DiffData,
+        mode: DiffMode,
+        gutter: gpui::Pixels,
+        vim_on: bool,
+        focused: bool,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let on_cursor_row = vim_on && self.vim.cursor.row == index;
+        let decor = if vim_on {
+            let buf = self.buffer(Some(diff));
+            Decor {
+                cursor: on_cursor_row.then_some(self.vim.cursor.col),
+                selection: self.vim.selection_on(index, &buf),
+                cursor_line: on_cursor_row,
+                focused,
+            }
+        } else {
+            Decor::default()
+        };
+
         let row = match &self.rows[index] {
             DisplayRow::Line(row) => row,
             DisplayRow::Fold { start, hidden } => {
@@ -269,36 +633,49 @@ impl DiffView {
                     .h(px(ROW_HEIGHT))
                     .pl(gutter)
                     .bg(theme.diff_fold_bg)
+                    .when(on_cursor_row, |d| d.border_1().border_color(if focused { theme.cursor } else { theme.line_number }))
                     .text_color(theme.description)
                     .cursor_pointer()
                     .hover(|s| s.text_color(theme.foreground))
                     .child(icon(icons::ELLIPSIS, 14.).text_color(theme.description))
                     .child(label)
+                    .when(on_cursor_row, |d| d.child(div().text_color(theme.disabled).child("zo to open")))
                     .on_click(cx.listener(move |this, _, _, cx| this.expand(start, cx)))
                     .into_any_element();
             }
         };
 
         let content = match mode {
-            DiffMode::SideBySide => div()
-                .flex()
-                .h(px(ROW_HEIGHT))
-                .w_full()
-                .child(half(theme, gutter, side(diff, row, Side::Old), row.kind, Side::Old))
-                .child(div().w(px(1.)).h_full().bg(theme.card_border))
-                .child(half(theme, gutter, side(diff, row, Side::New), row.kind, Side::New))
-                .into_any_element(),
-            DiffMode::Inline => inline_row(theme, gutter, diff, row),
+            DiffMode::SideBySide => {
+                let (old_decor, new_decor) = match self.active_side {
+                    Side::Old => (decor, Decor::default()),
+                    Side::New => (Decor::default(), decor),
+                };
+                div()
+                    .flex()
+                    .h(px(ROW_HEIGHT))
+                    .w_full()
+                    .child(half(theme, gutter, side(diff, row, Side::Old), row.kind, Side::Old, old_decor))
+                    .child(div().w(px(1.)).h_full().bg(theme.card_border))
+                    .child(half(theme, gutter, side(diff, row, Side::New), row.kind, Side::New, new_decor))
+                    .into_any_element()
+            }
+            DiffMode::Inline => inline_row(theme, gutter, diff, row, decor),
         };
-        // Double-click a line to open the file there.
+        // Click: cursor to this row. Double-click: open the file there.
         div()
             .id(("diff-row", index))
             .child(content)
-            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                window.focus(&this.focus);
                 if event.click_count() == 2 {
                     if let Some(line) = this.new_line_near(index) {
                         cx.emit(DiffViewEvent::OpenAt(line));
                     }
+                } else {
+                    this.set_cursor_row(index);
+                    this.sync_current_change();
+                    cx.notify();
                 }
             }))
             .into_any_element()
@@ -341,12 +718,6 @@ impl DiffView {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Side {
-    Old,
-    New,
-}
-
 /// One side of a row: its line number, text and word highlights (all `None` for a filler).
 struct LineSide<'a> {
     number: Option<usize>,
@@ -368,7 +739,7 @@ fn side<'a>(diff: &'a DiffData, row: &'a Row, which: Side) -> LineSide<'a> {
 }
 
 /// One half of a side-by-side row.
-fn half(theme: &Theme, gutter: gpui::Pixels, line: LineSide, kind: RowKind, which: Side) -> impl IntoElement {
+fn half(theme: &Theme, gutter: gpui::Pixels, line: LineSide, kind: RowKind, which: Side, decor: Decor) -> impl IntoElement {
     let changed = match (kind, which) {
         (RowKind::Modify, _) => true,
         (RowKind::Delete, Side::Old) | (RowKind::Insert, Side::New) => true,
@@ -382,6 +753,8 @@ fn half(theme: &Theme, gutter: gpui::Pixels, line: LineSide, kind: RowKind, whic
         Some(theme.diff_filler) // the other side has a line here; keep both columns aligned
     } else if changed {
         Some(line_bg)
+    } else if decor.cursor_line {
+        Some(theme.cursor_line_bg)
     } else {
         None
     };
@@ -393,15 +766,15 @@ fn half(theme: &Theme, gutter: gpui::Pixels, line: LineSide, kind: RowKind, whic
         .h_full()
         .overflow_hidden()
         .when_some(bg, |d, bg| d.bg(bg))
-        .child(line_number(theme, gutter, line.number))
-        .child(code(theme, &line, text_bg))
+        .child(line_number(theme, gutter, line.number, decor.cursor_line))
+        .child(code(theme, &line, text_bg, &decor))
 }
 
-fn inline_row(theme: &Theme, gutter: gpui::Pixels, diff: &DiffData, row: &Row) -> AnyElement {
+fn inline_row(theme: &Theme, gutter: gpui::Pixels, diff: &DiffData, row: &Row, decor: Decor) -> AnyElement {
     let (marker, bg, text_bg, line) = match row.kind {
         RowKind::Delete => ("−", Some(theme.diff_removed_line), theme.diff_removed_text, side(diff, row, Side::Old)),
         RowKind::Insert => ("+", Some(theme.diff_inserted_line), theme.diff_inserted_text, side(diff, row, Side::New)),
-        _ => (" ", None, theme.diff_inserted_text, side(diff, row, Side::New)),
+        _ => (" ", decor.cursor_line.then_some(theme.cursor_line_bg), theme.diff_inserted_text, side(diff, row, Side::New)),
     };
     div()
         .flex()
@@ -409,40 +782,73 @@ fn inline_row(theme: &Theme, gutter: gpui::Pixels, diff: &DiffData, row: &Row) -
         .w_full()
         .overflow_hidden()
         .when_some(bg, |d, bg| d.bg(bg))
-        .child(line_number(theme, gutter, row.old))
-        .child(line_number(theme, gutter, row.new))
+        .child(line_number(theme, gutter, row.old, decor.cursor_line))
+        .child(line_number(theme, gutter, row.new, decor.cursor_line))
         .child(div().flex_none().w(px(14.)).text_color(theme.line_number).child(marker))
-        .child(code(theme, &line, text_bg))
+        .child(code(theme, &line, text_bg, &decor))
         .into_any_element()
 }
 
-fn line_number(theme: &Theme, gutter: gpui::Pixels, number: Option<usize>) -> impl IntoElement {
+fn line_number(theme: &Theme, gutter: gpui::Pixels, number: Option<usize>, current: bool) -> impl IntoElement {
     div()
         .flex()
         .flex_none()
         .justify_end()
         .w(gutter)
         .pr_3()
-        .text_color(theme.line_number)
+        .text_color(if current { theme.foreground } else { theme.line_number })
         .child(number.map(|n| (n + 1).to_string()).unwrap_or_default())
 }
 
-/// A line of code: syntax colors plus the stronger word-level diff backgrounds on top.
-fn code(theme: &Theme, line: &LineSide, highlight_bg: Rgba) -> impl IntoElement {
+/// A line of code: syntax colors, the stronger word-level diff backgrounds, then the visual
+/// selection and the block cursor on top.
+fn code(theme: &Theme, line: &LineSide, highlight_bg: Rgba, decor: &Decor) -> impl IntoElement {
+    let cursor_bg = if decor.focused { theme.cursor } else { theme.line_number };
     let content: AnyElement = match line.text {
-        Some(text) => {
+        Some(text) if !text.is_empty() => {
             let syntax_ranges: Vec<Range<usize>> = line.syntax.iter().map(|(r, _)| r.clone()).collect();
             let (expanded, word_ranges) = expand_tabs(text, line.highlights);
             let (_, syntax_ranges) = expand_tabs(text, &syntax_ranges);
+            let extra: Vec<Range<usize>> = decor
+                .selection
+                .iter()
+                .cloned()
+                .chain(decor.cursor.map(|c| {
+                    let c = c.min(text.len());
+                    c..text[c..].chars().next().map_or(c, |ch| c + ch.len_utf8())
+                }))
+                .collect();
+            let (_, extra) = expand_tabs(text, &extra);
+
             let word_style = HighlightStyle { background_color: Some(highlight_bg.into()), ..Default::default() };
             let syntax = syntax_ranges.into_iter().zip(line.syntax.iter()).map(|(range, (_, token))| {
                 (range, HighlightStyle { color: Some(theme.token_color(*token).into()), ..Default::default() })
             });
-            let highlights: Vec<_> =
-                gpui::combine_highlights(syntax, word_ranges.into_iter().map(|r| (r, word_style))).collect();
+            let mut overlays: Vec<(Range<usize>, HighlightStyle)> =
+                word_ranges.into_iter().map(|r| (r, word_style)).collect();
+            let mut extra = extra.into_iter();
+            if decor.selection.is_some() {
+                if let Some(range) = extra.next() {
+                    overlays.push((range, HighlightStyle { background_color: Some(theme.selection_bg.into()), ..Default::default() }));
+                }
+            }
+            if let Some(range) = extra.next() {
+                overlays.push((
+                    range,
+                    HighlightStyle {
+                        background_color: Some(cursor_bg.into()),
+                        color: Some(theme.card_bg.into()),
+                        ..Default::default()
+                    },
+                ));
+            }
+            let highlights: Vec<_> = gpui::combine_highlights(syntax, overlays).collect();
             StyledText::new(SharedString::from(expanded)).with_highlights(highlights).into_any_element()
         }
-        None => div().into_any_element(),
+        // Empty line or filler: draw the block cursor (or a selected line) as a box.
+        _ if decor.cursor.is_some() => div().w(px(7.)).h(px(15.)).mt(px(2.)).bg(cursor_bg).into_any_element(),
+        _ if decor.selection.is_some() => div().w(px(7.)).h_full().bg(theme.selection_bg).into_any_element(),
+        _ => div().into_any_element(),
     };
     div()
         .flex_1()
@@ -480,7 +886,7 @@ fn expand_tabs(text: &str, highlights: &[Range<usize>]) -> (String, Vec<Range<us
     while map.len() <= text.len() {
         map.push(out.len());
     }
-    let highlights = highlights.iter().map(|r| map[r.start]..map[r.end]).collect();
+    let highlights = highlights.iter().map(|r| map[r.start.min(text.len())]..map[r.end.min(text.len())]).collect();
     (out, highlights)
 }
 
@@ -500,7 +906,88 @@ fn message(theme: &Theme, title: &str, detail: Option<&str>) -> impl IntoElement
 
 #[cfg(test)]
 mod tests {
-    use super::expand_tabs;
+    use super::*;
+    use gpui::{AppContext as _, TestAppContext, VisualTestContext};
+
+    /// A diff view in a test window, focused, showing `old` → `new`.
+    fn diff_window(cx: &mut TestAppContext, old: &str, new: &str) -> (gpui::Entity<DiffView>, VisualTestContext) {
+        cx.update(|cx| {
+            cx.set_global(Theme::dark_modern());
+            cx.set_global(Settings { config: scry_core::Config::default(), error: None });
+            crate::actions::bind_keys(cx);
+        });
+        let window = cx.add_window(|_, cx| DiffView::new(cx));
+        let view = window.root(cx).unwrap();
+        let data = Arc::new(DiffData { diff: FileDiff::compute(old, new), old_syntax: None, new_syntax: None });
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        view.update_in(&mut vcx, |v, window, cx| {
+            v.set_content(DiffContent::Diff(data), cx);
+            v.focus(window);
+        });
+        vcx.run_until_parked();
+        (view, vcx)
+    }
+
+    fn cursor(view: &gpui::Entity<DiffView>, cx: &mut VisualTestContext) -> (usize, usize) {
+        view.read_with(cx, |v, _| (v.vim.cursor.row, v.vim.cursor.col))
+    }
+
+    const OLD: &str = "fn main() {\n    let a = 1;\n    let b = 2;\n}\n";
+    const NEW: &str = "fn main() {\n    let a = 1;\n    let b = 3;\n}\n";
+
+    #[gpui::test]
+    fn cursor_starts_on_the_first_change(cx: &mut TestAppContext) {
+        let (view, mut cx) = diff_window(cx, OLD, NEW);
+        assert_eq!(cursor(&view, &mut cx), (2, 4), "row of `let b`, first non-blank");
+    }
+
+    #[gpui::test]
+    fn keystrokes_move_the_cursor(cx: &mut TestAppContext) {
+        let (view, mut cx) = diff_window(cx, OLD, NEW);
+        cx.simulate_keystrokes("g g");
+        assert_eq!(cursor(&view, &mut cx), (0, 0));
+        cx.simulate_keystrokes("w w");
+        assert_eq!(cursor(&view, &mut cx), (0, 7), "fn → main → (");
+        cx.simulate_keystrokes("shift-g");
+        assert_eq!(cursor(&view, &mut cx), (3, 0));
+        cx.simulate_keystrokes("k $");
+        assert_eq!(cursor(&view, &mut cx), (2, 13));
+    }
+
+    #[gpui::test]
+    fn yank_copies_to_the_clipboard(cx: &mut TestAppContext) {
+        let (_view, mut cx) = diff_window(cx, OLD, NEW);
+        cx.simulate_keystrokes("y y");
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(copied.as_deref(), Some("    let b = 3;\n"));
+    }
+
+    #[gpui::test]
+    fn ctrl_w_switches_to_the_old_side(cx: &mut TestAppContext) {
+        let (view, mut cx) = diff_window(cx, OLD, NEW);
+        cx.simulate_keystrokes("ctrl-w l y y");
+        assert_eq!(view.read_with(&cx, |v, _| v.active_side), Side::Old);
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(copied.as_deref(), Some("    let b = 2;\n"));
+    }
+
+    #[gpui::test]
+    fn command_line_shows_in_the_status_and_runs(cx: &mut TestAppContext) {
+        let (view, mut cx) = diff_window(cx, OLD, NEW);
+        cx.simulate_keystrokes("shift-;->: 1");
+        let status = view.read_with(&cx, |v, cx| v.vim_status(cx));
+        assert_eq!(status, Some(("COMMAND", Some(":1".to_string()))));
+        cx.simulate_keystrokes("enter");
+        assert_eq!(cursor(&view, &mut cx), (0, 0), ":1 goes to line 1");
+        assert_eq!(view.read_with(&cx, |v, cx| v.vim_status(cx)), Some(("NORMAL", None)));
+    }
+
+    #[gpui::test]
+    fn search_finds_text(cx: &mut TestAppContext) {
+        let (view, mut cx) = diff_window(cx, OLD, NEW);
+        cx.simulate_keystrokes("g g / m a i n enter");
+        assert_eq!(cursor(&view, &mut cx), (0, 3));
+    }
 
     #[test]
     fn expands_tabs_to_tab_stops_and_shifts_highlights() {

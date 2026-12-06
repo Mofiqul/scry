@@ -29,8 +29,12 @@ using your preferred editor with a single click.
   - Motions: `hjkl`, `w b e`, `0 ^ $`, `gg G`, `{ }`, `Ctrl-d/u/f/b`, counts (`5j`)
   - Search: `/ ?`, `n N`, `* #`
   - Visual: `v V`, `y` copies to the system clipboard
-  - Diff: `]c [c` next/previous change, `zo zc` open/close collapsed regions,
-    `Enter`/`o` open the file at the cursor line in your editor
+  - Diff: `]c [c` next/previous change (with counts), `zo`/`za` open the fold under the cursor,
+    `zc`/`zM` fold everything again, `zR` open all folds, `Enter`/`o` open the file at the cursor
+    line in your editor, `yy` copies lines, `Ctrl-w h/l` moves the cursor to the other side in
+    side-by-side mode
+  - The cursor is a block on the active side, with the current line's number highlighted; it dims
+    when the diff doesn't have focus. Search is smart-case and literal (not regex)
   - File list: `j k gg G`, `/` filter, `Tab` switches focus between list and diff
   - Commands: `:inline`, `:split`, `:q`, `:tabnext`/`:tabprev`, `:{line}`
   - Mode indicator (NORMAL / VISUAL / SEARCH / COMMAND) in the status bar (see UI mockup)

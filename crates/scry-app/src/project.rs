@@ -145,6 +145,7 @@ impl Project {
                     this.open_in_editor(change, *line, cx);
                 }
             }
+            DiffViewEvent::Message(text, error) => this.show_message(text.clone(), *error, cx),
         })
         .detach();
         // The breadcrumb's "change n of m" follows the diff view.
@@ -557,6 +558,8 @@ impl Project {
     }
 
     fn render_status_bar(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let vim = self.diff_view.read(cx).vim_status(cx);
+        let command_line = vim.as_ref().and_then(|(_, line)| line.clone());
         let mut branch = self.head.as_ref().map(|h| h.display_name().to_string()).unwrap_or_else(|| "…".into());
         let counts = self.status.as_ref().map(|s| s.counts()).unwrap_or_default();
         // Ahead/behind the upstream, like VS Code's sync indicator.
@@ -577,16 +580,36 @@ impl Project {
             .gap_3()
             .text_size(px(12.))
             .text_color(theme.description)
-            .child(
-                div()
-                    .px_1p5()
-                    .rounded_sm()
-                    .bg(theme.mode_normal)
-                    .text_color(gpui::white())
-                    .font_weight(FontWeight::BOLD)
-                    .text_size(px(11.))
-                    .child("NORMAL"),
-            )
+            .when_some(vim.clone(), |d, (label, _)| {
+                let color = match label {
+                    "VISUAL" | "VISUAL LINE" => theme.mode_visual,
+                    "SEARCH" => theme.mode_search,
+                    "COMMAND" => theme.mode_command,
+                    _ => theme.mode_normal,
+                };
+                d.child(
+                    div()
+                        .px_1p5()
+                        .rounded_sm()
+                        .bg(color)
+                        .text_color(gpui::white())
+                        .font_weight(FontWeight::BOLD)
+                        .text_size(px(11.))
+                        .child(label),
+                )
+            })
+            // While typing `:` or `/`, the status bar becomes vim's command line.
+            .when_some(command_line.clone(), |d, line| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .font_family(MONO_FONT)
+                        .text_color(theme.foreground)
+                        .child(line)
+                        .child(div().w(px(7.)).h(px(14.)).bg(theme.cursor)),
+                )
+            })
             .child(div().flex().items_center().gap_1().child(icon(branch_icon, 14.).text_color(theme.description)).child(branch))
             .child(
                 div()

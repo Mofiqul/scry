@@ -9,6 +9,7 @@ pub mod git;
 pub mod highlight;
 pub mod repository;
 pub mod status;
+pub mod vim;
 pub mod watcher;
 
 pub use config::Config;

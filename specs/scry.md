@@ -23,7 +23,10 @@ using your preferred editor with a single click.
 - AI agent panel: an embedded terminal on the right of each project tab
   - Starts in the repo root; run any agent in it (claude, codex, aider, ...)
   - Each project tab has its own terminal session, kept alive when you switch tabs
-  - Optional startup command per project or globally (e.g. `agent_command = "claude"`)
+  - Optional startup command (`agent_command = "claude"`): the shell runs it with your interactive
+    setup (`$SHELL -l -i -c '<cmd>; exec $SHELL -l'`) and stays open as a normal shell afterwards
+  - The panel header shows the running program's title; restart and clear buttons; when the shell
+    exits, Enter restarts it
   - Full terminal support: colors, mouse, scrollback, copy/paste, resize
 - Vim mode: vim-style keys across the file list and the diff view (the diff stays read-only)
   - Motions: `hjkl`, `w b e`, `0 ^ $`, `gg G`, `{ }`, `Ctrl-d/u/f/b`, counts (`5j`)
@@ -72,10 +75,11 @@ using your preferred editor with a single click.
   (computed in the background with the diff), VS Code Dark+/Light+ token colors. Bundled grammars:
   Rust, JavaScript/JSX, TypeScript/TSX, Python, Go, JSON, TOML, YAML, Bash, CSS, HTML, C. Other
   files show uncolored; language injections (e.g. `<script>` in HTML) aren't highlighted yet
-- Terminal: libghostty-vt (Ghostty's terminal core, MIT, stable 1.0 C ABI)
+- Terminal: libghostty-vt (Ghostty's terminal core, MIT, stable 1.0 C ABI) via the `ghostty-vt`
+  crate, which links Ghostty's official prebuilt libghostty-vt 1.0.1 (downloaded at build time from
+  release.files.ghostty.org and checked against pinned SHA-256s; no Zig needed on macOS).
+  `TERM=xterm-ghostty` with Ghostty's terminfo, VS Code's terminal ANSI colors
   - Provides VT parsing, screen state, scrollback, and key/mouse encoding (incl. Kitty keyboard protocol)
-  - Rust bindings: community crates (safe `libghostty-vt` wrapper, or `ghostty-vt-sys` raw
-    bindings linking the official prebuilt library, so no Zig toolchain is needed); version pinned
   - PTY: `portable-pty` (MIT, from WezTerm), since libghostty-vt doesn't spawn processes
   - Our own GPUI terminal element drawing libghostty-vt's render state
   - Known gaps in libghostty-vt today: Kitty graphics and OSC 52 clipboard; not needed for v1
@@ -164,6 +168,7 @@ Keys and layout behavior:
 - Tabs: ⌘T / ⌘O open a project in a new tab, ⌘W closes the tab, ⌘1…⌘9 select a tab (⌘9 = last),
   ⌃Tab / ⌃⇧Tab next/previous
 - Panes: ⌘B toggles the file list, ⌥⌘B toggles the agent panel (VS Code's sidebar shortcuts)
-- ⌘` moves focus to the terminal; Esc or a click returns focus to the file list
+- ⌘` moves focus to the terminal and back to the file list; clicking elsewhere also leaves it.
+  Esc goes to the terminal (agents use it to interrupt); other ⌘ shortcuts still reach Scry
 - All three panes can be resized by dragging their dividers; sizes are saved per project
 - Narrow windows: the agent panel collapses first, then the file list

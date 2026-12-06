@@ -27,6 +27,7 @@ actions!(
         OpenInEditor,
         FocusOtherPane,
         FocusFileList,
+        FocusTerminal,
     ]
 );
 
@@ -66,6 +67,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-cmd-1", ShowSideBySide, None),
         KeyBinding::new("ctrl-cmd-2", ShowInline, None),
         KeyBinding::new("cmd-e", OpenInEditor, None),
+        KeyBinding::new("cmd-`", FocusTerminal, None),
         // Tab switches between the file list and the diff; Esc in the diff goes back to the list.
         KeyBinding::new("tab", FocusOtherPane, Some("FileList")),
         KeyBinding::new("tab", FocusOtherPane, Some("DiffView && !vim")),

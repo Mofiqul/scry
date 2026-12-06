@@ -236,6 +236,11 @@ impl Render for Workspace {
                     project.update(cx, |p, cx| p.focus_other_pane(window, cx));
                 }
             }))
+            .on_action(cx.listener(|this, _: &FocusTerminal, window, cx| {
+                if let Some(project) = this.active_project().cloned() {
+                    project.update(cx, |p, cx| p.toggle_terminal_focus(window, cx));
+                }
+            }))
             .on_action(cx.listener(|this, _: &FocusFileList, window, cx| {
                 if let Some(project) = this.active_project().cloned() {
                     project.update(cx, |p, cx| p.focus_file_list(window, cx));

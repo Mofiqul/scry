@@ -225,6 +225,22 @@ impl Theme {
 }
 
 impl Theme {
+    /// VS Code's integrated-terminal ANSI colors (black, red, green, yellow, blue, magenta, cyan,
+    /// white, then the bright variants).
+    pub fn terminal_ansi(&self) -> [u32; 16] {
+        if self.is_dark {
+            [
+                0x000000, 0xcd3131, 0x0dbc79, 0xe5e510, 0x2472c8, 0xbc3fbc, 0x11a8cd, 0xe5e5e5,
+                0x666666, 0xf14c4c, 0x23d18b, 0xf5f543, 0x3b8eea, 0xd670d6, 0x29b8db, 0xe5e5e5,
+            ]
+        } else {
+            [
+                0x000000, 0xcd3131, 0x00bc00, 0x949800, 0x0451a5, 0xbc05bc, 0x0598bc, 0x555555,
+                0x666666, 0xcd3131, 0x14ce14, 0xb5ba00, 0x0451a5, 0xbc05bc, 0x0598bc, 0xa5a5a5,
+            ]
+        }
+    }
+
     /// VS Code's Dark+ / Light+ token colors.
     pub fn token_color(&self, token: scry_core::Token) -> Rgba {
         use scry_core::Token::*;

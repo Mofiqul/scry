@@ -7,6 +7,7 @@ mod icons;
 mod project;
 mod settings;
 mod tab_strip;
+mod terminal;
 mod theme;
 mod workspace;
 
@@ -112,6 +113,7 @@ fn set_menus(cx: &mut App) {
             items: vec![
                 MenuItem::action("Toggle File List", ToggleFileList),
                 MenuItem::action("Toggle Agent Panel", ToggleAgentPanel),
+                MenuItem::action("Focus Agent Terminal", FocusTerminal),
                 MenuItem::separator(),
                 MenuItem::action("Side by Side", ShowSideBySide),
                 MenuItem::action("Inline", ShowInline),

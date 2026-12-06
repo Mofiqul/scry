@@ -12,6 +12,7 @@ use scry_core::{Change, Editor, FileDiff, FileStatus, Head, RepoWatcher, Reposit
 
 use crate::diff_view::{DiffContent, DiffData, DiffView, DiffViewEvent};
 use crate::settings::Settings;
+use crate::terminal::TerminalView;
 use crate::file_list::{FileList, FileListEvent, status_color};
 use crate::icons::{self, icon};
 use crate::theme::{MONO_FONT, Theme};
@@ -94,6 +95,7 @@ pub struct Project {
     refresh_again: bool,
     _watcher: Option<RepoWatcher>,
     _watch_task: Option<Task<()>>,
+    pub terminal: Entity<TerminalView>,
     /// A short message in the status bar (e.g. "Opened in code"), and whether it's an error.
     message: Option<(String, bool)>,
     _message_task: Option<Task<()>>,
@@ -101,6 +103,7 @@ pub struct Project {
 
 impl Project {
     pub fn new(repository: Repository, cx: &mut Context<Self>) -> Self {
+        let terminal_root = repository.root().to_path_buf();
         let mut project = Self {
             repository,
             head: None,
@@ -126,7 +129,13 @@ impl Project {
             _watch_task: None,
             message: None,
             _message_task: None,
+            terminal: {
+                let agent_command = cx.global::<Settings>().config.agent_command.clone();
+                cx.new(|cx| TerminalView::new(terminal_root, agent_command, cx))
+            },
         };
+        // The panel header shows the running program's title.
+        cx.observe(&project.terminal, |_, _, cx| cx.notify()).detach();
         cx.subscribe(&project.file_list, |this, _, event, cx| match event {
             FileListEvent::SelectionChanged(change) => this.select(change.clone(), cx),
             FileListEvent::Open(change) => {
@@ -361,6 +370,19 @@ impl Project {
         cx.notify();
     }
 
+    /// ⌘`: into the agent terminal, or back to the file list if it's already there.
+    pub fn toggle_terminal_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.terminal.read(cx).is_focused(window) {
+            self.focus_file_list(window, cx);
+        } else {
+            if !self.show_agent {
+                self.show_agent = true;
+                cx.notify();
+            }
+            self.terminal.read(cx).focus(window);
+        }
+    }
+
     /// Tab: file list ⇄ diff.
     pub fn focus_other_pane(&self, window: &mut Window, cx: &mut Context<Self>) {
         if self.diff_view.read(cx).is_focused(window) {
@@ -450,7 +472,7 @@ impl Render for Project {
                 .child(gap_handle("agent-gap", cx.listener(|this, _: &MouseDownEvent, _, _| {
                     this.dragging = Some(Divider::Agent)
                 })))
-                .child(self.render_agent(&theme));
+                .child(self.render_agent(&theme, cx));
         }
 
         div()
@@ -534,27 +556,23 @@ impl Project {
         parts
     }
 
-    fn render_agent(&self, theme: &Theme) -> impl IntoElement {
+    fn render_agent(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        // The running program's title (OSC 0/2), e.g. "claude", else "Agent".
+        let title = self.terminal.read(cx).title.clone().unwrap_or_else(|| "Agent".into());
+        let restart = div()
+            .id("restart-terminal")
+            .child(icon_button(theme, icons::REFRESH, true))
+            .on_click(cx.listener(|this, _, _, cx| this.terminal.update(cx, |t, cx| t.restart(cx))));
+        let clear = div()
+            .id("clear-terminal")
+            .child(icon_button(theme, icons::CLEAR_ALL, true))
+            .on_click(cx.listener(|this, _, _, cx| this.terminal.update(cx, |t, cx| t.clear(cx))));
         card(theme)
             .w(px(self.agent_width))
             .flex_none()
             .child(icon_strip(theme, vec![strip_icon(theme, icons::TERMINAL, true)]))
-            .child(title_row(
-                theme,
-                "Agent",
-                vec![icon_button(theme, icons::REFRESH, false), icon_button(theme, icons::CLEAR_ALL, false)],
-            ))
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .items_center()
-                    .justify_center()
-                    .font_family(MONO_FONT)
-                    .text_size(px(12.))
-                    .text_color(theme.disabled)
-                    .child("Terminal not connected yet"),
-            )
+            .child(title_row(theme, title, vec![restart.into_any_element(), clear.into_any_element()]))
+            .child(self.terminal.clone())
     }
 
     fn render_status_bar(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
@@ -699,7 +717,7 @@ fn strip_icon(theme: &Theme, glyph: &'static str, active: bool) -> AnyElement {
 }
 
 /// "Source Control ⋯" / "Agent ↻ ⌫": bold title on the left, actions on the right.
-fn title_row(theme: &Theme, title: &'static str, actions: Vec<AnyElement>) -> Div {
+fn title_row(theme: &Theme, title: impl Into<gpui::SharedString>, actions: Vec<AnyElement>) -> Div {
     div()
         .flex()
         .flex_none()
@@ -710,7 +728,7 @@ fn title_row(theme: &Theme, title: &'static str, actions: Vec<AnyElement>) -> Di
         .text_size(px(12.))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme.side_bar_title)
-        .child(title)
+        .child(div().truncate().child(title.into()))
         .child(div().flex_1())
         .children(actions)
 }

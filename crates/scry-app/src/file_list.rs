@@ -752,7 +752,7 @@ impl FileList {
                 let collapsed = self.collapsed_folders.contains(&(group, path.clone()));
                 row.pl(px(6. + depth as f32 * INDENT))
                     .child(icon(if collapsed { icons::CHEVRON_RIGHT } else { icons::CHEVRON_DOWN }, 16.).text_color(theme.description))
-                    .child(icon(if collapsed { icons::FOLDER } else { icons::FOLDER_OPENED }, 16.).text_color(theme.description))
+                    .child(icon(icons::for_folder(!collapsed), 16.).text_color(theme.description))
                     .child(div().flex_1().min_w_0().truncate().child(name.clone()))
                     .child(self.row_actions(index, None, is_selected, theme, cx))
                     .child(div().text_size(px(11.)).text_color(theme.description).child(count.to_string()))
@@ -776,10 +776,8 @@ impl FileList {
                 let flash = self.flashing.get(&change.path).copied().filter(|_| !is_selected);
                 let flash_color: gpui::Hsla = theme.focus_border.into();
                 let row = row.pl(px(22. + depth as f32 * INDENT))
-                    .child({
-                        let (glyph, color) = icons::for_file(&change.path);
-                        icon(glyph, 16.).text_color(color.map(gpui::rgb).unwrap_or(theme.description))
-                    })
+                    // VS Code's Modern icons take the label's color.
+                    .child(icon(icons::for_file(&change.path), 16.).text_color(color))
                     .child(div().flex_none().text_color(color).when(deleted, |d| d.line_through()).child(name))
                     // The tree already shows the folder.
                     .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(theme.description).child(if self.tree { String::new() } else { dir }))

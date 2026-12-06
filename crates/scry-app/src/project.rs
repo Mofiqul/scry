@@ -60,7 +60,6 @@ const MIN_AGENT: f32 = 220.0;
 const MAX_AGENT: f32 = 900.0;
 const MIN_DIFF: f32 = 360.0;
 const STATUS_BAR_HEIGHT: f32 = 24.0;
-const ICON_STRIP_HEIGHT: f32 = 32.0;
 /// Height of the terminal panel's tab bar.
 const TERMINAL_TAB_HEIGHT: f32 = 30.0;
 const TITLE_ROW_HEIGHT: f32 = 30.0;
@@ -1174,20 +1173,49 @@ impl Render for Project {
 
 impl Project {
     fn render_files(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        // Left pane tabs, like VS Code's activity bar: Explorer and Source Control.
-        let tab = |id: &'static str, glyph: &'static str, view: LeftView, cx: &mut Context<Self>| {
+        // Left pane tabs, styled like the right pane's: the active one in the pane's colour with
+        // rounded top corners and flares, flowing into the pane below.
+        let share = ((self.files_width - 2. * tab_strip::RADIUS) / 2.).max(60.);
+        let tab = |id: &'static str, glyph: &'static str, title: &'static str, view: LeftView, cx: &mut Context<Self>| {
+            let active = self.left_view == view;
+            let fg: gpui::Hsla = if active { theme.tab_active_fg.into() } else { theme.tab_inactive_fg.into() };
             div()
                 .id(id)
+                .relative()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(6.))
+                .h(px(TERMINAL_TAB_HEIGHT - 4.))
+                .max_w(px(share))
+                .min_w_0()
+                .rounded_t(px(tab_strip::RADIUS))
+                .px(px(10.))
                 .cursor_pointer()
-                .child(strip_icon(theme, glyph, self.left_view == view))
+                .text_size(px(13.))
+                .text_color(fg)
+                .when(active, |d| {
+                    d.bg(theme.card_bg)
+                        .child(tab_strip::flare(tab_strip::Side::Left, theme.card_bg, theme.tab_bar_bg))
+                        .child(tab_strip::flare(tab_strip::Side::Right, theme.card_bg, theme.tab_bar_bg))
+                })
+                .when(!active, |d| d.hover(|s| s.bg(theme.button_hover_bg).text_color(theme.tab_active_fg)))
+                .child(icon(glyph, 14.).text_color(fg))
+                .child(div().min_w_0().truncate().child(title))
                 .on_click(cx.listener(move |this, _, window, cx| this.show_left_view(view, window, cx)))
                 .into_any_element()
         };
-        let tabs = vec![
-            tab("left-explorer", icons::FILES, LeftView::Explorer, cx),
-            tab("left-source-control", icons::SOURCE_CONTROL, LeftView::SourceControl, cx),
-        ];
-        let card = card(theme).w(px(self.files_width)).flex_none().child(icon_strip(theme, tabs));
+        let tab_bar = div()
+            .flex()
+            .flex_none()
+            .items_end()
+            .h(px(TERMINAL_TAB_HEIGHT))
+            .px(px(tab_strip::RADIUS))
+            .bg(theme.tab_bar_bg)
+            .overflow_hidden()
+            .child(tab("left-explorer", icons::FILES, "Explorer", LeftView::Explorer, cx))
+            .child(tab("left-source-control", icons::SOURCE_CONTROL, "Source Control", LeftView::SourceControl, cx));
+        let card = card(theme).w(px(self.files_width)).flex_none().child(tab_bar);
         match self.left_view {
             LeftView::Explorer => card
                 .child(title_row(theme, "Explorer", vec![icon_button(theme, icons::ELLIPSIS, true)]))
@@ -1267,11 +1295,10 @@ impl Project {
             let look = match &tab.item {
                 EditorItem::File(editor) => {
                     let editor = editor.read(cx);
-                    let (glyph, color) = icons::for_file(&editor.path);
                     TabLook {
                         title: editor.name().to_string(),
-                        glyph,
-                        glyph_color: color.map(|c| gpui::rgb(c).into()),
+                        glyph: icons::for_file(&editor.path),
+                        glyph_color: None,
                         title_color: None,
                         preview: tab.preview,
                         dirty: editor.is_dirty(),
@@ -1665,32 +1692,6 @@ fn card(theme: &Theme) -> Div {
         .border_1()
         .border_color(theme.card_border)
         .bg(theme.card_bg)
-}
-
-/// The icon row at the top of a side card (VS Code's activity bar, moved into the card).
-fn icon_strip(theme: &Theme, icons: Vec<AnyElement>) -> Div {
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap_1()
-        .h(px(ICON_STRIP_HEIGHT))
-        .px_2()
-        .border_b_1()
-        .border_color(theme.card_border)
-        .children(icons)
-}
-
-fn strip_icon(theme: &Theme, glyph: &'static str, active: bool) -> AnyElement {
-    div()
-        .flex()
-        .items_center()
-        .justify_center()
-        .size(px(26.))
-        .rounded_md()
-        .when(active, |d| d.bg(theme.button_hover_bg))
-        .child(icon(glyph, 16.).text_color(if active { theme.foreground } else { theme.description }))
-        .into_any_element()
 }
 
 /// "Source Control ⋯": bold title on the left, actions on the right.

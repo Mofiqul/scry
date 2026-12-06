@@ -186,6 +186,8 @@ Each part of the mockup maps to the VS Code element it should feel like:
 
 - **Theme**: VS Code's "2026 Dark" and "2026 Light" themes (`theme-defaults/themes/2026-*.json`),
   following the OS appearance; the diff card uses the editor colour, darker than the side cards.
+  Dark tab bars are VS Code's `#202122` (sampled from VS Code), so the active tab, in the editor
+  colour `#121314`, stands out from the bar.
   UI font: system font (SF Pro on macOS); code font: a monospace font (SF Mono / Menlo by default,
   configurable). Icons: VS Code's Codicons (CC-BY 4.0), bundled as SVGs (GPUI won't load the Codicons font
   because it has no `m` glyph)
@@ -201,13 +203,20 @@ Each part of the mockup maps to the VS Code element it should feel like:
   bar (it has the body's color and flows into it), with rounded top corners and concave rounded
   bottom corners curving out into the title bar, and a close `×`; others are dimmed and show `×` on hover (or a `●` when their repo changed in the background);
   "+" opens a project. Drag tabs to reorder
-- **Side cards** start with a small icon strip (like VS Code's activity bar moved into the card),
-  then a title row with actions on the right
+- **Side cards** start with a tab bar (the left card's Explorer / Source Control tabs, the right
+  card's terminal tabs, both styled alike), then a title row with actions on the right
+- **File icons**: VS Code's built-in "Modern" file icon theme (MIT, monochrome SVGs, bundled from
+  VS Code by `scripts/gen-file-icons.py`, which also writes the lookup table): looked up like VS
+  Code, by file name, then extension longest first (`d.ts` before `ts`), then the extensions and
+  file names of the languages the theme maps (from VS Code's built-in language contributions),
+  else the plain file icon; folders use the theme's folder / open-folder icons. Icons take the
+  label's color, git status colors included (as VS Code draws this theme). Used in the Explorer,
+  the Source Control list and editor tabs
 - **File list = VS Code's Source Control view**:
   - "Source Control" title row with a `⋯` menu; collapsible groups (Staged Changes / Changes /
     Merge Changes) with count badges
-  - Rows: file-type icon (Codicons, tinted per language/kind), file name, dimmed folder path, and
-    the status letter on the right
+  - Rows: file-type icon (see File icons, in the status color), file name, dimmed folder path,
+    and the status letter on the right
     (M, A, D, R, U, C) in the 2026 themes' git decoration colors (dark): modified `#E5BA7D`,
     added/untracked/renamed `#73C991`, deleted and conflict `#F48771`
   - List / tree view toggle (title-bar button, saved per tab); the tree compacts single-child
@@ -257,9 +266,10 @@ The original request: a VS Code-style file tree on the left pane, tabbed with So
 tabbed editor in the middle pane (gpui-kit's editor, https://gpui-kit.com/component/editor/);
 tree-sitter syntax highlighting; LSP support; full vim mode. In detail:
 
-- **Left pane tabs**: the icon row at the top of the left card becomes tabs, Explorer and Source
-  Control (Codicons `files` and `source-control`, the active one highlighted, like VS Code's
-  activity bar). The choice is kept per project tab (Source Control by default); ⇧⌘E shows the
+- **Left pane tabs**: tabs at the top of the left card, Explorer and Source Control (Codicons
+  `files` and `source-control` with their titles), styled like the right card's terminal tabs:
+  on the tab bar color, the active one in the card's color with rounded top corners and flares
+  so it flows into the pane below; titles truncate when the pane is narrow. The choice is kept per project tab (Source Control by default); ⇧⌘E shows the
   Explorer, ⌃⇧G Source Control, each focusing its list
 - **Explorer = VS Code's file explorer**:
   - Every file in the repo: tracked and untracked; gitignored ones dimmed (and folders like

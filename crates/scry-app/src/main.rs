@@ -5,6 +5,7 @@ mod completion;
 mod diff_view;
 mod editor_area;
 mod file_editor;
+mod file_icons_table;
 mod hover;
 mod markdown_highlight;
 mod markdown_preview;

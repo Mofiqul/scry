@@ -1,0 +1,2 @@
+VS Code's Modern file icon theme (theme-modern-icons, built into Visual Studio Code),
+Copyright (c) Microsoft Corporation, MIT License: https://github.com/microsoft/vscode

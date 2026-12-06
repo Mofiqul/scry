@@ -107,12 +107,13 @@ impl Theme {
 
             title_bar: rgb(0x191a1b),
             tab_active_bg: rgb(0x121314),
-            tab_inactive_bg: rgb(0x191a1b),
+            tab_inactive_bg: rgb(0x202122),
             tab_active_fg: rgb(0xbfbfbf),
             tab_inactive_fg: rgb(0x8c8c8c),
             tab_active_border_top: rgb(0x3994bc),
             tab_hover_bg: rgb(0x121314),
-            tab_bar_bg: rgb(0x161718),
+            // VS Code's dark tab bar (sampled), so the active tab (the editor colour) stands out.
+            tab_bar_bg: rgb(0x202122),
 
             side_bar: rgb(0x191a1b),
             side_bar_title: rgb(0xbfbfbf),

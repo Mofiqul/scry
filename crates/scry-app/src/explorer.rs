@@ -436,7 +436,7 @@ impl Explorer {
                 let status = self.folder_statuses.get(path).copied();
                 let color = self.name_color(theme, status, *ignored);
                 base.child(chevron(open).text_color(theme.description))
-                    .child(icon(if open { icons::FOLDER_OPENED } else { icons::FOLDER }, 16.).text_color(theme.description))
+                    .child(icon(icons::for_folder(open), 16.).text_color(color))
                     .child(div().flex_1().min_w_0().truncate().text_color(color).child(name.clone()))
                     .when_some(status, |d, status| d.child(icon(icons::CIRCLE_FILLED, 8.).text_color(status_color(theme, status))))
                     .into_any_element()
@@ -444,9 +444,9 @@ impl Explorer {
             Row::File { path, name, ignored, .. } => {
                 let status = self.statuses.get(path).copied();
                 let color = self.name_color(theme, status, *ignored);
-                let (glyph, glyph_color) = icons::for_file(path);
+                // VS Code's Modern icons take the label's color (git status colors too).
                 base.child(div().w(px(16.)).flex_none()) // aligns with folder chevrons
-                    .child(icon(glyph, 16.).text_color(glyph_color.map(gpui::rgb).unwrap_or(theme.description)))
+                    .child(icon(icons::for_file(path), 16.).text_color(color))
                     .child(div().flex_1().min_w_0().truncate().text_color(color).child(name.clone()))
                     .when_some(status, |d, status| {
                         d.child(

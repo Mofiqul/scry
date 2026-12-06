@@ -121,6 +121,8 @@ pub struct FileEditor {
     /// A hover waiting for the mouse to rest on a word.
     _hover_task: Option<gpui::Task<()>>,
     hover_pending: Option<std::ops::Range<usize>>,
+    /// Closes the card shortly after the mouse leaves its word, so there's time to reach it.
+    _hover_close: Option<gpui::Task<()>>,
     /// Git gutter (spec: section 2): the repository root, the file's index version, and the marks.
     root: std::path::PathBuf,
     git_base: Option<String>,
@@ -185,7 +187,7 @@ impl FileEditor {
         let abs = root.join(&path);
         let language = scry_core::highlight::language_name(&path).unwrap_or("text");
         let path_for_language = path.clone();
-        let mut this = Self { path, abs, state: None, blocked: None, saved: String::new(), dirty: false, deleted: false, applying: false, conflict: None, vim: Vim::editable(), applied_caret: None, _intercept: None, language: scry_core::highlight::language_name(&path_for_language), lsp, _lsp_sync: None, provider: None, rename: None, _rename_task: None, completion: None, completer: None, _completion_task: None, own_edit: None, hover: None, _hover_task: None, hover_pending: None, root: root.to_path_buf(), git_base: None, gutter: None, _gutter_task: None, _git_base_task: None, preview: Preview::Off, focus_handle: cx.focus_handle(), after_cmd_k: false, md_preview: crate::markdown_preview::MarkdownPreview::new(), split: 0.5, split_dragging: false, split_bounds: Default::default(), last_editor_line: None, last_preview_line: None, editor_settle: 0, preview_settle: 0, preview_text_changed: false };
+        let mut this = Self { path, abs, state: None, blocked: None, saved: String::new(), dirty: false, deleted: false, applying: false, conflict: None, vim: Vim::editable(), applied_caret: None, _intercept: None, language: scry_core::highlight::language_name(&path_for_language), lsp, _lsp_sync: None, provider: None, rename: None, _rename_task: None, completion: None, completer: None, _completion_task: None, own_edit: None, hover: None, _hover_task: None, hover_pending: None, _hover_close: None, root: root.to_path_buf(), git_base: None, gutter: None, _gutter_task: None, _git_base_task: None, preview: Preview::Off, focus_handle: cx.focus_handle(), after_cmd_k: false, md_preview: crate::markdown_preview::MarkdownPreview::new(), split: 0.5, split_dragging: false, split_bounds: Default::default(), last_editor_line: None, last_preview_line: None, editor_settle: 0, preview_settle: 0, preview_text_changed: false };
         let vim_mode = cx.global::<Settings>().config.vim_mode;
         match read(&this.abs) {
             Ok(text) => {
@@ -756,30 +758,47 @@ impl FileEditor {
         let Some(word) = word else {
             self.hover_pending = None;
             self._hover_task = None;
-            if self.hover.take().is_some() {
-                cx.notify();
-            }
+            self.close_hover_soon(cx);
             return;
         };
-        if self.hover.as_ref().is_some_and(|h| h.word == word) || self.hover_pending.as_ref() == Some(&word) {
+        if self.hover.as_ref().is_some_and(|h| h.word == word) {
+            self._hover_close = None; // back on the word
             return;
         }
-        if self.hover.take().is_some() {
-            cx.notify();
+        if self.hover_pending.as_ref() == Some(&word) {
+            return;
         }
-        // VS Code's card opens above the line, below it near the top of the window.
+        self.close_hover_soon(cx);
+        // VS Code's card opens above the line, below it near the top of the window. It touches the
+        // word's line (overlapping it by a pixel), so the mouse can move straight onto it.
         let line_height = state.read(cx).prepaint_caret_geometry().map_or(px(20.), |g| g.line_height());
-        let above = event.position.y > px(260.);
-        let anchor = if above {
-            gpui::point(event.position.x - px(12.), event.position.y - line_height / 2. - px(2.))
-        } else {
-            gpui::point(event.position.x - px(12.), event.position.y + line_height / 2. + px(2.))
-        };
+        let bounds = state.read(cx).range_to_bounds(&word).unwrap_or_else(|| {
+            gpui::Bounds::new(gpui::point(event.position.x, event.position.y - line_height / 2.), gpui::size(px(0.), line_height))
+        });
+        let above = bounds.top() > px(260.);
+        let anchor = if above { gpui::point(bounds.left(), bounds.top() + px(1.)) } else { gpui::point(bounds.left(), bounds.bottom() - px(1.)) };
         self.hover_pending = Some(word.clone());
         let _ = (provider, window);
         self._hover_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(std::time::Duration::from_millis(350)).await;
             this.update(cx, |this, cx| this.request_hover(word, anchor, above, cx)).ok();
+        }));
+    }
+
+    /// Closes the hover card after a moment, unless the mouse reaches the card (or its word) first.
+    fn close_hover_soon(&mut self, cx: &mut Context<Self>) {
+        if self.hover.is_none() || self._hover_close.is_some() {
+            return;
+        }
+        self._hover_close = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(300)).await;
+            this.update(cx, |this, cx| {
+                this._hover_close = None;
+                if this.hover.take().is_some() {
+                    cx.notify();
+                }
+            })
+            .ok();
         }));
     }
 
@@ -853,6 +872,7 @@ impl FileEditor {
                     blocks.push(crate::hover::Block::Rule);
                     blocks.push(crate::hover::Block::Actions(links.iter().map(|l| l.title.clone()).collect()));
                 }
+                this._hover_close = None;
                 this.hover = (!blocks.is_empty()).then(|| HoverCard { blocks, links, anchor, above, word });
                 cx.notify();
             })
@@ -1518,9 +1538,10 @@ impl Render for FileEditor {
                 .id("hover-wrap")
                 // Leaving the card closes it (moving back over the word opens it again).
                 .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                    if !*hovered {
-                        this.hover = None;
-                        cx.notify();
+                    if *hovered {
+                        this._hover_close = None;
+                    } else {
+                        this.close_hover_soon(cx);
                     }
                 }))
                 .child(crate::hover::render(&hover.blocks, &theme, cx, {

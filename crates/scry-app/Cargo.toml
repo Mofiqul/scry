@@ -16,6 +16,8 @@ futures = "0.3"
 ghostty-vt = { version = "=0.9.0", default-features = false }
 portable-pty = "0.9.0"
 shlex = "2"
+# Discarded untracked files go to the Trash, not straight to deletion.
+trash = "5"
 unicode-segmentation = "1"
 
 [dev-dependencies]

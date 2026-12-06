@@ -8,6 +8,7 @@ pub mod filter;
 pub mod git;
 pub mod highlight;
 pub mod ipc;
+pub mod ops;
 pub mod repository;
 pub mod session;
 pub mod status;

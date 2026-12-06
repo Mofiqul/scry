@@ -100,6 +100,14 @@ impl TextInput {
         }
     }
 
+    pub fn set_placeholder(&mut self, placeholder: impl Into<SharedString>, cx: &mut Context<Self>) {
+        let placeholder = placeholder.into();
+        if placeholder != self.placeholder {
+            self.placeholder = placeholder;
+            cx.notify();
+        }
+    }
+
     pub fn focus(&self, window: &mut Window) {
         window.focus(&self.focus_handle);
     }

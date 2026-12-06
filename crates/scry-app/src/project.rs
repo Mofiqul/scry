@@ -157,6 +157,11 @@ impl Project {
                     .unwrap_or(1);
                 this.open_in_editor(change.clone(), line, cx);
             }
+            FileListEvent::Stage(changes) => this.run_git_action(changes.clone(), |repo, changes| repo.stage(changes), cx),
+            FileListEvent::Unstage(changes) => this.run_git_action(changes.clone(), |repo, changes| repo.unstage(changes), cx),
+            FileListEvent::Discard(changes) => this.run_git_action(changes.clone(), |repo, changes| repo.discard(changes, move_to_trash), cx),
+            FileListEvent::Commit { message, stage_all } => this.commit(message.clone(), *stage_all, cx),
+            FileListEvent::Notice(text) => this.show_message(text.clone(), false, cx),
         })
         .detach();
         cx.subscribe(&project.diff_view, |this, _, event, cx| match event {
@@ -231,6 +236,63 @@ impl Project {
 
     /// Reloads the branch, `git status` and the selected file's diff on a background thread.
     /// Requests that arrive while a refresh runs are merged into one follow-up refresh.
+    // MARK: Source control actions (spec: Source control actions)
+
+    /// Runs a stage / unstage / discard off the UI thread, then refreshes the list straight away
+    /// (the watcher would notice too, a little later). Failures show git's message.
+    fn run_git_action(
+        &mut self,
+        changes: Vec<Change>,
+        action: fn(&Repository, &[Change]) -> Result<(), scry_core::git::GitError>,
+        cx: &mut Context<Self>,
+    ) {
+        let repository = self.repository.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move { action(&repository, &changes) }).await;
+            this.update(cx, |this, cx| {
+                if let Err(error) = result {
+                    this.show_message(error.to_string(), true, cx);
+                }
+                this.refresh(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Commits in the background (hooks can take a while). Success clears the message; a failure
+    /// shows git's full output (e.g. a hook's complaints) in a dialog.
+    fn commit(&mut self, message: String, stage_all: bool, cx: &mut Context<Self>) {
+        self.file_list.update(cx, |list, cx| list.set_committing(true, cx));
+        let repository = self.repository.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move { repository.commit(&message, stage_all) }).await;
+            this.update(cx, |this, cx| {
+                this.file_list.update(cx, |list, cx| {
+                    list.set_committing(false, cx);
+                    if result.is_ok() {
+                        list.commit_succeeded(cx);
+                    }
+                });
+                if let Ok(id) = &result {
+                    this.show_message(format!("Committed {id}"), false, cx);
+                }
+                this.refresh(cx);
+            })
+            .ok();
+            if let Err(error) = result
+                && let Ok(Some(window)) = cx.update(|cx| cx.active_window())
+            {
+                window
+                    .update(cx, |_, window, cx| {
+                        let _ = window.prompt(gpui::PromptLevel::Warning, "Commit failed", Some(&error.0), &["OK"], cx);
+                    })
+                    .ok();
+            }
+        })
+        .detach();
+    }
+
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         if self.refreshing {
             self.refresh_again = true;
@@ -1079,4 +1141,14 @@ mod terminal_tab_tests {
         assert_eq!(active_after_removal(0, 0), 0, "the active first tab: the new first tab");
         assert_eq!(active_after_removal(4, 4), 3, "the active last tab: the new last tab");
     }
+}
+
+/// Discarded untracked files go to the Trash (spec: never deleted outright). Uses the system's
+/// file manager call rather than scripting Finder, which would ask for automation permission and
+/// can leave `.DS_Store` files in the repo.
+fn move_to_trash(path: &std::path::Path) -> std::io::Result<()> {
+    use trash::macos::{DeleteMethod, TrashContextExtMacos};
+    let mut context = trash::TrashContext::default();
+    context.set_delete_method(DeleteMethod::NsFileManager);
+    context.delete(path).map_err(|e| std::io::Error::other(e.to_string()))
 }

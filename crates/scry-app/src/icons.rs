@@ -36,6 +36,9 @@ macro_rules! icons {
 
 icons! {
     ADD => "add",
+    CHECK => "check",
+    DISCARD => "discard",
+    REMOVE => "remove",
     BOOK => "book",
     DATABASE => "database",
     FILE_BINARY => "file-binary",

@@ -35,6 +35,10 @@ pub struct Theme {
 
     pub badge_bg: Rgba,
     pub badge_fg: Rgba,
+    /// Primary button (the Commit button).
+    pub button_bg: Rgba,
+    pub button_hover: Rgba,
+    pub button_fg: Rgba,
     pub button_hover_bg: Rgba,
 
     pub status_bar: Rgba,
@@ -121,6 +125,9 @@ impl Theme {
 
             badge_bg: rgb(0x307e9f),
             badge_fg: rgb(0xffffff),
+            button_bg: rgb(0x297aa0),
+            button_hover: rgb(0x2b7da3),
+            button_fg: rgb(0xffffff),
             button_hover_bg: rgba(0xffffff14),
 
             status_bar: rgb(0x191a1b),
@@ -191,6 +198,9 @@ impl Theme {
 
             badge_bg: rgb(0x0069cc),
             badge_fg: rgb(0xffffff),
+            button_bg: rgb(0x0069cc),
+            button_hover: rgb(0x0063c1),
+            button_fg: rgb(0xffffff),
             button_hover_bg: rgba(0x0000001f),
 
             status_bar: rgb(0xfafafd),

@@ -25,9 +25,16 @@ const GROUPS: [Group; 3] = [Group::Merge, Group::Staged, Group::Changes];
 pub enum FileListEvent {
     /// A file row was selected (`None`: a group header, or nothing).
     SelectionChanged(Option<Change>),
-    /// Enter / `o` / double-click on a file (opens it in the editor, later milestone).
-    #[allow(dead_code)] // read once open-in-editor lands
+    /// Enter / `o` / double-click on a file, or its "open file" action: open it in the editor.
     Open(Change),
+    /// Source control actions (spec: Source control actions). Discards are already confirmed.
+    Stage(Vec<Change>),
+    Unstage(Vec<Change>),
+    Discard(Vec<Change>),
+    /// Commit the index (or everything, when `stage_all`) with this message.
+    Commit { message: String, stage_all: bool },
+    /// A hint for the status bar (e.g. "Enter a commit message").
+    Notice(String),
 }
 
 #[derive(Clone)]
@@ -113,6 +120,9 @@ pub struct FileList {
     selected_key: Option<(Group, Option<String>)>,
     list_focus: FocusHandle,
     filter_input: Entity<TextInput>,
+    commit_input: Entity<TextInput>,
+    /// A commit is running (the button is disabled until it finishes).
+    committing: bool,
     scroll: UniformListScrollHandle,
     /// Paths flashing because they just changed, with a generation number (restarts the fade).
     flashing: HashMap<String, u64>,
@@ -129,6 +139,7 @@ impl FileList {
             this.set_filter(text, cx);
         })
         .detach();
+        let commit_input = cx.new(|cx| TextInput::new("Message (⌘Enter to commit)", cx));
         Self {
             status: None,
             error: None,
@@ -141,6 +152,8 @@ impl FileList {
             selected_key: None,
             list_focus: cx.focus_handle(),
             filter_input,
+            commit_input,
+            committing: false,
             scroll: UniformListScrollHandle::new(),
             flashing: HashMap::new(),
             flash_generation: 0,
@@ -148,6 +161,11 @@ impl FileList {
     }
 
     pub fn set_status(&mut self, status: Status, cx: &mut Context<Self>) {
+        let placeholder = match &status.branch.head {
+            Some(branch) => format!("Message (⌘Enter to commit on \"{branch}\")"),
+            None => "Message (⌘Enter to commit)".to_string(),
+        };
+        self.commit_input.update(cx, |input, cx| input.set_placeholder(placeholder, cx));
         let first_load = self.status.is_none();
         self.status = Some(status);
         self.error = None;
@@ -158,6 +176,119 @@ impl FileList {
                 self.select(first_file, cx);
             }
         }
+    }
+
+    // MARK: Source control actions
+
+    /// The files a row stands for: the file itself, every (filtered) file of a group header, or
+    /// the files under a folder.
+    fn files_for(&self, row: &Row) -> Vec<Change> {
+        let in_group = |group: Group| -> Vec<Change> {
+            self.status
+                .as_ref()
+                .map(|s| s.group(group).filter(|c| filter::matches(&c.path, &self.filter)).cloned().collect())
+                .unwrap_or_default()
+        };
+        match row {
+            Row::File(change, _) => vec![change.clone()],
+            Row::Header { group, .. } => in_group(*group),
+            Row::Folder { group, key, .. } => in_group(*group).into_iter().filter(|c| c.path.starts_with(key.as_str())).collect(),
+        }
+    }
+
+    /// Asks before discarding (spec: discard always asks first), then emits `Discard`.
+    fn request_discard(&mut self, changes: Vec<Change>, window: &mut Window, cx: &mut Context<Self>) {
+        if changes.is_empty() {
+            return;
+        }
+        let untracked = changes.iter().filter(|c| c.status == FileStatus::Untracked).count();
+        let (title, detail, button) = match changes.as_slice() {
+            [one] => {
+                let name = one.path.rsplit('/').next().unwrap_or(&one.path).to_string();
+                if untracked == 1 {
+                    (format!("Discard “{name}”?"), "The file isn’t tracked by git. It will be moved to the Trash.".to_string(), "Move to Trash")
+                } else {
+                    (format!("Discard changes in “{name}”?"), "The file goes back to its staged version. This can’t be undone.".to_string(), "Discard Changes")
+                }
+            }
+            many => {
+                let tracked = many.len() - untracked;
+                let mut detail = Vec::new();
+                if tracked > 0 {
+                    detail.push(format!("{tracked} tracked file{} will go back to the staged version; this can’t be undone.", if tracked == 1 { "" } else { "s" }));
+                }
+                if untracked > 0 {
+                    detail.push(format!("{untracked} untracked file{} will be moved to the Trash.", if untracked == 1 { "" } else { "s" }));
+                }
+                (format!("Discard changes in {} files?", many.len()), detail.join(" "), "Discard All")
+            }
+        };
+        let answer = window.prompt(gpui::PromptLevel::Warning, &title, Some(&detail), &[button, "Cancel"], cx);
+        cx.spawn(async move |this, cx| {
+            if answer.await == Ok(0) {
+                this.update(cx, |_, cx| cx.emit(FileListEvent::Discard(changes))).ok();
+            }
+        })
+        .detach();
+    }
+
+    /// The Commit button / ⌘Enter: checks the message and what's staged, then emits `Commit`.
+    fn request_commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.committing {
+            return;
+        }
+        let message = self.commit_input.read(cx).text().trim().to_string();
+        if message.is_empty() {
+            cx.emit(FileListEvent::Notice("Enter a commit message first".into()));
+            self.commit_input.read(cx).focus(window);
+            return;
+        }
+        let Some(status) = &self.status else { return };
+        let staged = status.group(Group::Staged).count();
+        let conflicts = status.group(Group::Merge).count();
+        let changes = status.group(Group::Changes).count();
+        if staged > 0 {
+            cx.emit(FileListEvent::Commit { message, stage_all: false });
+        } else if conflicts > 0 {
+            cx.emit(FileListEvent::Notice("Resolve and stage the merge conflicts first".into()));
+        } else if changes == 0 {
+            cx.emit(FileListEvent::Notice("There are no changes to commit".into()));
+        } else {
+            // VS Code's "smart commit": offer to commit everything.
+            let answer = window.prompt(
+                gpui::PromptLevel::Info,
+                "There are no staged changes to commit.",
+                Some("Stage all your changes and commit them directly?"),
+                &["Stage All & Commit", "Cancel"],
+                cx,
+            );
+            cx.spawn(async move |this, cx| {
+                if answer.await == Ok(0) {
+                    this.update(cx, |_, cx| cx.emit(FileListEvent::Commit { message, stage_all: true })).ok();
+                }
+            })
+            .detach();
+        }
+    }
+
+    fn on_commit_changes(&mut self, _: &CommitChanges, window: &mut Window, cx: &mut Context<Self>) {
+        self.request_commit(window, cx);
+    }
+
+    fn on_leave_commit_box(&mut self, _: &LeaveCommitBox, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_list(window);
+        cx.notify();
+    }
+
+    /// While a commit runs the button is disabled; the project calls this before and after.
+    pub fn set_committing(&mut self, committing: bool, cx: &mut Context<Self>) {
+        self.committing = committing;
+        cx.notify();
+    }
+
+    /// The commit went through: clear the message.
+    pub fn commit_succeeded(&mut self, cx: &mut Context<Self>) {
+        self.commit_input.update(cx, |input, cx| input.set_text("", cx));
     }
 
     pub fn is_tree(&self) -> bool {
@@ -420,6 +551,7 @@ impl Render for FileList {
         let theme = Theme::get(cx).clone();
         let list_focused = self.list_focus.is_focused(window);
         let filter_focused = self.filter_input.read(cx).is_focused(window);
+        let commit_focused = self.commit_input.read(cx).is_focused(window);
 
         let body: AnyElement = if let Some(error) = &self.error {
             placeholder(&theme, error.clone())
@@ -449,6 +581,7 @@ impl Render for FileList {
             .flex_col()
             .size_full()
             .min_h_0()
+            .child(self.render_commit_box(&theme, commit_focused, cx))
             .child(
                 div()
                     .id("file-list")
@@ -478,6 +611,7 @@ impl FileList {
         let is_selected = self.selected == Some(index);
         let row = div()
             .id(("file-row", index))
+            .group(row_group(index))
             .flex()
             .items_center()
             .h(px(ROW_HEIGHT))
@@ -505,6 +639,7 @@ impl FileList {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(group_title(group)),
                     )
+                    .child(self.row_actions(index, None, is_selected, theme, cx))
                     .child(
                         div()
                             .px_1p5()
@@ -529,6 +664,7 @@ impl FileList {
                     .child(icon(if collapsed { icons::CHEVRON_RIGHT } else { icons::CHEVRON_DOWN }, 16.).text_color(theme.description))
                     .child(icon(if collapsed { icons::FOLDER } else { icons::FOLDER_OPENED }, 16.).text_color(theme.description))
                     .child(div().flex_1().min_w_0().truncate().child(name.clone()))
+                    .child(self.row_actions(index, None, is_selected, theme, cx))
                     .child(div().text_size(px(11.)).text_color(theme.description).child(count.to_string()))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.focus_list(window);
@@ -557,6 +693,7 @@ impl FileList {
                     .child(div().flex_none().text_color(color).when(deleted, |d| d.line_through()).child(name))
                     // The tree already shows the folder.
                     .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(theme.description).child(if self.tree { String::new() } else { dir }))
+                    .child(self.row_actions(index, Some(change.clone()), is_selected, theme, cx))
                     .child(
                         div()
                             .flex_none()
@@ -586,6 +723,106 @@ impl FileList {
                 }
             }
         }
+    }
+
+    /// The hover actions of a row (spec: row actions): open file (file rows), then discard and
+    /// stage for Changes, unstage for Staged Changes, stage for Merge Changes. Always shown on the
+    /// selected row; on the others when hovered.
+    fn row_actions(&self, index: usize, open: Option<Change>, selected: bool, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let row = self.rows[index].clone();
+        let group = match &row {
+            Row::Header { group, .. } | Row::Folder { group, .. } => *group,
+            Row::File(change, _) => change.group,
+        };
+        let button = |id: &'static str, glyph: &'static str| {
+            div()
+                .id((id, index))
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .size(px(20.))
+                .rounded_sm()
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.button_hover_bg))
+                .child(icon(glyph, 16.).text_color(theme.foreground))
+        };
+        let mut actions = div().flex().flex_none().items_center().gap_0p5();
+        if let Some(change) = open {
+            actions = actions.child(button("open-file", icons::GO_TO_FILE).on_click(cx.listener(move |_, _, _, cx| {
+                cx.stop_propagation();
+                cx.emit(FileListEvent::Open(change.clone()));
+            })));
+        }
+        if group == Group::Changes {
+            let row = row.clone();
+            actions = actions.child(button("discard", icons::DISCARD).on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                let files = this.files_for(&row);
+                this.request_discard(files, window, cx);
+            })));
+        }
+        let (id, glyph) = if group == Group::Staged { ("unstage", icons::REMOVE) } else { ("stage", icons::ADD) };
+        actions = actions.child(button(id, glyph).on_click(cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
+            let files = this.files_for(&row);
+            if !files.is_empty() {
+                cx.emit(if group == Group::Staged { FileListEvent::Unstage(files) } else { FileListEvent::Stage(files) });
+            }
+        })));
+        actions.when(!selected, |d| d.invisible().group_hover(row_group(index), |s| s.visible()))
+    }
+
+    /// The commit message field and the Commit button (spec: commit box).
+    fn render_commit_box(&self, theme: &Theme, focused: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let can_commit = !self.committing;
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap_1p5()
+            .px_2()
+            .pt_1()
+            .pb_2()
+            .child(
+                div()
+                    .id("commit-message")
+                    .key_context("CommitBox")
+                    .on_action(cx.listener(Self::on_commit_changes))
+                    .on_action(cx.listener(Self::on_leave_commit_box))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.commit_input.read(cx).focus(window);
+                        cx.notify();
+                    }))
+                    .flex()
+                    .items_center()
+                    .h(px(26.))
+                    .px_2()
+                    .rounded_md()
+                    .bg(theme.input_bg)
+                    .border_1()
+                    .border_color(if focused { theme.focus_border } else { theme.input_border })
+                    .cursor_text()
+                    .child(self.commit_input.clone()),
+            )
+            .child(
+                div()
+                    .id("commit-button")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap_1()
+                    .h(px(26.))
+                    .rounded_md()
+                    .bg(theme.button_bg)
+                    .text_color(theme.button_fg)
+                    .text_size(px(13.))
+                    .when(can_commit, |d| d.cursor_pointer().hover(|s| s.bg(theme.button_hover)))
+                    .when(!can_commit, |d| d.opacity(0.6))
+                    .child(icon(icons::CHECK, 16.).text_color(theme.button_fg))
+                    .child(if self.committing { "Committing…" } else { "Commit" })
+                    .on_click(cx.listener(|this, _, window, cx| this.request_commit(window, cx))),
+            )
     }
 
     fn render_filter(&self, theme: &Theme, focused: bool, cx: &mut Context<Self>) -> impl IntoElement {
@@ -625,6 +862,11 @@ impl FileList {
                 }),
         )
     }
+}
+
+/// Hover group name of a row, so its actions show while the row is hovered.
+fn row_group(index: usize) -> gpui::SharedString {
+    format!("file-row-{index}").into()
 }
 
 fn group_title(group: Group) -> &'static str {
@@ -796,6 +1038,27 @@ mod tests {
         // Back to the flat list.
         list.update(cx, |l, cx| l.set_tree(false, cx));
         list.read_with(cx, |l, _| assert_eq!(rows(l).len(), 5));
+    }
+
+    #[gpui::test]
+    fn actions_apply_to_the_file_the_group_or_the_folder(cx: &mut TestAppContext) {
+        let (list, _) = setup(cx);
+        let paths = |changes: Vec<Change>| changes.into_iter().map(|c| c.path).collect::<Vec<_>>();
+        list.update(cx, |l, cx| {
+            // Rows: # Staged (1), lib.rs, # Changes (3), gone.txt, notes.md, src/main.rs
+            assert_eq!(paths(l.files_for(&l.rows[1].clone())), ["lib.rs"]);
+            assert_eq!(paths(l.files_for(&l.rows[2].clone())), ["gone.txt", "notes.md", "src/main.rs"]);
+            // A filter narrows what a group action touches to what's shown.
+            l.set_filter("*.md".into(), cx);
+            let header = l.rows.iter().position(|r| matches!(r, Row::Header { group: Group::Changes, .. })).unwrap();
+            assert_eq!(paths(l.files_for(&l.rows[header].clone())), ["notes.md"]);
+            l.set_filter(String::new(), cx);
+            // In the tree, a folder stands for the files under it (`src/` must not match `srcx/`).
+            l.set_status(status(&[(".M", "src/main.rs"), (".M", "src/ui/tab.rs"), ("??", "srcx/other.rs")]), cx);
+            l.set_tree(true, cx);
+            let folder = l.rows.iter().position(|r| matches!(r, Row::Folder { name, .. } if name == "src")).unwrap();
+            assert_eq!(paths(l.files_for(&l.rows[folder].clone())), ["src/main.rs", "src/ui/tab.rs"]);
+        });
     }
 
     #[gpui::test]

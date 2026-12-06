@@ -43,6 +43,9 @@ actions!(diff_view, [NextChange, PreviousChange]);
 // Filter field (key context "FileFilter").
 actions!(file_filter, [ClearFilter, AcceptFilter]);
 
+// Commit message field (key context "CommitBox").
+actions!(commit_box, [CommitChanges, LeaveCommitBox]);
+
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
@@ -99,6 +102,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("[ c", PreviousChange, Some("FileList && vim")),
         KeyBinding::new("f7", NextChange, None),
         KeyBinding::new("shift-f7", PreviousChange, None),
+        KeyBinding::new("cmd-enter", CommitChanges, Some("CommitBox")),
+        KeyBinding::new("escape", LeaveCommitBox, Some("CommitBox")),
         KeyBinding::new("escape", ClearFilter, Some("FileFilter")),
         KeyBinding::new("enter", AcceptFilter, Some("FileFilter")),
         KeyBinding::new("down", AcceptFilter, Some("FileFilter")),

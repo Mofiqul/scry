@@ -1,6 +1,7 @@
 # Scry
 
-Scry is a lightweight, real-time Git source-control viewer that monitors your repositories for
+Scry is a lightweight, real-time Git source-control viewer (with VS Code's basic stage, discard
+and commit actions) that monitors your repositories for
 live changes made by you or your AI coding agents. It looks like VS Code's Source Control view,
 shows side-by-side and inline diffs outside your editor, and lets you jump straight into any file
 using your preferred editor with a single click.
@@ -16,6 +17,22 @@ using your preferred editor with a single click.
 - Update live (within ~200 ms) as files change on disk or in the git index; rows of files that just
   changed flash briefly (an accent highlight fading over ~1.2 s)
 - Open the selected file in your editor of choice by click or keybind, at the current line
+- Source control actions, like VS Code's Source Control view:
+  - Commit box at the top of the file list: a message field (placeholder
+    `Message (⌘Enter to commit on "<branch>")`) and a full-width blue Commit button; ⌘Enter in the
+    field also commits. Empty message: nothing happens but a status-bar hint. Nothing staged but
+    changes present: ask "Stage all your changes and commit them directly?" (stages everything,
+    untracked included). Commits run git's hooks in the background; failures show git's output in
+    a dialog; success clears the message and shows the new commit's short id
+  - Row actions on hover (and on the selected row), right of the name: open file, then
+    - Changes: discard, stage (`+`)
+    - Staged Changes: unstage (`−`)
+    - Merge Changes: stage (marks the conflict resolved)
+  - The same actions on group headers (for every file in the group) and, in the tree view, on
+    folders (for the files under them)
+  - Discard always asks first, naming the file (or the count). Tracked files are restored from the
+    index; untracked files are moved to the Trash (never deleted outright)
+  - Paths go to git literally (`--literal-pathspecs`); the list refreshes right after each action
 - Support tabs: each tab opens one project (git repo)
   - Open via folder picker, drag and drop, or `scry <path>...` from the CLI
   - `scry <path>` while running adds a tab to the open window (single instance)

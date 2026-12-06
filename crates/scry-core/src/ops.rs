@@ -8,6 +8,13 @@ use crate::git::{self, GitError};
 use crate::repository::Repository;
 use crate::status::{Change, FileStatus};
 
+/// How to commit (see [`Repository::commit`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CommitOptions {
+    pub stage_all: bool,
+    pub amend: bool,
+}
+
 /// Every path a change touches (a rename's old path too, so unstaging it restores both sides).
 fn paths(changes: &[Change]) -> Vec<&str> {
     let mut paths: Vec<&str> = changes
@@ -65,14 +72,49 @@ impl Repository {
         Ok(())
     }
 
-    /// Commits the index with `message`, staging everything first when `stage_all` is set.
-    /// Returns the new commit's short id.
-    pub fn commit(&self, message: &str, stage_all: bool) -> Result<String, GitError> {
-        if stage_all {
+    /// Commits the index with `message`. Returns the new commit's short id.
+    /// - `stage_all` stages everything first (untracked files included);
+    /// - `amend` rewrites the last commit instead; an empty message keeps its old message.
+    pub fn commit(&self, message: &str, options: CommitOptions) -> Result<String, GitError> {
+        if options.stage_all {
             git::run(&["add", "--all"], self.root())?;
         }
-        git::run(&["commit", "--quiet", "-m", message], self.root())?;
+        let mut args = vec!["commit", "--quiet"];
+        if options.amend {
+            args.push("--amend");
+        }
+        if options.amend && message.trim().is_empty() {
+            args.push("--no-edit");
+        } else {
+            args.extend(["-m", message]);
+        }
+        git::run(&args, self.root())?;
         Ok(git::run(&["rev-parse", "--short", "HEAD"], self.root())?.trim().to_string())
+    }
+
+    /// Pushes the current branch. Without an upstream it's published to `origin` (or the only
+    /// remote) with `--set-upstream`. Returns where it went, e.g. `origin/main`.
+    pub fn push(&self) -> Result<String, GitError> {
+        let upstream = |repo: &Self| {
+            git::run(&["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"], repo.root())
+                .map(|s| s.trim().to_string())
+        };
+        if let Ok(upstream) = upstream(self) {
+            git::run(&["push", "--quiet"], self.root())?;
+            return Ok(upstream);
+        }
+        let remotes: Vec<String> = git::run(&["remote"], self.root())?.lines().map(str::to_string).collect();
+        let remote = if remotes.iter().any(|r| r == "origin") {
+            "origin".to_string()
+        } else if let [only] = remotes.as_slice() {
+            only.clone()
+        } else if remotes.is_empty() {
+            return Err(GitError("this repository has no remote to push to".into()));
+        } else {
+            return Err(GitError(format!("no upstream branch, and several remotes ({}): push from a terminal", remotes.join(", "))));
+        };
+        git::run(&["push", "--quiet", "--set-upstream", &remote, "HEAD"], self.root())?;
+        Ok(upstream(self).unwrap_or(remote))
     }
 
     fn has_head(&self) -> bool {
@@ -192,13 +234,52 @@ mod tests {
         std::fs::write(temp.0.join("new.txt"), "n\n").unwrap();
         repository.stage(&[find(&repository, Group::Changes, "tracked.txt")]).unwrap();
 
-        let id = repository.commit("Change tracked", false).unwrap();
+        let id = repository.commit("Change tracked", CommitOptions::default()).unwrap();
         assert!(!id.is_empty());
         assert_eq!(summary(&repository), [(Group::Changes, 'U', "new.txt".to_string())], "only staged work committed");
         assert_eq!(git::run(&["log", "-1", "--format=%s"], &temp.0).unwrap().trim(), "Change tracked");
 
-        repository.commit("Add the rest", true).unwrap();
+        repository.commit("Add the rest", CommitOptions { stage_all: true, amend: false }).unwrap();
         assert!(summary(&repository).is_empty(), "stage_all includes untracked files");
-        assert!(repository.commit("Nothing", false).is_err(), "nothing to commit is an error");
+        assert!(repository.commit("Nothing", CommitOptions::default()).is_err(), "nothing to commit is an error");
+    }
+
+    fn last_subject(dir: &Path) -> String {
+        git::run(&["log", "-1", "--format=%s"], dir).unwrap().trim().to_string()
+    }
+
+    #[test]
+    fn amend_rewrites_the_last_commit_keeping_its_message_when_empty() {
+        let (temp, repository) = repo_with_commit();
+        git(&temp.0, &["config", "user.name", "Scry"]);
+        git(&temp.0, &["config", "user.email", "scry@example.com"]);
+        let count = || git::run(&["rev-list", "--count", "HEAD"], &temp.0).unwrap().trim().to_string();
+
+        std::fs::write(temp.0.join("tracked.txt"), "fixed\n").unwrap();
+        repository.stage(&[find(&repository, Group::Changes, "tracked.txt")]).unwrap();
+        repository.commit("", CommitOptions { amend: true, ..Default::default() }).unwrap();
+        assert_eq!((count(), last_subject(&temp.0)), ("1".into(), "first".into()), "same commit, old message");
+        assert!(summary(&repository).is_empty(), "the staged fix went into it");
+
+        repository.commit("Better message", CommitOptions { amend: true, ..Default::default() }).unwrap();
+        assert_eq!((count(), last_subject(&temp.0)), ("1".into(), "Better message".into()));
+    }
+
+    #[test]
+    fn push_publishes_a_new_branch_then_pushes_to_its_upstream() {
+        let (temp, repository) = repo_with_commit();
+        git(&temp.0, &["config", "user.name", "Scry"]);
+        git(&temp.0, &["config", "user.email", "scry@example.com"]);
+        assert!(repository.push().unwrap_err().0.contains("no remote"));
+
+        let remote = crate::repository::tests::TempDir::new("scry-remote");
+        git::run(&["init", "--quiet", "--bare"], &remote.0).unwrap();
+        git(&temp.0, &["remote", "add", "origin", remote.0.to_str().unwrap()]);
+        assert_eq!(repository.push().unwrap(), "origin/main", "published with an upstream");
+
+        std::fs::write(temp.0.join("tracked.txt"), "two\n").unwrap();
+        repository.commit("Second", CommitOptions { stage_all: true, amend: false }).unwrap();
+        assert_eq!(repository.push().unwrap(), "origin/main");
+        assert_eq!(git::run(&["log", "-1", "--format=%s", "main"], &remote.0).unwrap().trim(), "Second");
     }
 }

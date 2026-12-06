@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 scry-core.workspace = true
 gpui.workspace = true
+gpui-kit.workspace = true
 anyhow = "1"
 futures = "0.3"
 ghostty-vt = { version = "=0.9.0", default-features = false }

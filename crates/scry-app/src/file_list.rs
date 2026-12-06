@@ -21,6 +21,15 @@ const ROW_HEIGHT: f32 = 22.0;
 const FLASH_DURATION: Duration = Duration::from_millis(1200);
 const GROUPS: [Group; 3] = [Group::Merge, Group::Staged, Group::Changes];
 
+/// The Commit button's menu (spec: split button).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommitMode {
+    Commit,
+    /// Rewrite the last commit (an empty message keeps the old one).
+    Amend,
+    CommitAndPush,
+}
+
 /// What the project needs to know about.
 pub enum FileListEvent {
     /// A file row was selected (`None`: a group header, or nothing).
@@ -32,7 +41,7 @@ pub enum FileListEvent {
     Unstage(Vec<Change>),
     Discard(Vec<Change>),
     /// Commit the index (or everything, when `stage_all`) with this message.
-    Commit { message: String, stage_all: bool },
+    Commit { message: String, stage_all: bool, mode: CommitMode },
     /// A hint for the status bar (e.g. "Enter a commit message").
     Notice(String),
 }
@@ -123,6 +132,8 @@ pub struct FileList {
     commit_input: Entity<TextInput>,
     /// A commit is running (the button is disabled until it finishes).
     committing: bool,
+    /// The Commit button's menu is open.
+    commit_menu: bool,
     scroll: UniformListScrollHandle,
     /// Paths flashing because they just changed, with a generation number (restarts the fade).
     flashing: HashMap<String, u64>,
@@ -154,6 +165,7 @@ impl FileList {
             filter_input,
             commit_input,
             committing: false,
+            commit_menu: false,
             scroll: UniformListScrollHandle::new(),
             flashing: HashMap::new(),
             flash_generation: 0,
@@ -233,14 +245,19 @@ impl FileList {
     }
 
     /// The Commit button / ⌘Enter: checks the message and what's staged, then emits `Commit`.
-    fn request_commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn request_commit(&mut self, mode: CommitMode, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_menu = false;
         if self.committing {
             return;
         }
         let message = self.commit_input.read(cx).text().trim().to_string();
+        if mode == CommitMode::Amend {
+            self.request_amend(message, window, cx);
+            return;
+        }
         if message.is_empty() {
             cx.emit(FileListEvent::Notice("Enter a commit message first".into()));
-            self.commit_input.read(cx).focus(window);
+            self.commit_input.update(cx, |v, cx| v.focus(window, cx));
             return;
         }
         let Some(status) = &self.status else { return };
@@ -248,7 +265,7 @@ impl FileList {
         let conflicts = status.group(Group::Merge).count();
         let changes = status.group(Group::Changes).count();
         if staged > 0 {
-            cx.emit(FileListEvent::Commit { message, stage_all: false });
+            cx.emit(FileListEvent::Commit { message, stage_all: false, mode });
         } else if conflicts > 0 {
             cx.emit(FileListEvent::Notice("Resolve and stage the merge conflicts first".into()));
         } else if changes == 0 {
@@ -264,19 +281,73 @@ impl FileList {
             );
             cx.spawn(async move |this, cx| {
                 if answer.await == Ok(0) {
-                    this.update(cx, |_, cx| cx.emit(FileListEvent::Commit { message, stage_all: true })).ok();
+                    this.update(cx, |_, cx| cx.emit(FileListEvent::Commit { message, stage_all: true, mode })).ok();
                 }
             })
             .detach();
         }
     }
 
+    /// Amend: needs a commit to amend; asks first if it's already pushed (rewriting it means the
+    /// next push needs `--force`).
+    fn request_amend(&mut self, message: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(branch) = self.status.as_ref().map(|s| s.branch.clone()) else { return };
+        if branch.oid.is_none() {
+            cx.emit(FileListEvent::Notice("There's no commit to amend yet".into()));
+            return;
+        }
+        let event = FileListEvent::Commit { message, stage_all: false, mode: CommitMode::Amend };
+        // With an upstream and nothing ahead of it, HEAD is already on the remote.
+        let pushed = branch.upstream.is_some() && branch.ahead == 0;
+        if !pushed {
+            cx.emit(event);
+            return;
+        }
+        let answer = window.prompt(
+            gpui::PromptLevel::Warning,
+            "The last commit has already been pushed.",
+            Some("Amending rewrites it, so the next push will need --force. Amend anyway?"),
+            &["Amend", "Cancel"],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if answer.await == Ok(0) {
+                this.update(cx, |_, cx| cx.emit(event)).ok();
+            }
+        })
+        .detach();
+    }
+
     fn on_commit_changes(&mut self, _: &CommitChanges, window: &mut Window, cx: &mut Context<Self>) {
-        self.request_commit(window, cx);
+        // From the list with no message yet: go type one.
+        if self.commit_input.read(cx).text().trim().is_empty() && !self.commit_input.read(cx).is_focused(window) {
+            self.commit_input.update(cx, |v, cx| v.focus(window, cx));
+            cx.emit(FileListEvent::Notice("Type a commit message, then ⌘Enter".into()));
+            cx.notify();
+            return;
+        }
+        self.request_commit(CommitMode::Commit, window, cx);
+    }
+
+    /// `d` / ⌘⌫: discard the selected file, group or folder (asks first). Staged files can't be
+    /// discarded directly (unstage them first, like VS Code).
+    fn on_discard_selected(&mut self, _: &DiscardSelected, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.selected.and_then(|i| self.rows.get(i)).cloned() else { return };
+        let group = match &row {
+            Row::Header { group, .. } | Row::Folder { group, .. } => *group,
+            Row::File(change, _) => change.group,
+        };
+        if group != Group::Changes {
+            cx.emit(FileListEvent::Notice("Only unstaged changes can be discarded (unstage first)".into()));
+            return;
+        }
+        let files = self.files_for(&row);
+        self.request_discard(files, window, cx);
     }
 
     fn on_leave_commit_box(&mut self, _: &LeaveCommitBox, window: &mut Window, cx: &mut Context<Self>) {
-        self.focus_list(window);
+        self.commit_menu = false;
+        self.focus_list(window, cx);
         cx.notify();
     }
 
@@ -350,12 +421,12 @@ impl FileList {
         cx.notify();
     }
 
-    pub fn focus_list(&self, window: &mut Window) {
-        window.focus(&self.list_focus);
+    pub fn focus_list(&self, window: &mut Window, cx: &mut gpui::App) {
+        window.focus(&self.list_focus, cx);
     }
 
-    pub fn focus_filter(&self, window: &mut Window, cx: &gpui::App) {
-        self.filter_input.read(cx).focus(window);
+    pub fn focus_filter(&self, window: &mut Window, cx: &mut gpui::App) {
+        self.filter_input.update(cx, |v, cx| v.focus(window, cx));
     }
 
     /// Recomputes the visible rows from status + filter + collapsed groups, keeping the selection
@@ -502,7 +573,12 @@ impl FileList {
                 let collapsed = self.collapsed_folders.contains(&(group, path.clone()));
                 self.set_folder_collapsed(group, path, !collapsed, cx);
             }
-            _ => {}
+            // Space on a file: stage it, or unstage it in Staged Changes.
+            Some(Row::File(change, _)) => {
+                let group = change.group;
+                cx.emit(if group == Group::Staged { FileListEvent::Unstage(vec![change]) } else { FileListEvent::Stage(vec![change]) });
+            }
+            None => {}
         }
     }
     fn open_selected(&mut self, _: &OpenSelected, _: &mut Window, cx: &mut Context<Self>) {
@@ -534,7 +610,7 @@ impl FileList {
 
     fn clear_filter(&mut self, _: &ClearFilter, window: &mut Window, cx: &mut Context<Self>) {
         self.filter_input.update(cx, |input, cx| input.set_text("", cx));
-        self.focus_list(window);
+        self.focus_list(window, cx);
     }
 
     fn accept_filter(&mut self, _: &AcceptFilter, window: &mut Window, cx: &mut Context<Self>) {
@@ -542,7 +618,7 @@ impl FileList {
         if let Some(first_file) = self.rows.iter().position(|r| matches!(r, Row::File(..))) {
             self.select(first_file, cx);
         }
-        self.focus_list(window);
+        self.focus_list(window, cx);
     }
 }
 
@@ -570,7 +646,7 @@ impl Render for FileList {
                         .collect::<Vec<_>>()
                 }),
             )
-            .track_scroll(self.scroll.clone())
+            .track_scroll(&self.scroll)
             .flex_1()
             .into_any_element()
         };
@@ -596,6 +672,8 @@ impl Render for FileList {
                     .on_action(cx.listener(Self::toggle_group))
                     .on_action(cx.listener(Self::open_selected))
                     .on_action(cx.listener(Self::on_focus_filter))
+                    .on_action(cx.listener(Self::on_commit_changes))
+                    .on_action(cx.listener(Self::on_discard_selected))
                     .flex()
                     .flex_col()
                     .flex_1()
@@ -650,7 +728,7 @@ impl FileList {
                             .child(count.to_string()),
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.focus_list(window);
+                        this.focus_list(window, cx);
                         this.select(index, cx);
                         let collapsed = this.collapsed.contains(&group);
                         this.set_collapsed(group, !collapsed, cx);
@@ -667,7 +745,7 @@ impl FileList {
                     .child(self.row_actions(index, None, is_selected, theme, cx))
                     .child(div().text_size(px(11.)).text_color(theme.description).child(count.to_string()))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.focus_list(window);
+                        this.focus_list(window, cx);
                         this.select(index, cx);
                         let collapsed = this.collapsed_folders.contains(&(group, path.clone()));
                         this.set_folder_collapsed(group, path.clone(), !collapsed, cx);
@@ -704,7 +782,7 @@ impl FileList {
                             .child(change.status.letter().to_string()),
                     )
                     .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
-                        this.focus_list(window);
+                        this.focus_list(window, cx);
                         this.select(index, cx);
                         if event.click_count() == 2 {
                             cx.emit(FileListEvent::Open(change_for_open.clone()));
@@ -791,7 +869,7 @@ impl FileList {
                     .on_action(cx.listener(Self::on_commit_changes))
                     .on_action(cx.listener(Self::on_leave_commit_box))
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.commit_input.read(cx).focus(window);
+                        this.commit_input.update(cx, |v, cx| v.focus(window, cx));
                         cx.notify();
                     }))
                     .flex()
@@ -806,23 +884,94 @@ impl FileList {
                     .child(self.commit_input.clone()),
             )
             .child(
+                // Split button: Commit, plus a chevron opening the commit menu.
                 div()
-                    .id("commit-button")
                     .flex()
-                    .items_center()
-                    .justify_center()
-                    .gap_1()
                     .h(px(26.))
                     .rounded_md()
                     .bg(theme.button_bg)
                     .text_color(theme.button_fg)
                     .text_size(px(13.))
-                    .when(can_commit, |d| d.cursor_pointer().hover(|s| s.bg(theme.button_hover)))
                     .when(!can_commit, |d| d.opacity(0.6))
-                    .child(icon(icons::CHECK, 16.).text_color(theme.button_fg))
-                    .child(if self.committing { "Committing…" } else { "Commit" })
-                    .on_click(cx.listener(|this, _, window, cx| this.request_commit(window, cx))),
+                    .child(
+                        div()
+                            .id("commit-button")
+                            .flex()
+                            .flex_1()
+                            .items_center()
+                            .justify_center()
+                            .gap_1()
+                            .rounded_l_md()
+                            .when(can_commit, |d| d.cursor_pointer().hover(|s| s.bg(theme.button_hover)))
+                            .child(icon(icons::CHECK, 16.).text_color(theme.button_fg))
+                            .child(if self.committing { "Committing…" } else { "Commit" })
+                            .on_click(cx.listener(|this, _, window, cx| this.request_commit(CommitMode::Commit, window, cx))),
+                    )
+                    .child(div().w(px(1.)).my_1().bg(gpui::Hsla::from(theme.button_fg).opacity(0.4)))
+                    .child(
+                        div()
+                            .id("commit-menu-button")
+                            .relative()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .w(px(26.))
+                            .rounded_r_md()
+                            .when(can_commit, |d| d.cursor_pointer().hover(|s| s.bg(theme.button_hover)))
+                            .child(icon(icons::CHEVRON_DOWN, 16.).text_color(theme.button_fg))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if !this.committing {
+                                    this.commit_menu = !this.commit_menu;
+                                    cx.notify();
+                                }
+                            }))
+                            .when(self.commit_menu, |d| d.child(self.render_commit_menu(theme, cx))),
+                    ),
             )
+    }
+
+    /// The commit menu, dropped down under the chevron (right-aligned with it).
+    fn render_commit_menu(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let item = |id: &'static str, label: &'static str, mode: CommitMode| {
+            div()
+                .id(id)
+                .px_3()
+                .py_1()
+                .rounded_sm()
+                .cursor_pointer()
+                .whitespace_nowrap()
+                .hover(|s| s.bg(theme.list_hover_bg))
+                .child(label)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.request_commit(mode, window, cx);
+                }))
+        };
+        let menu = div()
+            .id("commit-menu")
+            .occlude()
+            .mt_1()
+            .p_1()
+            .min_w(px(180.))
+            .rounded_md()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.side_bar)
+            .text_color(theme.foreground)
+            .text_size(px(13.))
+            .shadow_md()
+            .child(item("commit-plain", "Commit", CommitMode::Commit))
+            .child(item("commit-amend", "Commit (Amend)", CommitMode::Amend))
+            .child(item("commit-push", "Commit & Push", CommitMode::CommitAndPush))
+            // A click anywhere else closes it.
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.commit_menu = false;
+                cx.notify();
+            }));
+        div().absolute().top_full().right_0().child(gpui::deferred(
+            gpui::anchored().anchor(gpui::Anchor::TopRight).snap_to_window_with_margin(px(8.)).child(menu),
+        ))
     }
 
     fn render_filter(&self, theme: &Theme, focused: bool, cx: &mut Context<Self>) -> impl IntoElement {

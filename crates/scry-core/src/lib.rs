@@ -20,6 +20,7 @@ pub use content::{Contents, Side};
 pub use editor::{Editor, Invocation};
 pub use diff::{DisplayRow, FOLD_CONTEXT, FileDiff, Hunk, Row, RowKind, fold_unchanged};
 pub use git::GitError;
+pub use ops::CommitOptions;
 pub use highlight::{LineSpans, Token};
 pub use repository::{Head, Repository};
 pub use session::{Session, TabState, WindowState};

@@ -197,7 +197,7 @@ impl DiffView {
         };
     }
 
-    fn on_scroll_wheel(&mut self, event: &gpui::ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_scroll_wheel(&mut self, event: &gpui::ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         let dx = f32::from(event.delta.pixel_delta(px(self.row_height)).x);
         if dx != 0.0 && self.max_columns > 0 {
             let before = self.h_scroll;
@@ -280,8 +280,8 @@ impl DiffView {
         }
     }
 
-    pub fn focus(&self, window: &mut Window) {
-        window.focus(&self.focus);
+    pub fn focus(&self, window: &mut Window, cx: &mut gpui::App) {
+        window.focus(&self.focus, cx);
     }
 
     pub fn is_focused(&self, window: &Window) -> bool {
@@ -636,8 +636,8 @@ impl Render for DiffView {
             .key_context(if vim_on { "DiffView vim" } else { "DiffView" })
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key_down))
-            .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
-            .on_click(cx.listener(|this, _, window, _| window.focus(&this.focus)))
+            .on_scroll(cx.listener(Self::on_scroll_wheel))
+            .on_click(cx.listener(|this, _, window, cx| window.focus(&this.focus, cx)))
             .relative()
             .flex()
             .flex_col()
@@ -687,7 +687,7 @@ impl Render for DiffView {
                     .collect::<Vec<_>>()
             }),
         )
-        .track_scroll(self.scroll.clone())
+        .track_scroll(&self.scroll)
         .flex_1()
         .font_family(fonts.code.clone())
         .text_size(px(fonts.code_size));
@@ -793,7 +793,7 @@ impl DiffView {
             .id(("diff-row", index))
             .child(content)
             .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
-                window.focus(&this.focus);
+                window.focus(&this.focus, cx);
                 if event.click_count() == 2 {
                     if let Some(line) = this.new_line_near(index) {
                         cx.emit(DiffViewEvent::OpenAt(line));
@@ -1104,7 +1104,7 @@ mod tests {
         let mut vcx = VisualTestContext::from_window(window.into(), cx);
         view.update_in(&mut vcx, |v, window, cx| {
             v.set_content(DiffContent::Diff(data), cx);
-            v.focus(window);
+            v.focus(window, cx);
         });
         vcx.run_until_parked();
         (view, vcx)

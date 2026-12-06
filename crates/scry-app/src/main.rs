@@ -15,7 +15,7 @@ mod workspace;
 use std::path::PathBuf;
 
 use gpui::{
-    App, Application, Bounds, Focusable, Menu, MenuItem, SystemMenuType, TitlebarOptions, WindowBounds,
+    App, Bounds, Focusable, Menu, MenuItem, SystemMenuType, TitlebarOptions, WindowBounds,
     WindowOptions, point, prelude::*, px, size,
 };
 use scry_core::{Repository, Session};
@@ -53,7 +53,7 @@ fn main() {
     // Folders dropped on the Dock icon or opened with Finder's "Open With" arrive as file URLs,
     // possibly before the window exists: queue them and open them once it does.
     let (url_tx, mut url_rx) = futures::channel::mpsc::unbounded::<Vec<PathBuf>>();
-    let app = Application::new().with_assets(icons::Assets);
+    let app = gpui_kit::application().with_assets(icons::Assets);
     app.on_open_urls(move |urls| {
         let paths: Vec<PathBuf> = urls.iter().filter_map(|url| scry_core::ipc::path_from_file_url(url)).collect();
         if !paths.is_empty() {
@@ -62,6 +62,8 @@ fn main() {
     });
 
     app.run(move |cx: &mut App| {
+        // GPUI Kit's components (the code editor) need their globals before any window opens.
+        gpui_kit::init(cx);
         cx.set_global(Theme::dark_2026());
         cx.set_global(Settings::load(cx));
         actions::bind_keys(cx);
@@ -91,7 +93,8 @@ fn main() {
 
         window
             .update(cx, |workspace, window, cx| {
-                window.focus(&workspace.focus_handle(cx));
+                let handle = workspace.focus_handle(cx);
+                window.focus(&handle, cx);
                 // Don't lose the last half-second of layout changes to the save debounce.
                 let handle = cx.entity().downgrade();
                 window.on_window_should_close(cx, move |_, cx| {
@@ -176,7 +179,7 @@ fn main() {
         .detach();
 
         // Single-window app for now: quit when it closes.
-        cx.on_window_closed(|cx| {
+        cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
             }
@@ -203,6 +206,7 @@ fn set_menus(cx: &mut App) {
     cx.set_menus(vec![
         Menu {
             name: "Scry".into(),
+            disabled: false,
             items: vec![
                 MenuItem::os_submenu("Services", SystemMenuType::Services),
                 MenuItem::separator(),
@@ -211,6 +215,7 @@ fn set_menus(cx: &mut App) {
         },
         Menu {
             name: "File".into(),
+            disabled: false,
             items: vec![
                 MenuItem::action("New Tab", OpenProject),
                 MenuItem::action("Open Folder…", OpenProject),
@@ -222,6 +227,7 @@ fn set_menus(cx: &mut App) {
         },
         Menu {
             name: "View".into(),
+            disabled: false,
             items: vec![
                 MenuItem::action("Toggle File List", ToggleFileList),
                 MenuItem::action("Toggle Agent Panel", ToggleAgentPanel),
@@ -233,6 +239,7 @@ fn set_menus(cx: &mut App) {
         },
         Menu {
             name: "Window".into(),
+            disabled: false,
             items: vec![
                 MenuItem::action("Show Next Tab", NextTab),
                 MenuItem::action("Show Previous Tab", PreviousTab),

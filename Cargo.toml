@@ -11,7 +11,10 @@ scry-core = { path = "crates/scry-core" }
 # GPUI is pre-1.0: pin exactly and update deliberately.
 # `runtime_shaders`: compile the Metal shaders at launch instead of at build time, so building
 # doesn't need Xcode's separately-downloaded Metal Toolchain.
-gpui = { version = "=0.2.2", features = ["runtime_shaders"] }
+# GPUI Kit (Longbridge, Apache-2.0) on gpui-pre, a crates.io snapshot of Zed's GPUI. The kit pins
+# the matching gpui-pre crates and turns on `runtime_shaders` (no Metal Toolchain needed).
+gpui = { package = "gpui-pre", version = "=0.3.15" }
+gpui-kit = { version = "=0.12.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
 
 # Debug builds: optimize dependencies (GPUI's layout, text shaping and rendering run every frame and
 # are 10-30x slower unoptimized, which makes scrolling choppy), and lightly optimize Scry itself.

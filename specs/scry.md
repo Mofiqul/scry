@@ -24,6 +24,14 @@ using your preferred editor with a single click.
     changes present: ask "Stage all your changes and commit them directly?" (stages everything,
     untracked included). Commits run git's hooks in the background; failures show git's output in
     a dialog; success clears the message and shows the new commit's short id
+  - The Commit button is a split button; its chevron opens a menu: Commit, Commit (Amend),
+    Commit & Push
+    - Amend rewrites the last commit with what's staged; an empty message keeps the old one. If the
+      last commit is already pushed, ask first (the next push would need `--force`). Nothing to
+      amend before the first commit
+    - Commit & Push pushes after a successful commit; a branch without an upstream is published to
+      `origin` (or the only remote) with `--set-upstream`. Git never prompts (no terminal): a
+      failed push shows git's message, the commit stays
   - Row actions on hover (and on the selected row), right of the name: open file, then
     - Changes: discard, stage (`+`)
     - Staged Changes: unstage (`−`)
@@ -33,6 +41,9 @@ using your preferred editor with a single click.
   - Discard always asks first, naming the file (or the count). Tracked files are restored from the
     index; untracked files are moved to the Trash (never deleted outright)
   - Paths go to git literally (`--literal-pathspecs`); the list refreshes right after each action
+  - Keys in the file list: Space on a file stages it (unstages in Staged Changes; on a header or
+    folder it still collapses), `d` (vim) or ⌘⌫ discards the selected file, group or folder (with
+    the same confirmation), ⌘Enter commits (the message field gets focus if it's empty)
 - Support tabs: each tab opens one project (git repo)
   - Open via folder picker, drag and drop, or `scry <path>...` from the CLI
   - `scry <path>` while running adds a tab to the open window (single instance)
@@ -84,8 +95,10 @@ using your preferred editor with a single click.
 - Language: Rust (stable), Cargo workspace
   - `crates/scry-core`: no UI (git, status, diff, watching, config, vim engine), unit-tested with `cargo test`
   - `crates/scry-app`: the GPUI application
-- UI: GPUI, Zed's GPU UI framework (official `gpui` crate from crates.io, Apache-2.0), version pinned.
-  No third-party component kits; Scry draws its own VS Code-style widgets
+- UI: GPUI Kit (`gpui-component` 0.12, Longbridge, Apache-2.0) on `gpui-pre` 0.3.15 (a crates.io
+  snapshot of Zed's GPUI, Apache-2.0), versions pinned exactly. gpui-component supplies the code
+  editor (section 2); Scry still draws its own VS Code-style chrome (tabs, cards, lists, diff,
+  terminal), with gpui-component's theme mapped to Scry's colors
   - Window: one window holds many project tabs; transparent titlebar with the traffic lights inside
     Scry's own title bar (like VS Code's custom title bar on macOS)
   - Layout: title bar holding the project tabs, then the active tab's three resizable pane cards
@@ -226,3 +239,54 @@ Keys and layout behavior:
   Esc goes to the terminal (agents use it to interrupt); other ⌘ shortcuts still reach Scry
 - All three panes can be resized by dragging their dividers; sizes are saved per project
 - Narrow windows: the agent panel collapses first, then the file list
+
+## 2. Editor, file tree, and vim mode
+
+The original request: a VS Code-style file tree on the left pane, tabbed with Source Control; a
+tabbed editor in the middle pane (gpui-kit's editor, https://gpui-kit.com/component/editor/);
+tree-sitter syntax highlighting; LSP support; full vim mode. In detail:
+
+- **Left pane tabs**: the icon row at the top of the left card becomes tabs, Explorer and Source
+  Control (Codicons `files` and `source-control`, the active one highlighted, like VS Code's
+  activity bar). The choice is kept per project tab
+- **Explorer = VS Code's file explorer**:
+  - Every file in the repo: tracked and untracked; gitignored ones dimmed (and folders like
+    `target/` or `node_modules/` stay collapsed until opened). Folders first, then files, sorted
+    by name; folders holding a single folder compact into one row (`src/ui`)
+  - Rows carry git decorations: the name in the status color plus the status letter; folders
+    containing changes show a dot in that color
+  - Single-click opens the file in a preview tab; double-click (or editing it) keeps the tab.
+    The tree reveals and selects the active editor's file
+  - Live: files appearing, disappearing or changing status update the tree
+  - Keys: same as the file list (arrows / `j k`, `h l` to fold, Enter / `o` to open)
+- **Editor area = VS Code's editor group**: the middle card gets a tab bar (same style as the
+  terminal tabs: rounded active tab with flares). Tabs are one of:
+  - **File** (from the Explorer): gpui-kit's editor, editable, with line numbers, folding,
+    search / replace (⌘F), multiple cursors, the code font and size from config. A dot replaces
+    the close button while it has unsaved changes; ⌘S saves (written atomically). Closing an
+    unsaved tab asks Save / Don't Save / Cancel. A file changed on disk reloads by itself when the
+    tab has no unsaved changes, otherwise asks; a deleted file marks the tab (strikethrough)
+  - **Diff** (from Source Control): today's diff view, unchanged (side-by-side / inline, ribbons,
+    fold, vim keys)
+  - A single click opens a preview tab (title in italics) that the next single click replaces;
+    double-click or a change makes it permanent. ⌘W closes the active editor tab, ⌃Tab cycles;
+    each tab has its own breadcrumb and scroll position. Open tabs are restored with the session
+- **Syntax highlighting**: tree-sitter through gpui-kit for the same languages as the diff view
+  (Rust, JS/JSX, TS/TSX, Python, Go, JSON, TOML, YAML, Bash, CSS, HTML, C), using the theme's token
+  colors
+- **Vim mode in file tabs** (when `vim_mode` is on), Scry's own engine driving the editor:
+  - Modes: Normal (block cursor), Insert, Visual, Visual Line; Esc returns to Normal
+  - Everything the diff view supports (motions, counts, search, marks) plus editing: `i a I A o O`,
+    `x X`, `d c y` with motions and text objects (`iw aw i" a( …`), `dd cc yy`, `D C`, `p P`,
+    `r`, `J`, `>> <<`, `u` / `⌃r`, `.` repeat, registers (`"a`, system clipboard `"+`)
+  - Ex commands: `:w`, `:q`, `:wq`, `:x`, `:e <file>`, `:N` (line), `:s/a/b/g` on a line or range
+  - The status bar shows the mode badge and the pending command
+- **LSP**: language servers started per project and language when a file of that language opens:
+  - Diagnostics: squiggles, overview-ruler marks, hover message; error / warning counts in the
+    status bar
+  - Completion (as you type and ⌃Space), hover info (mouse or `K` in vim), go to definition
+    (F12, ⌘-click, `gd` in vim) opening the target in a tab at the right line
+  - Servers found on PATH: rust-analyzer, typescript-language-server, pyright-langserver (or
+    pylsp), gopls, clangd; overridden or turned off per language in `config.toml`
+    (`[lsp.rust] command = "rust-analyzer"`, `enabled = false`). Nothing is ever downloaded; a
+    server that crashes is restarted once, then reported in the status bar

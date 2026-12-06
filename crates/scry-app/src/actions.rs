@@ -46,6 +46,9 @@ actions!(file_filter, [ClearFilter, AcceptFilter]);
 // Commit message field (key context "CommitBox").
 actions!(commit_box, [CommitChanges, LeaveCommitBox]);
 
+// Source control keys in the file list.
+actions!(file_list_scm, [DiscardSelected]);
+
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
@@ -103,6 +106,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("f7", NextChange, None),
         KeyBinding::new("shift-f7", PreviousChange, None),
         KeyBinding::new("cmd-enter", CommitChanges, Some("CommitBox")),
+        KeyBinding::new("cmd-enter", CommitChanges, Some("FileList")),
+        KeyBinding::new("cmd-backspace", DiscardSelected, Some("FileList")),
+        KeyBinding::new("d", DiscardSelected, Some("FileList && vim")),
         KeyBinding::new("escape", LeaveCommitBox, Some("CommitBox")),
         KeyBinding::new("escape", ClearFilter, Some("FileFilter")),
         KeyBinding::new("enter", AcceptFilter, Some("FileFilter")),

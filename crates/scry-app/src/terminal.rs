@@ -18,7 +18,7 @@ use ghostty_vt::terminal::{Event, Mode, Point, PointCoordinate, ScrollViewport};
 use ghostty_vt::{Terminal, TerminalOptions};
 use gpui::{
     Context, EventEmitter, FocusHandle, FontStyle, FontWeight, HighlightStyle, Hsla, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render, ScrollWheelEvent, SharedString, StrikethroughStyle, StyledText, Task, UnderlineStyle, Window,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render, ScrollEvent, SharedString, StrikethroughStyle, StyledText, Task, UnderlineStyle, Window,
     canvas, div, font, prelude::*, px,
 };
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -158,8 +158,8 @@ impl TerminalView {
         }
     }
 
-    pub fn focus(&self, window: &mut Window) {
-        window.focus(&self.focus);
+    pub fn focus(&self, window: &mut Window, cx: &mut gpui::App) {
+        window.focus(&self.focus, cx);
     }
 
     pub fn is_focused(&self, window: &Window) -> bool {
@@ -369,7 +369,7 @@ impl TerminalView {
         self.write(&bytes);
     }
 
-    fn on_scroll(&mut self, event: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = &self.session else { return };
         let delta = f32::from(event.delta.pixel_delta(px(self.line_height)).y);
         self.scroll_remainder += delta / self.line_height;
@@ -473,7 +473,7 @@ impl TerminalView {
     }
 
     fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         if self.tracking_mouse(&event.modifiers) {
             self.mouse_held = true;
             self.send_mouse(mouse::Action::Press, Some(mouse::Button::Left), event.position, &event.modifiers);
@@ -684,7 +684,7 @@ impl Render for TerminalView {
         let theme = Theme::get(cx).clone();
         self.apply_palette(&theme);
         if std::mem::take(&mut self.focus_on_start) {
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
         }
         let focused = self.focus.is_focused(window);
 
@@ -713,7 +713,7 @@ impl Render for TerminalView {
             .key_context("Terminal")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key_down))
-            .on_scroll_wheel(cx.listener(Self::on_scroll))
+            .on_scroll(cx.listener(Self::on_scroll))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
@@ -937,7 +937,7 @@ mod tests {
         wait_for(&view, &mut cx, "agent_started_42");
 
         // Keys go through libghostty's encoder into the pty.
-        view.update_in(&mut cx, |v, window, _| v.focus(window));
+        view.update_in(&mut cx, |v, window, cx| v.focus(window, cx));
         cx.simulate_keystrokes("e c h o space t y p e d _ o k enter");
         wait_for(&view, &mut cx, "typed_ok\n");
     }

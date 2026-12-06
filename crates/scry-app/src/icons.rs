@@ -10,7 +10,9 @@ macro_rules! icons {
     ($($name:ident => $file:literal),* $(,)?) => {
         $(pub const $name: &str = $file;)*
 
-        /// Embedded icon files, served to GPUI as `icons/<name>.svg`.
+        /// Embedded icon files, served to GPUI as `icons/<name>.svg`. GPUI takes one asset
+        /// source, so anything else (GPUI Kit's own icons, used by its editor) falls through to
+        /// the kit's bundled assets.
         pub struct Assets;
 
         impl AssetSource for Assets {
@@ -20,15 +22,20 @@ macro_rules! icons {
                         Some(include_bytes!(concat!("../assets/icons/", $file, ".svg"))),)*
                     _ => None,
                 };
-                Ok(bytes.map(Cow::Borrowed))
+                match bytes {
+                    Some(bytes) => Ok(Some(Cow::Borrowed(bytes))),
+                    None => gpui_kit::assets::Assets.load(path),
+                }
             }
 
             fn list(&self, path: &str) -> anyhow::Result<Vec<SharedString>> {
-                Ok([$(concat!("icons/", $file, ".svg")),*]
+                let mut paths: Vec<SharedString> = [$(concat!("icons/", $file, ".svg")),*]
                     .into_iter()
                     .filter(|p| p.starts_with(path))
                     .map(SharedString::from)
-                    .collect())
+                    .collect();
+                paths.extend(gpui_kit::assets::Assets.list(path)?);
+                Ok(paths)
             }
         }
     };

@@ -13,7 +13,7 @@ use scry_core::{Change, Editor, FileDiff, FileStatus, Head, RepoWatcher, Reposit
 use crate::diff_view::{DiffContent, DiffData, DiffView, DiffViewEvent};
 use crate::settings::Settings;
 use crate::terminal::{TerminalEvent, TerminalView};
-use crate::file_list::{FileList, FileListEvent, status_color};
+use crate::file_list::{CommitMode, FileList, FileListEvent, status_color};
 use crate::icons::{self, icon};
 use crate::settings::Fonts;
 use crate::tab_strip;
@@ -160,7 +160,7 @@ impl Project {
             FileListEvent::Stage(changes) => this.run_git_action(changes.clone(), |repo, changes| repo.stage(changes), cx),
             FileListEvent::Unstage(changes) => this.run_git_action(changes.clone(), |repo, changes| repo.unstage(changes), cx),
             FileListEvent::Discard(changes) => this.run_git_action(changes.clone(), |repo, changes| repo.discard(changes, move_to_trash), cx),
-            FileListEvent::Commit { message, stage_all } => this.commit(message.clone(), *stage_all, cx),
+            FileListEvent::Commit { message, stage_all, mode } => this.commit(message.clone(), *stage_all, *mode, cx),
             FileListEvent::Notice(text) => this.show_message(text.clone(), false, cx),
         })
         .detach();
@@ -260,13 +260,28 @@ impl Project {
         .detach();
     }
 
-    /// Commits in the background (hooks can take a while). Success clears the message; a failure
-    /// shows git's full output (e.g. a hook's complaints) in a dialog.
-    fn commit(&mut self, message: String, stage_all: bool, cx: &mut Context<Self>) {
+    /// Commits (or amends) in the background, since hooks can take a while, then pushes for
+    /// Commit & Push. Success clears the message; a failure shows git's full output (e.g. a hook's
+    /// complaints) in a dialog. A failed push keeps the commit.
+    fn commit(&mut self, message: String, stage_all: bool, mode: CommitMode, cx: &mut Context<Self>) {
         self.file_list.update(cx, |list, cx| list.set_committing(true, cx));
         let repository = self.repository.clone();
         cx.spawn(async move |this, cx| {
-            let result = cx.background_executor().spawn(async move { repository.commit(&message, stage_all) }).await;
+            let options = scry_core::CommitOptions { stage_all, amend: mode == CommitMode::Amend };
+            // (commit id, push result when asked to push)
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let id = repository.commit(&message, options)?;
+                    let pushed = (mode == CommitMode::CommitAndPush).then(|| repository.push());
+                    Ok::<_, scry_core::GitError>((id, pushed))
+                })
+                .await;
+            let failure: Option<(&str, String)> = match &result {
+                Err(error) => Some((if mode == CommitMode::Amend { "Amend failed" } else { "Commit failed" }, error.0.clone())),
+                Ok((id, Some(Err(error)))) => Some(("Push failed", format!("Committed {id}, but the push failed:\n\n{error}"))),
+                Ok(_) => None,
+            };
             this.update(cx, |this, cx| {
                 this.file_list.update(cx, |list, cx| {
                     list.set_committing(false, cx);
@@ -274,18 +289,23 @@ impl Project {
                         list.commit_succeeded(cx);
                     }
                 });
-                if let Ok(id) = &result {
-                    this.show_message(format!("Committed {id}"), false, cx);
+                if let Ok((id, pushed)) = &result {
+                    let verb = if mode == CommitMode::Amend { "Amended" } else { "Committed" };
+                    let text = match pushed {
+                        Some(Ok(to)) => format!("{verb} {id} and pushed to {to}"),
+                        _ => format!("{verb} {id}"),
+                    };
+                    this.show_message(text, false, cx);
                 }
                 this.refresh(cx);
             })
             .ok();
-            if let Err(error) = result
-                && let Ok(Some(window)) = cx.update(|cx| cx.active_window())
+            if let Some((title, detail)) = failure
+                && let Some(window) = cx.update(|cx| cx.active_window())
             {
                 window
                     .update(cx, |_, window, cx| {
-                        let _ = window.prompt(gpui::PromptLevel::Warning, "Commit failed", Some(&error.0), &["OK"], cx);
+                        let _ = window.prompt(gpui::PromptLevel::Warning, title, Some(&detail), &["OK"], cx);
                     })
                     .ok();
             }
@@ -511,7 +531,7 @@ impl Project {
     fn select_terminal(&mut self, terminal: &Entity<TerminalView>, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(index) = self.terminals.iter().position(|t| t == terminal) {
             self.active_terminal = index;
-            terminal.read(cx).focus(window);
+            terminal.update(cx, |v, cx| v.focus(window, cx));
             cx.notify();
         }
     }
@@ -605,7 +625,7 @@ impl Project {
                 self.show_agent = true;
                 cx.notify();
             }
-            self.active_terminal_view().read(cx).focus(window);
+            self.active_terminal_view().update(cx, |v, cx| v.focus(window, cx));
         }
     }
 
@@ -614,16 +634,16 @@ impl Project {
         if self.diff_view.read(cx).is_focused(window) {
             self.focus_file_list(window, cx);
         } else {
-            self.diff_view.read(cx).focus(window);
+            self.diff_view.update(cx, |v, cx| v.focus(window, cx));
         }
     }
 
     pub fn focus_file_list(&self, window: &mut Window, cx: &mut Context<Self>) {
-        self.file_list.read(cx).focus_list(window);
+        self.file_list.update(cx, |v, cx| v.focus_list(window, cx));
     }
 
     pub fn focus_filter(&self, window: &mut Window, cx: &mut Context<Self>) {
-        self.file_list.read(cx).focus_filter(window, cx);
+        self.file_list.update(cx, |list, cx| list.focus_filter(window, cx));
     }
 
     pub fn set_diff_mode(&mut self, mode: DiffMode, cx: &mut Context<Self>) {
@@ -820,7 +840,7 @@ impl Project {
             .items_end()
             .h_full()
             .min_w_0()
-            .flex_shrink()
+            .flex_shrink_1()
             // Room for the outer tabs' flares.
             .px(px(tab_strip::RADIUS))
             .overflow_x_scroll();
@@ -1119,7 +1139,7 @@ fn gap_handle(id: &'static str, on_down: impl Fn(&MouseDownEvent, &mut Window, &
 
 /// A child view that GPUI redraws only when it notifies (its previous layout and paint are reused
 /// otherwise), so terminal output or a status refresh doesn't redraw the diff, and vice versa.
-fn cached<V: Render>(view: Entity<V>) -> gpui::AnyView {
+fn cached<V: Render>(view: Entity<V>) -> impl IntoElement {
     gpui::AnyView::from(view).cached(gpui::StyleRefinement::default().flex().flex_col().flex_1().min_h_0().min_w_0())
 }
 

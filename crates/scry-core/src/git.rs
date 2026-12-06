@@ -29,6 +29,8 @@ pub fn run_bytes(args: &[&str], dir: &Path) -> Result<Vec<u8>, GitError> {
         .current_dir(dir)
         // Read-only refreshes must not take index.lock and race the user's own git commands.
         .env("GIT_OPTIONAL_LOCKS", "0")
+        // No terminal to answer credential prompts: fail instead of hanging (e.g. `git push`).
+        .env("GIT_TERMINAL_PROMPT", "0")
         .env("PATH", search_path())
         .stdin(Stdio::null())
         .output()

@@ -20,8 +20,9 @@ pub const DEBOUNCE: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WatchEvent {
-    /// Something that can change the status or the branch happened.
-    Changed,
+    /// Something that can change the status or the branch happened. Carries the work-tree files
+    /// that changed (repo-relative, not ignored); empty when only git's own state changed.
+    Changed(Vec<String>),
     /// The watcher reported a problem (it keeps running).
     Error(String),
 }
@@ -41,8 +42,8 @@ impl RepoWatcher {
         let handler = move |result: DebounceEventResult| match result {
             Ok(events) => {
                 let paths = events.iter().flat_map(|e| e.event.paths.iter().map(PathBuf::as_path));
-                if relevance.any_relevant(paths) {
-                    on_event(WatchEvent::Changed);
+                if let Some(changed) = relevance.relevant(paths) {
+                    on_event(WatchEvent::Changed(changed));
                 }
             }
             Err(errors) => {
@@ -74,13 +75,13 @@ struct Relevance {
 }
 
 impl Relevance {
-    fn any_relevant<'a>(&self, paths: impl Iterator<Item = &'a Path>) -> bool {
+    /// `Some(changed work-tree files)` when the batch matters, `None` when it's all noise.
+    fn relevant<'a>(&self, paths: impl Iterator<Item = &'a Path>) -> Option<Vec<String>> {
+        let mut git_state_changed = false;
         let mut worktree = Vec::new();
         for path in paths {
             if let Ok(inside_git) = path.strip_prefix(&self.git_dir) {
-                if is_relevant_git_path(&slash_path(inside_git)) {
-                    return true;
-                }
+                git_state_changed |= is_relevant_git_path(&slash_path(inside_git));
             } else if let Ok(relative) = path.strip_prefix(&self.root) {
                 let relative = slash_path(relative);
                 if !relative.is_empty() {
@@ -88,15 +89,20 @@ impl Relevance {
                 }
             }
         }
-        if worktree.is_empty() {
-            return false;
-        }
         worktree.sort();
         worktree.dedup();
-        match git::check_ignore(&worktree, &self.root) {
-            Ok(ignored) => worktree.iter().any(|p| !ignored.contains(p)),
-            Err(_) => true, // when in doubt, refresh
+        if !worktree.is_empty() {
+            match git::check_ignore(&worktree, &self.root) {
+                Ok(ignored) => worktree.retain(|p| !ignored.contains(p)),
+                Err(_) => {} // when in doubt, keep them all
+            }
         }
+        (git_state_changed || !worktree.is_empty()).then_some(worktree)
+    }
+
+    #[cfg(test)]
+    fn any_relevant<'a>(&self, paths: impl Iterator<Item = &'a Path>) -> bool {
+        self.relevant(paths).is_some()
     }
 }
 
@@ -179,6 +185,9 @@ mod tests {
         );
 
         std::fs::write(temp.0.join("new.txt"), "hello").unwrap();
-        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(WatchEvent::Changed));
+        match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(WatchEvent::Changed(paths)) => assert!(paths.contains(&"new.txt".to_string()), "{paths:?}"),
+            other => panic!("expected a change with new.txt, got {other:?}"),
+        }
     }
 }

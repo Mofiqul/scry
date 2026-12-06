@@ -8,6 +8,7 @@ mod project;
 mod settings;
 mod tab_strip;
 mod terminal;
+mod text_input;
 mod theme;
 mod workspace;
 
@@ -49,10 +50,22 @@ fn main() {
 
     let session = if new_instance { Session::default() } else { Session::load() };
 
-    Application::new().with_assets(icons::Assets).run(move |cx: &mut App| {
+    // Folders dropped on the Dock icon or opened with Finder's "Open With" arrive as file URLs,
+    // possibly before the window exists: queue them and open them once it does.
+    let (url_tx, mut url_rx) = futures::channel::mpsc::unbounded::<Vec<PathBuf>>();
+    let app = Application::new().with_assets(icons::Assets);
+    app.on_open_urls(move |urls| {
+        let paths: Vec<PathBuf> = urls.iter().filter_map(|url| scry_core::ipc::path_from_file_url(url)).collect();
+        if !paths.is_empty() {
+            let _ = url_tx.unbounded_send(paths);
+        }
+    });
+
+    app.run(move |cx: &mut App| {
         cx.set_global(Theme::dark_modern());
         cx.set_global(Settings::load());
         actions::bind_keys(cx);
+        text_input::bind_keys(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
         set_menus(cx);
 
@@ -98,9 +111,18 @@ fn main() {
                     let detail = format!("{error}\n\nUsing the default settings.");
                     let _ = window.prompt(gpui::PromptLevel::Warning, "Scry’s config file has a problem", Some(&detail), &["OK"], cx);
                 }
-                if workspace.is_empty() {
-                    workspace.prompt_open(window, cx);
-                }
+                // Folders opened from Finder or the Dock arrive just after launch; give them a moment
+                // before asking for a folder.
+                cx.spawn_in(window, async move |this, cx| {
+                    cx.background_executor().timer(std::time::Duration::from_millis(400)).await;
+                    this.update_in(cx, |workspace, window, cx| {
+                        if workspace.is_empty() {
+                            workspace.prompt_open(window, cx);
+                        }
+                    })
+                    .ok();
+                })
+                .detach();
             })
             .ok();
 
@@ -118,6 +140,37 @@ fn main() {
             })
             .detach();
         }
+
+        cx.spawn(async move |cx| {
+            use futures::StreamExt as _;
+            while let Some(paths) = url_rx.next().await {
+                let _ = window.update(cx, |workspace, window, cx| workspace.open_forwarded(&paths, window, cx));
+            }
+        })
+        .detach();
+
+        // config.toml changes apply without a restart.
+        let (config_tx, mut config_rx) = futures::channel::mpsc::unbounded::<()>();
+        let config_watcher = scry_core::ConfigWatcher::start(move || {
+            let _ = config_tx.unbounded_send(());
+        });
+        cx.spawn(async move |cx| {
+            use futures::StreamExt as _;
+            let _keep_watching = config_watcher;
+            while config_rx.next().await.is_some() {
+                while config_rx.try_recv().is_ok() {}
+                let _ = window.update(cx, |workspace, window, cx| {
+                    // A broken save (e.g. half-edited) keeps the settings already in use.
+                    let settings = Settings::load();
+                    let error = settings.error.clone();
+                    if error.is_none() {
+                        cx.set_global(settings);
+                    }
+                    workspace.config_reloaded(error, window, cx);
+                });
+            }
+        })
+        .detach();
 
         // Single-window app for now: quit when it closes.
         cx.on_window_closed(|cx| {

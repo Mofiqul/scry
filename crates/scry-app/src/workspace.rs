@@ -28,6 +28,8 @@ pub struct Workspace {
     session_path: Option<PathBuf>,
     window_state: Option<WindowState>,
     last_saved: String,
+    /// The session as last scheduled for saving (cheap to compare on every redraw).
+    last_snapshot: Option<Session>,
     _save_task: Option<gpui::Task<()>>,
 }
 
@@ -67,6 +69,7 @@ impl Workspace {
             session_path: Session::path(),
             window_state: Some(window_state(window)),
             last_saved: String::new(),
+            last_snapshot: None,
             _save_task: None,
         }
     }
@@ -99,9 +102,14 @@ impl Workspace {
 
     /// Writes the session half a second after the last change (pane drags change it constantly).
     fn schedule_save(&mut self, cx: &mut Context<Self>) {
-        if self.session_path.is_none() || self.snapshot(cx).to_toml() == self.last_saved {
+        if self.session_path.is_none() {
             return;
         }
+        let snapshot = self.snapshot(cx);
+        if self.last_snapshot.as_ref() == Some(&snapshot) {
+            return;
+        }
+        self.last_snapshot = Some(snapshot);
         self._save_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
             this.update(cx, |this, cx| {
@@ -124,6 +132,17 @@ impl Workspace {
         if text != self.last_saved && session.save_to(path).is_ok() {
             self.last_saved = text;
         }
+    }
+
+    /// Settings were reloaded from config.toml: redraw with them and say so in the status bar.
+    pub fn config_reloaded(&mut self, error: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        window.refresh();
+        let (text, is_error) = match error {
+            Some(error) => (format!("config.toml not applied: {error}"), true),
+            None => ("Reloaded config.toml".to_string(), false),
+        };
+        self.with_active(cx, |project, cx| project.show_message(text, is_error, cx));
+        cx.notify();
     }
 
     /// Opens forwarded paths (from a second `scry` invocation) and brings the window forward.

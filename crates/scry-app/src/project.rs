@@ -12,7 +12,7 @@ use scry_core::{Change, Editor, FileDiff, FileStatus, Head, RepoWatcher, Reposit
 
 use crate::diff_view::{DiffContent, DiffData, DiffView, DiffViewEvent};
 use crate::settings::Settings;
-use crate::terminal::TerminalView;
+use crate::terminal::{TerminalEvent, TerminalView};
 use crate::file_list::{FileList, FileListEvent, status_color};
 use crate::icons::{self, icon};
 use crate::theme::{MONO_FONT, Theme};
@@ -93,9 +93,13 @@ pub struct Project {
     /// A refresh is running; another one was requested meanwhile.
     refreshing: bool,
     refresh_again: bool,
+    /// Files the watcher saw change since the last refresh, flashed in the list after it.
+    pending_flash: Vec<String>,
     _watcher: Option<RepoWatcher>,
     _watch_task: Option<Task<()>>,
-    pub terminal: Entity<TerminalView>,
+    /// Terminal sessions in the agent panel: the agent's shell first, then any terminal editors.
+    pub terminals: Vec<Entity<TerminalView>>,
+    pub active_terminal: usize,
     /// A short message in the status bar (e.g. "Opened in code"), and whether it's an error.
     message: Option<(String, bool)>,
     _message_task: Option<Task<()>>,
@@ -125,17 +129,17 @@ impl Project {
             _diff_task: None,
             refreshing: false,
             refresh_again: false,
+            pending_flash: Vec::new(),
             _watcher: None,
             _watch_task: None,
             message: None,
             _message_task: None,
-            terminal: {
-                let agent_command = cx.global::<Settings>().config.agent_command.clone();
-                cx.new(|cx| TerminalView::new(terminal_root, agent_command, cx))
-            },
+            terminals: Vec::new(),
+            active_terminal: 0,
         };
-        // The panel header shows the running program's title.
-        cx.observe(&project.terminal, |_, _, cx| cx.notify()).detach();
+        let agent_command = cx.global::<Settings>().config.agent_command.clone();
+        let agent = cx.new(|cx| TerminalView::new(terminal_root, agent_command, cx));
+        project.add_terminal(agent, cx);
         cx.subscribe(&project.file_list, |this, _, event, cx| match event {
             FileListEvent::SelectionChanged(change) => this.select(change.clone(), cx),
             FileListEvent::Open(change) => {
@@ -189,15 +193,22 @@ impl Project {
         }
         self._watch_task = Some(cx.spawn(async move |this, cx| {
             while let Some(mut event) = rx.next().await {
-                // Collapse a backlog into one refresh, keeping the latest error if any.
+                // Collapse a backlog into one refresh (merging changed paths), keeping an error if any.
                 while let Ok(next) = rx.try_recv() {
-                    if event == WatchEvent::Changed {
-                        event = next;
-                    }
+                    event = match (event, next) {
+                        (WatchEvent::Changed(mut a), WatchEvent::Changed(b)) => {
+                            a.extend(b);
+                            WatchEvent::Changed(a)
+                        }
+                        (error @ WatchEvent::Error(_), _) | (_, error @ WatchEvent::Error(_)) => error,
+                    };
                 }
                 let alive = this
                     .update(cx, |this, cx| match event {
-                        WatchEvent::Changed => this.refresh(cx),
+                        WatchEvent::Changed(paths) => {
+                            this.pending_flash.extend(paths);
+                            this.refresh(cx)
+                        }
                         WatchEvent::Error(message) => {
                             this.watch_state = WatchState::Error(message);
                             cx.notify();
@@ -235,7 +246,13 @@ impl Project {
                             this.has_unseen_activity = true;
                         }
                         this.change_count = status.counts().files;
-                        this.file_list.update(cx, |list, cx| list.set_status(status.clone(), cx));
+                        let flash = std::mem::take(&mut this.pending_flash);
+                        this.file_list.update(cx, |list, cx| {
+                            list.set_status(status.clone(), cx);
+                            if !first_load {
+                                list.flash(flash, cx);
+                            }
+                        });
                         this.status = Some(status);
                         this.status_error = None;
                     }
@@ -335,6 +352,14 @@ impl Project {
         let root = self.repository.root().to_path_buf();
         let file = root.join(&change.path);
         let name = change.path.rsplit('/').next().unwrap_or(&change.path).to_string();
+        // Terminal editors (nvim, vim, hx…) open in a new session in the agent panel.
+        if editor.terminal {
+            match editor.invocation(&file, line, 1) {
+                Ok(invocation) => self.open_terminal_editor(invocation, format!("{name}:{line}"), cx),
+                Err(error) => self.show_message(format!("Couldn't open the editor: {error}"), true, cx),
+            }
+            return;
+        }
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -354,6 +379,50 @@ impl Project {
             .ok();
         })
         .detach();
+    }
+
+    /// Adds a terminal session to the agent panel and makes it the visible one.
+    fn add_terminal(&mut self, terminal: Entity<TerminalView>, cx: &mut Context<Self>) {
+        // Only the title matters to the project; terminal output redraws just the terminal view.
+        cx.subscribe(&terminal, |this, terminal, event, cx| match event {
+            TerminalEvent::TitleChanged => cx.notify(),
+            // An editor session ended: remove it and go back to the agent.
+            TerminalEvent::Exited => {
+                if let Some(index) = this.terminals.iter().position(|t| *t == terminal).filter(|&i| i > 0) {
+                    this.terminals.remove(index);
+                    this.active_terminal = 0;
+                    cx.notify();
+                }
+            }
+        })
+        .detach();
+        self.terminals.push(terminal);
+        self.active_terminal = self.terminals.len() - 1;
+        cx.notify();
+    }
+
+    fn active_terminal_view(&self) -> &Entity<TerminalView> {
+        &self.terminals[self.active_terminal.min(self.terminals.len() - 1)]
+    }
+
+    fn open_terminal_editor(&mut self, invocation: scry_core::Invocation, label: String, cx: &mut Context<Self>) {
+        let path_var = std::env::var("PATH").ok();
+        let Some(program) = scry_core::editor::find_program(&invocation.program, path_var.as_deref()) else {
+            self.show_message(format!("Couldn't open the editor: `{}` not found", invocation.program), true, cx);
+            return;
+        };
+        let program = program.to_string_lossy().into_owned();
+        let words = std::iter::once(program.as_str()).chain(invocation.args.iter().map(String::as_str));
+        let Ok(command) = shlex::try_join(words) else {
+            self.show_message("Couldn't open the editor: the command can't be quoted".into(), true, cx);
+            return;
+        };
+        let root = self.repository.root().to_path_buf();
+        let editor_name = invocation.program.rsplit('/').next().unwrap_or(&invocation.program).to_string();
+        let terminal = cx.new(|cx| TerminalView::new_command(root, command, label.clone(), cx));
+        self.show_agent = true;
+        self.add_terminal(terminal, cx);
+        self.show_message(format!("Opened {label} in {editor_name}"), false, cx);
     }
 
     /// Shows `text` in the status bar for a few seconds.
@@ -393,14 +462,14 @@ impl Project {
 
     /// ⌘`: into the agent terminal, or back to the file list if it's already there.
     pub fn toggle_terminal_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.terminal.read(cx).is_focused(window) {
+        if self.active_terminal_view().read(cx).is_focused(window) {
             self.focus_file_list(window, cx);
         } else {
             if !self.show_agent {
                 self.show_agent = true;
                 cx.notify();
             }
-            self.terminal.read(cx).focus(window);
+            self.active_terminal_view().read(cx).focus(window);
         }
     }
 
@@ -418,7 +487,7 @@ impl Project {
     }
 
     pub fn focus_filter(&self, window: &mut Window, cx: &mut Context<Self>) {
-        self.file_list.read(cx).focus_filter(window);
+        self.file_list.read(cx).focus_filter(window, cx);
     }
 
     pub fn set_diff_mode(&mut self, mode: DiffMode, cx: &mut Context<Self>) {
@@ -515,7 +584,7 @@ impl Project {
             .flex_none()
             .child(icon_strip(theme, vec![strip_icon(theme, icons::SOURCE_CONTROL, true)]))
             .child(title_row(theme, "Source Control", vec![icon_button(theme, icons::ELLIPSIS, true)]))
-            .child(self.file_list.clone())
+            .child(cached(self.file_list.clone()))
     }
 
     fn render_diff(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
@@ -556,7 +625,7 @@ impl Project {
                     .on_click(cx.listener(|this, _, _, cx| this.diff_view.update(cx, |v, cx| v.next_change(cx)))),
             );
 
-        card(theme).flex_1().min_w_0().child(breadcrumb).child(self.diff_view.clone())
+        card(theme).flex_1().min_w_0().child(breadcrumb).child(cached(self.diff_view.clone()))
     }
 
     /// `› folder › file` after the repo name.
@@ -578,22 +647,66 @@ impl Project {
     }
 
     fn render_agent(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let terminal = self.active_terminal_view().clone();
         // The running program's title (OSC 0/2), e.g. "claude", else "Agent".
-        let title = self.terminal.read(cx).title.clone().unwrap_or_else(|| "Agent".into());
+        let title = terminal.read(cx).title.clone().unwrap_or_else(|| "Agent".into());
         let restart = div()
             .id("restart-terminal")
             .child(icon_button(theme, icons::REFRESH, true))
-            .on_click(cx.listener(|this, _, _, cx| this.terminal.update(cx, |t, cx| t.restart(cx))));
+            .on_click(cx.listener(|this, _, _, cx| {
+                let terminal = this.active_terminal_view().clone();
+                terminal.update(cx, |t, cx| t.restart(cx));
+            }));
         let clear = div()
             .id("clear-terminal")
             .child(icon_button(theme, icons::CLEAR_ALL, true))
-            .on_click(cx.listener(|this, _, _, cx| this.terminal.update(cx, |t, cx| t.clear(cx))));
+            .on_click(cx.listener(|this, _, _, cx| {
+                let terminal = this.active_terminal_view().clone();
+                terminal.update(cx, |t, cx| t.clear(cx));
+            }));
+
+        // One entry per session: the agent's shell, then terminal editors (labelled with the file).
+        let sessions: Vec<AnyElement> = self
+            .terminals
+            .iter()
+            .enumerate()
+            .map(|(index, view)| {
+                let active = index == self.active_terminal;
+                let label = view.read(cx).label.clone();
+                div()
+                    .id(("terminal-session", index))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .h(px(26.))
+                    .px_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .when(active, |d| d.bg(theme.button_hover_bg))
+                    .hover(|d| d.bg(theme.button_hover_bg))
+                    .child(
+                        icon(if index == 0 { icons::TERMINAL } else { icons::FILE }, 16.)
+                            .text_color(if active { theme.foreground } else { theme.description }),
+                    )
+                    .when_some(label, |d, label| {
+                        d.child(div().text_size(px(11.)).text_color(if active { theme.foreground } else { theme.description }).child(label))
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.active_terminal = index;
+                        let terminal = this.active_terminal_view().clone();
+                        terminal.read(cx).focus(window);
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            })
+            .collect();
+
         card(theme)
             .w(px(self.agent_width))
             .flex_none()
-            .child(icon_strip(theme, vec![strip_icon(theme, icons::TERMINAL, true)]))
+            .child(icon_strip(theme, sessions))
             .child(title_row(theme, title, vec![restart.into_any_element(), clear.into_any_element()]))
-            .child(self.terminal.clone())
+            .child(cached(terminal))
     }
 
     fn render_status_bar(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
@@ -776,4 +889,10 @@ fn gap_handle(id: &'static str, on_down: impl Fn(&MouseDownEvent, &mut Window, &
         .h_full()
         .cursor_col_resize()
         .on_mouse_down(MouseButton::Left, on_down)
+}
+
+/// A child view that GPUI redraws only when it notifies (its previous layout and paint are reused
+/// otherwise), so terminal output or a status refresh doesn't redraw the diff, and vice versa.
+fn cached<V: Render>(view: Entity<V>) -> gpui::AnyView {
+    gpui::AnyView::from(view).cached(gpui::StyleRefinement::default().flex().flex_col().flex_1().min_h_0().min_w_0())
 }

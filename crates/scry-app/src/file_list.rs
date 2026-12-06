@@ -2,19 +2,23 @@
 //! icon / name / dimmed folder / colored status letter, keyboard selection (arrows + vim keys),
 //! and the filter field at the bottom.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 use gpui::{
-    AnyElement, Context, EventEmitter, FocusHandle, FontWeight, IntoElement, KeyDownEvent, Render, Rgba,
+    AnyElement, Context, Entity, EventEmitter, FocusHandle, FontWeight, IntoElement, Render, Rgba,
     ScrollStrategy, UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
 };
 use scry_core::{Change, FileStatus, Group, Status, filter};
 
 use crate::actions::*;
+use gpui::AnimationExt as _;
 use crate::icons::{self, icon};
+use crate::text_input::{self, TextInput};
 use crate::theme::Theme;
 
 const ROW_HEIGHT: f32 = 22.0;
+const FLASH_DURATION: Duration = Duration::from_millis(1200);
 const GROUPS: [Group; 3] = [Group::Merge, Group::Staged, Group::Changes];
 
 /// What the project needs to know about.
@@ -51,14 +55,23 @@ pub struct FileList {
     selected: Option<usize>,
     selected_key: Option<(Group, Option<String>)>,
     list_focus: FocusHandle,
-    filter_focus: FocusHandle,
+    filter_input: Entity<TextInput>,
     scroll: UniformListScrollHandle,
+    /// Paths flashing because they just changed, with a generation number (restarts the fade).
+    flashing: HashMap<String, u64>,
+    flash_generation: u64,
 }
 
 impl EventEmitter<FileListEvent> for FileList {}
 
 impl FileList {
     pub fn new(cx: &mut Context<Self>) -> Self {
+        let filter_input = cx.new(|cx| TextInput::new("Filter (e.g. text, *.rs)", cx));
+        cx.subscribe(&filter_input, |this, input, _: &text_input::Changed, cx| {
+            let text = input.read(cx).text().to_string();
+            this.set_filter(text, cx);
+        })
+        .detach();
         Self {
             status: None,
             error: None,
@@ -68,8 +81,10 @@ impl FileList {
             selected: None,
             selected_key: None,
             list_focus: cx.focus_handle(),
-            filter_focus: cx.focus_handle(),
+            filter_input,
             scroll: UniformListScrollHandle::new(),
+            flashing: HashMap::new(),
+            flash_generation: 0,
         }
     }
 
@@ -86,6 +101,29 @@ impl FileList {
         }
     }
 
+    /// Briefly highlights the rows of files that just changed (spec: changed rows flash), so agent
+    /// activity is easy to follow.
+    pub fn flash(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        self.flash_generation += 1;
+        let generation = self.flash_generation;
+        for path in paths {
+            self.flashing.insert(path, generation);
+        }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(FLASH_DURATION).await;
+            this.update(cx, |this, cx| {
+                this.flashing.retain(|_, g| *g != generation);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
     pub fn set_error(&mut self, error: String, cx: &mut Context<Self>) {
         self.error = Some(error);
         cx.notify();
@@ -95,8 +133,8 @@ impl FileList {
         window.focus(&self.list_focus);
     }
 
-    pub fn focus_filter(&self, window: &mut Window) {
-        window.focus(&self.filter_focus);
+    pub fn focus_filter(&self, window: &mut Window, cx: &gpui::App) {
+        self.filter_input.read(cx).focus(window);
     }
 
     /// Recomputes the visible rows from status + filter + collapsed groups, keeping the selection
@@ -217,11 +255,11 @@ impl FileList {
             None => {}
         }
     }
-    fn on_focus_filter(&mut self, _: &FocusFilter, window: &mut Window, _: &mut Context<Self>) {
-        self.focus_filter(window);
+    fn on_focus_filter(&mut self, _: &FocusFilter, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_filter(window, cx);
     }
 
-    // MARK: Filter field (a minimal single-line input)
+    // MARK: Filter field (a TextInput; Enter / ↓ / Esc come through the "FileFilter" context)
 
     fn set_filter(&mut self, filter: String, cx: &mut Context<Self>) {
         if filter != self.filter {
@@ -230,32 +268,8 @@ impl FileList {
         }
     }
 
-    fn filter_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let keystroke = &event.keystroke;
-        let modifiers = &keystroke.modifiers;
-        if keystroke.key == "backspace" {
-            let mut filter = self.filter.clone();
-            if modifiers.platform || modifiers.alt {
-                filter.clear(); // ⌘⌫ / ⌥⌫: clear
-            } else {
-                filter.pop();
-            }
-            self.set_filter(filter, cx);
-            cx.stop_propagation();
-            return;
-        }
-        if modifiers.platform || modifiers.control {
-            return; // shortcuts, not text
-        }
-        if let Some(text) = keystroke.key_char.as_deref().filter(|t| !t.chars().any(char::is_control)) {
-            let filter = format!("{}{}", self.filter, text);
-            self.set_filter(filter, cx);
-            cx.stop_propagation();
-        }
-    }
-
     fn clear_filter(&mut self, _: &ClearFilter, window: &mut Window, cx: &mut Context<Self>) {
-        self.set_filter(String::new(), cx);
+        self.filter_input.update(cx, |input, cx| input.set_text("", cx));
         self.focus_list(window);
     }
 
@@ -272,7 +286,7 @@ impl Render for FileList {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx).clone();
         let list_focused = self.list_focus.is_focused(window);
-        let filter_focused = self.filter_focus.is_focused(window);
+        let filter_focused = self.filter_input.read(cx).is_focused(window);
 
         let body: AnyElement = if let Some(error) = &self.error {
             placeholder(&theme, error.clone())
@@ -296,10 +310,11 @@ impl Render for FileList {
             .into_any_element()
         };
 
+        // `size_full`: this view is cached, so it's laid out as its own root and must fill it.
         div()
             .flex()
             .flex_col()
-            .flex_1()
+            .size_full()
             .min_h_0()
             .child(
                 div()
@@ -382,8 +397,13 @@ impl FileList {
                 };
                 let deleted = change.status == FileStatus::Deleted;
                 let change_for_open = change.clone();
-                row.pl(px(22.))
-                    .child(icon(icons::FILE, 16.).text_color(theme.description))
+                let flash = self.flashing.get(&change.path).copied().filter(|_| !is_selected);
+                let flash_color: gpui::Hsla = theme.focus_border.into();
+                let row = row.pl(px(22.))
+                    .child({
+                        let (glyph, color) = icons::for_file(&change.path);
+                        icon(glyph, 16.).text_color(color.map(gpui::rgb).unwrap_or(theme.description))
+                    })
                     .child(div().flex_none().text_color(color).when(deleted, |d| d.line_through()).child(name))
                     .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(theme.description).child(dir))
                     .child(
@@ -401,38 +421,30 @@ impl FileList {
                         if event.click_count() == 2 {
                             cx.emit(FileListEvent::Open(change_for_open.clone()));
                         }
-                    }))
-                    .into_any_element()
+                    }));
+                match flash {
+                    // Fade an accent highlight out over the flash duration.
+                    Some(generation) => row
+                        .with_animation(
+                            gpui::ElementId::Name(format!("flash-{generation}-{}", change.path).into()),
+                            gpui::Animation::new(FLASH_DURATION).with_easing(gpui::ease_in_out),
+                            move |row, delta| row.bg(flash_color.opacity(0.35 * (1.0 - delta))),
+                        )
+                        .into_any_element(),
+                    None => row.into_any_element(),
+                }
             }
         }
     }
 
     fn render_filter(&self, theme: &Theme, focused: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let text: AnyElement = if self.filter.is_empty() {
-            div()
-                .flex()
-                .items_center()
-                .when(focused, |d| d.child(caret(theme)))
-                .child(div().text_color(theme.input_placeholder).child("Filter (e.g. text, *.rs)"))
-                .into_any_element()
-        } else {
-            div()
-                .flex()
-                .items_center()
-                .child(self.filter.clone())
-                .when(focused, |d| d.child(caret(theme)))
-                .into_any_element()
-        };
-
         div().p_2().child(
             div()
                 .id("file-filter")
                 .key_context("FileFilter")
-                .track_focus(&self.filter_focus)
-                .on_key_down(cx.listener(Self::filter_key_down))
-                .on_action(cx.listener(Self::clear_filter))
+            .on_action(cx.listener(Self::clear_filter))
                 .on_action(cx.listener(Self::accept_filter))
-                .on_click(cx.listener(|this, _, window, _| this.focus_filter(window)))
+                .on_click(cx.listener(|this, _, window, cx| this.focus_filter(window, cx)))
                 .flex()
                 .items_center()
                 .gap_1p5()
@@ -444,7 +456,7 @@ impl FileList {
                 .border_color(if focused { theme.focus_border } else { theme.input_border })
                 .cursor_text()
                 .child(icon(icons::SEARCH, 14.).text_color(theme.input_placeholder))
-                .child(div().flex_1().min_w_0().overflow_hidden().child(text))
+                .child(self.filter_input.clone())
                 .when(!self.filter.is_empty(), |d| {
                     d.child(
                         div()
@@ -455,8 +467,8 @@ impl FileList {
                             .child(icon(icons::CLOSE, 14.).text_color(theme.description))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 cx.stop_propagation();
-                                this.set_filter(String::new(), cx);
-                                this.focus_filter(window);
+                                this.filter_input.update(cx, |input, cx| input.set_text("", cx));
+                                this.focus_filter(window, cx);
                             })),
                     )
                 }),
@@ -482,9 +494,6 @@ pub fn status_color(theme: &Theme, status: FileStatus) -> Rgba {
     }
 }
 
-fn caret(theme: &Theme) -> impl IntoElement {
-    div().w(px(1.)).h(px(14.)).bg(theme.foreground)
-}
 
 fn placeholder(theme: &Theme, text: String) -> AnyElement {
     div()
@@ -607,6 +616,46 @@ mod tests {
         });
         list.update(cx, |l, cx| l.set_collapsed(Group::Changes, false, cx));
         list.read_with(cx, |l, _| assert_eq!(rows(l).len(), 6));
+    }
+
+    #[gpui::test]
+    fn typing_in_the_filter_field_filters_the_list(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(crate::theme::Theme::dark_modern());
+            cx.set_global(crate::settings::Settings { config: scry_core::Config::default(), error: None });
+            crate::actions::bind_keys(cx);
+            crate::text_input::bind_keys(cx);
+        });
+        let window = cx.add_window(|_, cx| {
+            let mut list = FileList::new(cx);
+            list.set_status(sample(), cx);
+            list
+        });
+        let list = window.root(cx).unwrap();
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        list.update_in(&mut vcx, |l, window, cx| l.focus_filter(window, cx));
+        vcx.run_until_parked();
+
+        vcx.simulate_input("*.md");
+        list.read_with(&vcx, |l, _| assert_eq!(rows(l), ["# Changes (1)", "notes.md"]));
+
+        // Backspace edits; ⌥⌫ deletes a word; the list follows.
+        vcx.simulate_keystrokes("backspace backspace backspace");
+        list.read_with(&vcx, |l, _| assert_eq!(l.filter, "*"));
+        vcx.simulate_keystrokes("cmd-backspace");
+        list.read_with(&vcx, |l, _| assert_eq!(rows(l).len(), 6));
+    }
+
+    #[gpui::test]
+    fn changed_files_flash_briefly(cx: &mut TestAppContext) {
+        let (list, _) = setup(cx);
+        list.update(cx, |l, cx| l.flash(vec!["notes.md".into(), "src/main.rs".into()], cx));
+        list.read_with(cx, |l, _| {
+            assert!(l.flashing.contains_key("notes.md") && l.flashing.contains_key("src/main.rs"));
+        });
+        cx.executor().advance_clock(FLASH_DURATION + Duration::from_millis(50));
+        cx.run_until_parked();
+        list.read_with(cx, |l, _| assert!(l.flashing.is_empty(), "the highlight clears after the fade"));
     }
 
     #[gpui::test]

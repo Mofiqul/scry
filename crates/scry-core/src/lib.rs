@@ -14,7 +14,7 @@ pub mod status;
 pub mod vim;
 pub mod watcher;
 
-pub use config::Config;
+pub use config::{Config, ConfigWatcher};
 pub use content::{Contents, Side};
 pub use editor::{Editor, Invocation};
 pub use diff::{DisplayRow, FOLD_CONTEXT, FileDiff, Hunk, Row, RowKind, fold_unchanged};

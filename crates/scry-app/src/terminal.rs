@@ -51,6 +51,8 @@ impl Drop for Session {
 pub enum TerminalEvent {
     /// A one-off command terminal (e.g. nvim opened as the editor) finished.
     Exited,
+    /// The running program set a new window title (shown in the panel header).
+    TitleChanged,
 }
 
 impl EventEmitter<TerminalEvent> for TerminalView {}
@@ -200,7 +202,13 @@ impl TerminalView {
                 Event::PtyWrite(reply) => {
                     let _ = session.writer.write_all(&reply);
                 }
-                Event::TitleChanged(title) => self.title = Some(title).filter(|t| !t.is_empty()),
+                Event::TitleChanged(title) => {
+                    let title = Some(title).filter(|t| !t.is_empty());
+                    if title != self.title {
+                        self.title = title;
+                        cx.emit(TerminalEvent::TitleChanged);
+                    }
+                }
                 _ => {}
             }
         }
@@ -387,7 +395,17 @@ impl TerminalView {
     }
 
     fn send_mouse(&mut self, action: mouse::Action, button: Option<mouse::Button>, position: gpui::Point<Pixels>, modifiers: &gpui::Modifiers) {
-        let Some(session) = &mut self.session else { return };
+        let bytes = self.encode_mouse(action, button, position, modifiers);
+        if let Some(session) = &mut self.session
+            && !bytes.is_empty()
+        {
+            let _ = session.writer.write_all(&bytes);
+        }
+    }
+
+    /// The escape sequence for a mouse event, in whatever mouse protocol the program asked for.
+    fn encode_mouse(&mut self, action: mouse::Action, button: Option<mouse::Button>, position: gpui::Point<Pixels>, modifiers: &gpui::Modifiers) -> Vec<u8> {
+        let Some(session) = &self.session else { return Vec::new() };
         let width = self.cell_width.unwrap_or(7.2);
         let origin = self.content_origin.get();
         self.mouse_encoder.set_options_from_terminal(&session.terminal);
@@ -418,9 +436,10 @@ impl TerminalView {
             y: f32::from(position.y - origin.y),
         });
         let mut bytes = Vec::new();
-        if self.mouse_encoder.encode_to_vec(&self.mouse_event, &mut bytes).is_ok() && !bytes.is_empty() {
-            let _ = session.writer.write_all(&bytes);
+        if self.mouse_encoder.encode_to_vec(&self.mouse_event, &mut bytes).is_err() {
+            bytes.clear();
         }
+        bytes
     }
 
     fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -461,10 +480,15 @@ impl TerminalView {
         }
         let (Some(anchor), Some(MouseButton::Left)) = (self.select_anchor, event.pressed_button) else { return };
         let cell = self.cell_at(event.position);
+        self.select_cells(anchor, cell, event.modifiers.alt);
+        cx.notify();
+    }
+
+    /// Selects from one viewport cell to another (⌥ for a rectangle).
+    fn select_cells(&self, from: (u16, u16), to: (u16, u16), rectangle: bool) {
         let Some(session) = &self.session else { return };
-        if let (Ok(start), Ok(end)) = (session.terminal.grid_ref(viewport(anchor)), session.terminal.grid_ref(viewport(cell))) {
-            let _ = session.terminal.set_selection(Some(&Selection::new(start, end, event.modifiers.alt)));
-            cx.notify();
+        if let (Ok(start), Ok(end)) = (session.terminal.grid_ref(viewport(from)), session.terminal.grid_ref(viewport(to))) {
+            let _ = session.terminal.set_selection(Some(&Selection::new(start, end, rectangle)));
         }
     }
 
@@ -651,7 +675,7 @@ impl Render for TerminalView {
             .relative()
             .flex()
             .flex_col()
-            .flex_1()
+            .size_full() // cached view: laid out as its own root
             .min_h_0()
             .overflow_hidden()
             .p(px(PADDING))
@@ -865,8 +889,85 @@ mod tests {
         cx.simulate_keystrokes("e c h o space t y p e d _ o k enter");
         wait_for(&view, &mut cx, "typed_ok\n");
     }
-}
 
+    fn setup(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            cx.set_global(Theme::dark_modern());
+            cx.set_global(crate::settings::Settings { config: scry_core::Config::default(), error: None });
+        });
+    }
+
+    /// A terminal whose shell sits quietly, so tests control what's on screen.
+    fn quiet_terminal(cx: &mut TestAppContext) -> (gpui::Entity<TerminalView>, VisualTestContext) {
+        setup(cx);
+        let root = std::env::temp_dir();
+        let window = cx.add_window(|_, cx| TerminalView::new_command(root, "sleep 30".into(), "quiet".into(), cx));
+        let view = window.root(cx).unwrap();
+        let vcx = VisualTestContext::from_window(window.into(), cx);
+        (view, vcx)
+    }
+
+    #[gpui::test]
+    fn selection_copies_the_selected_text(cx: &mut TestAppContext) {
+        let (view, mut cx) = quiet_terminal(cx);
+        view.update(&mut cx, |v, cx| v.feed(b"\x1b[2J\x1b[Hfirst line\r\nsecond line   \r\n", false, cx));
+        // Row 0 col 6 ("line") through row 1 col 5 ("second").
+        let text = view.update(&mut cx, |v, _| {
+            v.select_cells((6, 0), (5, 1), false);
+            v.selected_text()
+        });
+        assert_eq!(text.as_deref(), Some("line\nsecond"));
+        // Typing clears the selection.
+        view.update(&mut cx, |v, _| v.write(b""));
+        assert_eq!(view.update(&mut cx, |v, _| v.selected_text()), None);
+    }
+
+    #[gpui::test]
+    fn mouse_events_use_the_programs_protocol(cx: &mut TestAppContext) {
+        let (view, mut cx) = quiet_terminal(cx);
+        let bytes = view.update(&mut cx, |v, cx| {
+            // A program turns on click tracking with SGR encoding (like vim or htop).
+            v.feed(b"\x1b[?1000h\x1b[?1006h", false, cx);
+            v.cell_width = Some(8.0);
+            v.content_origin.set(gpui::point(px(100.), px(50.)));
+            let modifiers = gpui::Modifiers::default();
+            assert!(v.tracking_mouse(&modifiers));
+            assert!(!v.tracking_mouse(&gpui::Modifiers { shift: true, ..Default::default() }), "shift selects instead");
+            // Column 2, row 1 (pixels inside the text area).
+            let at = gpui::point(px(100. + 2.5 * 8.), px(50. + 1.5 * LINE_HEIGHT));
+            v.encode_mouse(mouse::Action::Press, Some(mouse::Button::Left), at, &modifiers)
+        });
+        assert_eq!(String::from_utf8_lossy(&bytes), "\x1b[<0;3;2M");
+    }
+
+    #[gpui::test]
+    fn one_off_command_terminals_report_exit(cx: &mut TestAppContext) {
+        setup(cx);
+        let root = std::env::temp_dir();
+        let window = cx.add_window(|_, cx| TerminalView::new_command(root, "echo done".into(), "editor".into(), cx));
+        let view = window.root(cx).unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let exited = std::rc::Rc::new(std::cell::Cell::new(false));
+        let flag = exited.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, event: &TerminalEvent, _| {
+                if matches!(event, TerminalEvent::Exited) {
+                    flag.set(true);
+                }
+            })
+            .detach();
+        });
+        for _ in 0..100 {
+            cx.run_until_parked();
+            if exited.get() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(exited.get(), "the editor terminal should close when its command ends");
+    }
+}
 
 fn viewport((x, y): (u16, u16)) -> Point {
     Point::Viewport(PointCoordinate { x, y: y as u32 })

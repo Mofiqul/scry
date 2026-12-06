@@ -7,8 +7,8 @@
 //! `$EDITOR` are used, then the first of VS Code, Cursor, Zed or Sublime that's installed, then
 //! macOS `open`.
 //!
-//! Terminal editors (nvim, vim, hx, nano, …) run in Terminal.app for now; they move into Scry's
-//! own terminal panel once it exists.
+//! Terminal editors (nvim, vim, hx, nano, …) are flagged with `terminal: true`; the app runs them
+//! in its own terminal panel. [`Invocation::spawn`] falls back to a Terminal.app window for them.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -126,7 +126,8 @@ impl Editor {
 }
 
 impl Invocation {
-    /// Starts the editor without waiting for it. Terminal editors open in a new Terminal.app window.
+    /// Starts the editor without waiting for it. Terminal editors open in a new Terminal.app window
+    /// (the app normally runs those in its own terminal panel instead).
     pub fn spawn(&self, working_dir: &Path) -> Result<(), String> {
         let path_var = std::env::var("PATH").ok();
         let program = find_program(&self.program, path_var.as_deref())

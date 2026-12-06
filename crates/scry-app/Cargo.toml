@@ -16,6 +16,7 @@ futures = "0.3"
 ghostty-vt = { version = "=0.9.0", default-features = false }
 portable-pty = "0.9.0"
 shlex = "2"
+unicode-segmentation = "1"
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }

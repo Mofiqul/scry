@@ -29,6 +29,34 @@ fn short_enough(path: PathBuf) -> PathBuf {
     if short.as_os_str().len() <= MAX_SOCKET_PATH { short } else { PathBuf::from(format!("/tmp/scry-{hash:016x}.sock")) }
 }
 
+/// The local path of a `file://` URL (as macOS sends for folders dropped on the Dock icon or
+/// opened with Finder's "Open With"), percent-decoded. Other URLs give `None`.
+pub fn path_from_file_url(url: &str) -> Option<PathBuf> {
+    let rest = url.strip_prefix("file://")?;
+    // "file:///path" (empty host) or "file://localhost/path".
+    let path = rest.strip_prefix("localhost").unwrap_or(rest);
+    if !path.starts_with('/') {
+        return None;
+    }
+    let bytes = path.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(byte) = u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?, 16) {
+                out.push(byte);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    let decoded = String::from_utf8(out).ok()?;
+    let trimmed = if decoded.len() > 1 { decoded.trim_end_matches('/') } else { decoded.as_str() };
+    Some(PathBuf::from(trimmed))
+}
+
 pub enum Instance {
     /// No other Scry is running: this one keeps the listener and handles later requests.
     Primary(Listener),
@@ -125,6 +153,15 @@ mod tests {
         // No paths still reaches the running instance (to bring it to the front).
         assert!(matches!(claim(&socket, &[]).unwrap(), Instance::Forwarded));
         assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn decodes_file_urls() {
+        assert_eq!(path_from_file_url("file:///Users/me/My%20Repo/"), Some(PathBuf::from("/Users/me/My Repo")));
+        assert_eq!(path_from_file_url("file://localhost/tmp/x"), Some(PathBuf::from("/tmp/x")));
+        assert_eq!(path_from_file_url("file:///caf%C3%A9"), Some(PathBuf::from("/café")));
+        assert_eq!(path_from_file_url("https://example.com"), None);
+        assert_eq!(path_from_file_url("file://server/share"), None);
     }
 
     #[test]

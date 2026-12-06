@@ -5106,6 +5106,7 @@ dependencies = [
  "portable-pty",
  "scry-core",
  "shlex 2.0.1",
+ "unicode-segmentation",
 ]
 
 [[package]]

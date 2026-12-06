@@ -81,6 +81,15 @@ pub struct DiffView {
     vim: Vim,
     /// The side the cursor is on in side-by-side mode.
     active_side: Side,
+    /// Horizontal scroll of the code (both sides together), in pixels.
+    h_scroll: f32,
+    /// Monospace character width, measured from the font.
+    char_width: f32,
+    /// Longest line, in columns (tabs expanded).
+    max_columns: usize,
+    /// Width of the line-number gutter and of the list, from the last frame.
+    gutter_width: f32,
+    list_width: f32,
 }
 
 /// The lines the vim cursor moves over: the active side of each display row.
@@ -124,6 +133,63 @@ impl DiffView {
             focus: cx.focus_handle(),
             vim: Vim::default(),
             active_side: Side::New,
+            h_scroll: 0.0,
+            char_width: 7.2,
+            max_columns: 0,
+            gutter_width: 40.0,
+            list_width: 600.0,
+        }
+    }
+
+    /// Width of the visible code column (one side in side-by-side mode).
+    fn code_width(&self) -> f32 {
+        let column = match self.mode {
+            DiffMode::SideBySide => (self.list_width - 1.0) / 2.0 - self.gutter_width,
+            DiffMode::Inline => self.list_width - 2.0 * self.gutter_width - 14.0,
+        };
+        (column - RULER_WIDTH - 4.0).max(40.0)
+    }
+
+    fn max_h_scroll(&self) -> f32 {
+        (self.max_columns as f32 * self.char_width - self.code_width() + self.char_width * 2.0).max(0.0)
+    }
+
+    fn set_h_scroll(&mut self, value: f32) {
+        self.h_scroll = value.clamp(0.0, self.max_h_scroll());
+    }
+
+    /// Scrolls sideways just enough to show the vim cursor.
+    fn reveal_cursor_column(&mut self) {
+        let Some(data) = self.data() else { return };
+        let buf = ViewBuffer { rows: &self.rows, data: Some(&data), mode: self.mode, side: self.active_side };
+        let Some(line) = buf.line(self.vim.cursor.row) else { return };
+        let column = display_columns(&line[..self.vim.cursor.col.min(line.len())]);
+        let x = column as f32 * self.char_width;
+        let width = self.code_width();
+        if x < self.h_scroll {
+            self.set_h_scroll(x - self.char_width * 4.0);
+        } else if x + self.char_width > self.h_scroll + width {
+            self.set_h_scroll(x + self.char_width * 5.0 - width);
+        }
+    }
+
+    fn update_max_columns(&mut self) {
+        self.max_columns = match &self.content {
+            DiffContent::Diff(data) => {
+                data.old_lines.iter().chain(data.new_lines.iter()).map(|l| display_columns(l)).max().unwrap_or(0)
+            }
+            _ => 0,
+        };
+    }
+
+    fn on_scroll_wheel(&mut self, event: &gpui::ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let dx = f32::from(event.delta.pixel_delta(px(ROW_HEIGHT)).x);
+        if dx != 0.0 && self.max_columns > 0 {
+            let before = self.h_scroll;
+            self.set_h_scroll(self.h_scroll - dx);
+            if self.h_scroll != before {
+                cx.notify();
+            }
         }
     }
 
@@ -141,6 +207,8 @@ impl DiffView {
     /// Shows a new file (or state), with the cursor on its first change.
     pub fn set_content(&mut self, content: DiffContent, cx: &mut Context<Self>) {
         self.content = content;
+        self.h_scroll = 0.0;
+        self.update_max_columns();
         self.expanded.clear();
         self.expand_all = false;
         self.rebuild();
@@ -166,6 +234,8 @@ impl DiffView {
         let was_diff = matches!(self.content, DiffContent::Diff(_));
         let cursor_line = self.cursor_new_line();
         self.content = content;
+        self.update_max_columns();
+        self.set_h_scroll(self.h_scroll);
         self.rebuild();
         if !was_diff {
             if let Some(&first) = self.change_starts.first() {
@@ -407,6 +477,7 @@ impl DiffView {
             Effect::None => {}
             Effect::Moved => {
                 self.scroll.scroll_to_item(self.vim.cursor.row, ScrollStrategy::Top);
+                self.reveal_cursor_column();
                 self.sync_current_change();
             }
             Effect::Yank { text, lines } => {
@@ -535,11 +606,12 @@ impl Render for DiffView {
             .key_context(if vim_on { "DiffView vim" } else { "DiffView" })
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
             .on_click(cx.listener(|this, _, window, _| window.focus(&this.focus)))
             .relative()
             .flex()
             .flex_col()
-            .flex_1()
+            .size_full() // cached view: laid out as its own root
             .min_h_0()
             .bg(theme.card_bg);
 
@@ -564,6 +636,13 @@ impl Render for DiffView {
         let gutter = px(digits as f32 * 7.5 + 18.);
         let mode = self.mode;
         let focused = self.focus.is_focused(window);
+        self.gutter_width = f32::from(gutter);
+        self.list_width = f32::from(self.scroll.0.borrow().base_handle.bounds().size.width).max(100.0);
+        let font_id = window.text_system().resolve_font(&gpui::font(MONO_FONT));
+        if let Ok(advance) = window.text_system().advance(font_id, px(CODE_SIZE), 'm') {
+            self.char_width = f32::from(advance.width);
+        }
+        let scroll_x = self.h_scroll;
 
         let list = uniform_list(
             "diff-rows",
@@ -571,7 +650,7 @@ impl Render for DiffView {
             cx.processor(move |this, range: Range<usize>, _window, cx| {
                 let theme = Theme::get(cx).clone();
                 range
-                    .map(|i| this.render_row(i, &diff, mode, gutter, vim_on, focused, &theme, cx))
+                    .map(|i| this.render_row(i, &diff, mode, gutter, vim_on, focused, scroll_x, &theme, cx))
                     .collect::<Vec<_>>()
             }),
         )
@@ -579,6 +658,9 @@ impl Render for DiffView {
         .flex_1()
         .font_family(MONO_FONT)
         .text_size(px(CODE_SIZE));
+        // Sideways swipes scroll the code horizontally (handled above), not the list vertically.
+        let mut list = list;
+        list.style().restrict_scroll_to_axis = Some(true);
 
         root.child(list).child(self.render_ruler(&theme))
     }
@@ -592,6 +674,8 @@ struct Decor {
     cursor_line: bool,
     /// Dimmed when the diff doesn't have keyboard focus.
     focused: bool,
+    /// Horizontal scroll, in pixels.
+    scroll_x: f32,
 }
 
 impl DiffView {
@@ -604,6 +688,7 @@ impl DiffView {
         gutter: gpui::Pixels,
         vim_on: bool,
         focused: bool,
+        scroll_x: f32,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -615,9 +700,10 @@ impl DiffView {
                 selection: self.vim.selection_on(index, &buf),
                 cursor_line: on_cursor_row,
                 focused,
+                scroll_x,
             }
         } else {
-            Decor::default()
+            Decor { scroll_x, ..Decor::default() }
         };
 
         let row = match &self.rows[index] {
@@ -647,9 +733,10 @@ impl DiffView {
 
         let content = match mode {
             DiffMode::SideBySide => {
+                let plain = Decor { scroll_x, ..Decor::default() };
                 let (old_decor, new_decor) = match self.active_side {
-                    Side::Old => (decor, Decor::default()),
-                    Side::New => (Decor::default(), decor),
+                    Side::Old => (decor, plain),
+                    Side::New => (plain, decor),
                 };
                 div()
                     .flex()
@@ -857,7 +944,12 @@ fn code(theme: &Theme, line: &LineSide, highlight_bg: Rgba, decor: &Decor) -> im
         .whitespace_nowrap()
         .overflow_hidden()
         .text_color(theme.code_fg)
-        .child(content)
+        .child(div().ml(px(-decor.scroll_x)).child(content))
+}
+
+/// How many columns a line takes on screen (tabs to the next stop).
+fn display_columns(text: &str) -> usize {
+    text.chars().fold(0, |col, c| if c == '\t' { col + TAB_WIDTH - col % TAB_WIDTH } else { col + 1 })
 }
 
 /// Replaces tabs with spaces up to the next tab stop, shifting the highlight ranges to match.
@@ -980,6 +1072,32 @@ mod tests {
         cx.simulate_keystrokes("enter");
         assert_eq!(cursor(&view, &mut cx), (0, 0), ":1 goes to line 1");
         assert_eq!(view.read_with(&cx, |v, cx| v.vim_status(cx)), Some(("NORMAL", None)));
+    }
+
+    #[gpui::test]
+    fn long_lines_scroll_sideways_to_follow_the_cursor(cx: &mut TestAppContext) {
+        let long = format!("let s = \"{}\";", "x".repeat(600));
+        let old = format!("a\n{long}\nb\n");
+        let new = format!("a\n{long} // changed\nb\n");
+        let (view, mut cx) = diff_window(cx, &old, &new);
+        assert_eq!(view.read_with(&cx, |v, _| v.h_scroll), 0.0);
+
+        cx.simulate_keystrokes("shift-4->$"); // `$`: end of the long line
+        let at_end = view.read_with(&cx, |v, _| v.h_scroll);
+        assert!(at_end > 1000.0, "scrolled to the end of the line: {at_end}");
+
+        cx.simulate_keystrokes("0");
+        assert_eq!(view.read_with(&cx, |v, _| v.h_scroll), 0.0);
+
+        // A sideways swipe scrolls too, clamped to the line length.
+        view.update_in(&mut cx, |v, window, cx| {
+            let event = gpui::ScrollWheelEvent {
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(-120.), px(0.))),
+                ..Default::default()
+            };
+            v.on_scroll_wheel(&event, window, cx);
+        });
+        assert_eq!(view.read_with(&cx, |v, _| v.h_scroll), 120.0);
     }
 
     #[gpui::test]

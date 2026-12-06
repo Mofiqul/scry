@@ -13,7 +13,8 @@ using your preferred editor with a single click.
 - View inline and side-by-side diffs of the selected file (switchable), with syntax and
   word-level highlights
 - When a project opens, its first changed file is selected so a diff shows right away
-- Update live (within ~200 ms) as files change on disk or in the git index
+- Update live (within ~200 ms) as files change on disk or in the git index; rows of files that just
+  changed flash briefly (an accent highlight fading over ~1.2 s)
 - Open the selected file in your editor of choice by click or keybind, at the current line
 - Support tabs: each tab opens one project (git repo)
   - Open via folder picker, drag and drop, or `scry <path>...` from the CLI
@@ -28,6 +29,13 @@ using your preferred editor with a single click.
   - The panel header shows the running program's title; restart and clear buttons; when the shell
     exits, Enter restarts it
   - Full terminal support: colors, mouse, scrollback, copy/paste, resize
+    - Drag to select (⌥ for a rectangle), double-click a word, triple-click a line, ⌘A all; ⌘C
+      copies with soft-wrapped lines joined; ⌘V pastes (bracketed when the program asks)
+    - Programs that track the mouse (vim, htop, agents) get clicks and the wheel in their own
+      protocol; hold Shift to select instead. Full-screen programs without mouse support get
+      arrow keys from the wheel; otherwise the wheel scrolls the scrollback
+  - Sessions: the panel's icon strip lists the agent's shell plus one entry per terminal editor;
+    click to switch
 - Vim mode: vim-style keys across the file list and the diff view (the diff stays read-only)
   - Motions: `hjkl`, `w b e`, `0 ^ $`, `gg G`, `{ }`, `Ctrl-d/u/f/b`, counts (`5j`)
   - Search: `/ ?`, `n N`, `* #`
@@ -93,15 +101,22 @@ using your preferred editor with a single click.
   after changes and when the window closes; written atomically. On launch the saved tabs reopen
   (folders that are gone are skipped), then any paths from the command line are added
 - Config and session: TOML (`serde` + `toml`) in `~/.config/scry/` (`config.toml`, `session.toml`)
+  - `config.toml` is watched: saving it applies the settings right away ("Reloaded config.toml" in
+    the status bar); a broken save keeps the current settings and shows the error
   - `config.toml` keys: `editor` (preset: code, cursor, zed, subl, idea, nvim, vim, hx, nano, open,
     or a template with `{file}` `{line}` `{column}`), `vim_mode`, `agent_command`. Unknown keys and
     wrong types are reported at startup and the defaults are used
   - No `editor` set: `$VISUAL`, `$EDITOR`, then the first installed of VS Code, Cursor, Zed, Sublime,
     then macOS `open`. Commands are split like a shell command but never run through a shell
-  - Terminal editors open in Terminal.app until the agent terminal exists, then in Scry's terminal
+  - Terminal editors (nvim, vim, hx, nano, …) open in a new session in the agent panel (labelled
+    `file:line`), which closes when the editor exits and returns to the agent
 - Open in editor: Enter / `o` / double-click in the file list, ⌘E, Enter / `o` in the diff, the
   breadcrumb button (at the current change), or double-click a diff line (at that line)
-- Packaging: `cargo-bundle` for the macOS `.app`
+- Packaging: `scripts/bundle.sh` builds `build/Scry.app` (release binary, Info.plist, `.icns` from
+  `crates/scry-app/assets/icon/scry-1024.png`, ad-hoc signature; `--install` copies it to
+  /Applications). The icon is drawn by `scripts/make-icon.swift`. `scripts/install-cli.sh` links a
+  `scry` command to the app's binary. The app registers as a folder viewer, so folders can be
+  dropped on its Dock icon or opened with Finder's "Open With"
 
 ## UI mockup
 
@@ -145,13 +160,17 @@ Each part of the mockup maps to the VS Code element it should feel like:
 - **File list = VS Code's Source Control view**:
   - "Source Control" title row with a `⋯` menu; collapsible groups (Staged Changes / Changes /
     Merge Changes) with count badges
-  - Rows: file icon, file name, dimmed folder path, and the status letter on the right
+  - Rows: file-type icon (Codicons, tinted per language/kind), file name, dimmed folder path, and
+    the status letter on the right
     (M, A, D, R, U, C) in VS Code's git decoration colors: modified `#E2C08D`, added/untracked
     `#73C991`, deleted `#C74E39`, renamed `#73C991`, conflict `#E4676B`, ignored `#8C8C8C`
-  - List / tree view toggle; filter field at the bottom
+  - List / tree view toggle; filter field at the bottom (a full text input: cursor, selection,
+    ⌥/⌘ word and line movement, copy/cut/paste, input-method composition)
 - **Diff view = VS Code's diff editor**:
   - Side-by-side: two panes with line numbers, synced scrolling, filler rows for alignment
   - Inline: removed lines above added lines
+  - Long lines scroll sideways (trackpad swipe or Shift+wheel), both sides together; the vim cursor
+    stays in view
   - VS Code diff colors: line backgrounds plus stronger word-level highlights; overview ruler with
     change markers; "⋯ N unchanged lines" for long unchanged stretches
   - Breadcrumb above the diff (`file › folder`) with ‹ › buttons for previous/next change

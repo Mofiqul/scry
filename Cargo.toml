@@ -13,6 +13,15 @@ scry-core = { path = "crates/scry-core" }
 # doesn't need Xcode's separately-downloaded Metal Toolchain.
 gpui = { version = "=0.2.2", features = ["runtime_shaders"] }
 
+# Debug builds: optimize dependencies (GPUI's layout, text shaping and rendering run every frame and
+# are 10-30x slower unoptimized, which makes scrolling choppy), and lightly optimize Scry itself.
+# Incremental rebuilds of Scry stay fast; dependencies are only compiled once.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

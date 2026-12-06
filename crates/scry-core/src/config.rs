@@ -61,6 +61,43 @@ impl Config {
     }
 }
 
+/// Watches `config.toml` and calls back when it changes, so settings apply without a restart.
+/// Watches the folder rather than the file: editors usually save by replacing the file.
+pub struct ConfigWatcher {
+    _debouncer: notify_debouncer_full::Debouncer<
+        notify_debouncer_full::notify::RecommendedWatcher,
+        notify_debouncer_full::NoCache,
+    >,
+}
+
+impl ConfigWatcher {
+    /// Watches the default config file (see [`Config::path`]).
+    pub fn start(on_change: impl Fn() + Send + 'static) -> Option<Self> {
+        Self::start_at(&Config::path()?, on_change)
+    }
+
+    pub fn start_at(path: &Path, on_change: impl Fn() + Send + 'static) -> Option<Self> {
+        use notify_debouncer_full::notify::{RecommendedWatcher, RecursiveMode};
+        use notify_debouncer_full::{Config as DebounceConfig, DebounceEventResult, NoCache, new_debouncer_opt};
+
+        let dir = path.parent()?.to_path_buf();
+        std::fs::create_dir_all(&dir).ok()?;
+        let name = path.file_name()?.to_owned();
+        let handler = move |result: DebounceEventResult| {
+            if let Ok(events) = result {
+                let touched = events.iter().any(|e| e.event.paths.iter().any(|p| p.file_name() == Some(name.as_os_str())));
+                if touched {
+                    on_change();
+                }
+            }
+        };
+        let config = DebounceConfig::default().with_timeout(std::time::Duration::from_millis(150));
+        let mut debouncer = new_debouncer_opt::<_, RecommendedWatcher, NoCache>(config, handler, NoCache).ok()?;
+        debouncer.watch(&dir, RecursiveMode::NonRecursive).ok()?;
+        Some(Self { _debouncer: debouncer })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -83,6 +120,32 @@ mod tests {
     fn rejects_typos_and_wrong_types() {
         assert!(Config::parse("editr = \"code\"").is_err());
         assert!(Config::parse("vim_mode = \"yes\"").is_err());
+    }
+
+    #[test]
+    fn watcher_reports_saves_including_atomic_replace() {
+        let dir = std::env::temp_dir().join(format!("scry-config-watch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config.toml");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _watcher = ConfigWatcher::start_at(&file, move || {
+            let _ = tx.send(());
+        })
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        while rx.try_recv().is_ok() {}
+
+        // Save like an editor does: write a temp file, then rename it over the config.
+        let tmp = dir.join(".config.toml.swp");
+        std::fs::write(&tmp, "vim_mode = false\n").unwrap();
+        std::fs::rename(&tmp, &file).unwrap();
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok(), "the save was noticed");
+
+        // Other files in the folder don't count.
+        while rx.try_recv().is_ok() {}
+        std::fs::write(dir.join("session.toml"), "active = 0\n").unwrap();
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(800)).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

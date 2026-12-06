@@ -19,10 +19,9 @@ use crate::actions::{CloseTab, FocusFileList, FocusOtherPane, NextTab, PreviousT
 use crate::icons::{self, icon};
 use crate::project::DiffMode;
 use crate::settings::Settings;
-use crate::theme::{MONO_FONT, Theme};
+use crate::settings::Fonts;
+use crate::theme::Theme;
 
-const ROW_HEIGHT: f32 = 19.0;
-const CODE_SIZE: f32 = 12.0;
 const TAB_WIDTH: usize = 4;
 const RULER_WIDTH: f32 = 10.0;
 /// The gap between the two sides of a side-by-side diff, where the ribbons are drawn.
@@ -97,6 +96,8 @@ pub struct DiffView {
     h_scroll: f32,
     /// Monospace character width, measured from the font.
     char_width: f32,
+    /// Row height for the configured code font size (see `Fonts::diff_row_height`).
+    row_height: f32,
     /// Longest line, in columns (tabs expanded).
     max_columns: usize,
     /// Width of the line-number gutter and of the list, from the last frame.
@@ -148,6 +149,7 @@ impl DiffView {
             active_side: Side::New,
             h_scroll: 0.0,
             char_width: 7.2,
+            row_height: Fonts::default().diff_row_height(),
             max_columns: 0,
             gutter_width: 40.0,
             list_width: 600.0,
@@ -196,7 +198,7 @@ impl DiffView {
     }
 
     fn on_scroll_wheel(&mut self, event: &gpui::ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let dx = f32::from(event.delta.pixel_delta(px(ROW_HEIGHT)).x);
+        let dx = f32::from(event.delta.pixel_delta(px(self.row_height)).x);
         if dx != 0.0 && self.max_columns > 0 {
             let before = self.h_scroll;
             self.set_h_scroll(self.h_scroll - dx);
@@ -486,7 +488,7 @@ impl DiffView {
         cx.stop_propagation();
         // Page size for Ctrl-d/u/f/b from the visible height.
         let height = f32::from(self.scroll.0.borrow().base_handle.bounds().size.height);
-        self.vim.page_rows = ((height / ROW_HEIGHT) as usize).max(1);
+        self.vim.page_rows = ((height / self.row_height) as usize).max(1);
 
         let effect = if data.is_none() {
             match key {
@@ -641,7 +643,7 @@ impl Render for DiffView {
             .flex_col()
             .size_full() // cached view: laid out as its own root
             .min_h_0()
-            .bg(theme.card_bg);
+            .bg(theme.editor);
 
         let diff = match &self.content {
             DiffContent::Diff(diff) => diff.clone(),
@@ -659,17 +661,20 @@ impl Render for DiffView {
             return root.child(message(&theme, "No textual changes", Some("The file differs only in mode or line endings, or not at all.")));
         }
 
+        let fonts = Fonts::get(cx).clone();
+        let font_id = window.text_system().resolve_font(&gpui::font(fonts.code.clone()));
+        if let Ok(advance) = window.text_system().advance(font_id, px(fonts.code_size), 'm') {
+            self.char_width = f32::from(advance.width);
+        }
+        self.row_height = fonts.diff_row_height();
+
         // Gutter wide enough for the largest line number.
         let digits = diff.old_lines.len().max(diff.new_lines.len()).max(1).to_string().len();
-        let gutter = px(digits as f32 * 7.5 + 18.);
+        let gutter = px(digits as f32 * self.char_width * 1.05 + 18.);
         let mode = self.mode;
         let focused = self.focus.is_focused(window);
         self.gutter_width = f32::from(gutter);
         self.list_width = f32::from(self.scroll.0.borrow().base_handle.bounds().size.width).max(100.0);
-        let font_id = window.text_system().resolve_font(&gpui::font(MONO_FONT));
-        if let Ok(advance) = window.text_system().advance(font_id, px(CODE_SIZE), 'm') {
-            self.char_width = f32::from(advance.width);
-        }
         let scroll_x = self.h_scroll;
 
         let list = uniform_list(
@@ -684,8 +689,8 @@ impl Render for DiffView {
         )
         .track_scroll(self.scroll.clone())
         .flex_1()
-        .font_family(MONO_FONT)
-        .text_size(px(CODE_SIZE));
+        .font_family(fonts.code.clone())
+        .text_size(px(fonts.code_size));
         // Sideways swipes scroll the code horizontally (handled above), not the list vertically.
         let mut list = list;
         list.style().restrict_scroll_to_axis = Some(true);
@@ -749,7 +754,7 @@ impl DiffView {
                     .flex()
                     .items_center()
                     .gap_1p5()
-                    .h(px(ROW_HEIGHT))
+                    .h(px(self.row_height))
                     .pl(gutter)
                     .bg(theme.diff_fold_bg)
                     .when(on_cursor_row, |d| d.border_1().border_color(if focused { theme.cursor } else { theme.line_number }))
@@ -773,7 +778,7 @@ impl DiffView {
                 };
                 div()
                     .flex()
-                    .h(px(ROW_HEIGHT))
+                    .h(px(self.row_height))
                     .w_full()
                     .child(half(theme, gutter, side(diff, row, Side::Old), row.kind, Side::Old, old_decor))
                     // The gap between the sides; the ribbons are painted over it (see `render_ribbons`).
@@ -781,7 +786,7 @@ impl DiffView {
                     .child(half(theme, gutter, side(diff, row, Side::New), row.kind, Side::New, new_decor))
                     .into_any_element()
             }
-            DiffMode::Inline => inline_row(theme, gutter, diff, row, decor),
+            DiffMode::Inline => inline_row(theme, gutter, diff, row, decor, self.row_height),
         };
         // Click: cursor to this row. Double-click: open the file there.
         div()
@@ -807,6 +812,7 @@ impl DiffView {
     /// over the gap column and moved with the list's scroll position.
     fn render_ribbons(&self, theme: &Theme) -> impl IntoElement {
         let ribbons = self.ribbons.clone();
+        let row_height = self.row_height;
         let scroll = self.scroll.clone();
         let colors = (theme.git_added, theme.git_deleted, theme.git_modified);
         canvas(
@@ -819,9 +825,9 @@ impl DiffView {
                 let mid = bounds.left() + bounds.size.width / 2.;
                 window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
                     for ribbon in &ribbons {
-                        let y0 = top + offset + ribbon.start as f32 * ROW_HEIGHT;
-                        let y_left = y0 + ribbon.left as f32 * ROW_HEIGHT;
-                        let y_right = y0 + ribbon.right as f32 * ROW_HEIGHT;
+                        let y0 = top + offset + ribbon.start as f32 * row_height;
+                        let y_left = y0 + ribbon.left as f32 * row_height;
+                        let y_right = y0 + ribbon.right as f32 * row_height;
                         if y_left.max(y_right) < top || y0 > bottom {
                             continue; // off screen
                         }
@@ -941,7 +947,7 @@ fn half(theme: &Theme, gutter: gpui::Pixels, line: LineSide, kind: RowKind, whic
         .child(code(theme, &line, text_bg, &decor))
 }
 
-fn inline_row(theme: &Theme, gutter: gpui::Pixels, diff: &DiffData, row: &Row, decor: Decor) -> AnyElement {
+fn inline_row(theme: &Theme, gutter: gpui::Pixels, diff: &DiffData, row: &Row, decor: Decor, row_height: f32) -> AnyElement {
     let (marker, bg, text_bg, line) = match row.kind {
         RowKind::Delete => ("−", Some(theme.diff_removed_line), theme.diff_removed_text, side(diff, row, Side::Old)),
         RowKind::Insert => ("+", Some(theme.diff_inserted_line), theme.diff_inserted_text, side(diff, row, Side::New)),
@@ -949,7 +955,7 @@ fn inline_row(theme: &Theme, gutter: gpui::Pixels, diff: &DiffData, row: &Row, d
     };
     div()
         .flex()
-        .h(px(ROW_HEIGHT))
+        .h(px(row_height))
         .w_full()
         .overflow_hidden()
         .when_some(bg, |d, bg| d.bg(bg))
@@ -1088,8 +1094,8 @@ mod tests {
     /// A diff view in a test window, focused, showing `old` → `new`.
     fn diff_window(cx: &mut TestAppContext, old: &str, new: &str) -> (gpui::Entity<DiffView>, VisualTestContext) {
         cx.update(|cx| {
-            cx.set_global(Theme::dark_modern());
-            cx.set_global(Settings { config: scry_core::Config::default(), error: None });
+            cx.set_global(Theme::dark_2026());
+            cx.set_global(Settings::defaults());
             crate::actions::bind_keys(cx);
         });
         let window = cx.add_window(|_, cx| DiffView::new(cx));

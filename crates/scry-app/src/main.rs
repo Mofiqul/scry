@@ -62,8 +62,8 @@ fn main() {
     });
 
     app.run(move |cx: &mut App| {
-        cx.set_global(Theme::dark_modern());
-        cx.set_global(Settings::load());
+        cx.set_global(Theme::dark_2026());
+        cx.set_global(Settings::load(cx));
         actions::bind_keys(cx);
         text_input::bind_keys(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
@@ -110,6 +110,9 @@ fn main() {
                 if let Some(error) = cx.global::<Settings>().error.clone() {
                     let detail = format!("{error}\n\nUsing the default settings.");
                     let _ = window.prompt(gpui::PromptLevel::Warning, "Scry’s config file has a problem", Some(&detail), &["OK"], cx);
+                }
+                if let Some(warning) = cx.global::<Settings>().font_warning.clone() {
+                    workspace.show_message(format!("config.toml: {warning}"), true, cx);
                 }
                 // Folders opened from Finder or the Dock arrive just after launch; give them a moment
                 // before asking for a folder.
@@ -161,7 +164,7 @@ fn main() {
                 while config_rx.try_recv().is_ok() {}
                 let _ = window.update(cx, |workspace, window, cx| {
                     // A broken save (e.g. half-edited) keeps the settings already in use.
-                    let settings = Settings::load();
+                    let settings = Settings::load(cx);
                     let error = settings.error.clone();
                     if error.is_none() {
                         cx.set_global(settings);

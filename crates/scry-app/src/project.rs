@@ -15,7 +15,8 @@ use crate::settings::Settings;
 use crate::terminal::{TerminalEvent, TerminalView};
 use crate::file_list::{FileList, FileListEvent, status_color};
 use crate::icons::{self, icon};
-use crate::theme::{MONO_FONT, Theme};
+use crate::settings::Fonts;
+use crate::theme::Theme;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiffMode {
@@ -440,7 +441,17 @@ impl Project {
     }
 
     /// This tab's layout, for the saved session.
-    pub fn tab_state(&self) -> TabState {
+    /// The settings (fonts, vim mode…) changed: redraw every pane.
+    pub fn settings_changed(&mut self, cx: &mut Context<Self>) {
+        self.file_list.update(cx, |_, cx| cx.notify());
+        self.diff_view.update(cx, |_, cx| cx.notify());
+        for terminal in self.terminals.clone() {
+            terminal.update(cx, |_, cx| cx.notify());
+        }
+        cx.notify();
+    }
+
+    pub fn tab_state(&self, cx: &gpui::App) -> TabState {
         TabState {
             path: self.repository.root().to_path_buf(),
             inline: self.diff_mode == DiffMode::Inline,
@@ -448,6 +459,7 @@ impl Project {
             show_agent: self.show_agent,
             files_width: self.files_width,
             agent_width: self.agent_width,
+            tree: self.file_list.read(cx).is_tree(),
         }
     }
 
@@ -458,6 +470,16 @@ impl Project {
         self.files_width = state.files_width.clamp(MIN_FILES, MAX_FILES);
         self.agent_width = state.agent_width.clamp(MIN_AGENT, MAX_AGENT);
         self.set_diff_mode(if state.inline { DiffMode::Inline } else { DiffMode::SideBySide }, cx);
+        self.file_list.update(cx, |list, cx| list.set_tree(state.tree, cx));
+    }
+
+    /// Switches the file list between a flat list and a folder tree.
+    pub fn toggle_tree_view(&mut self, cx: &mut Context<Self>) {
+        self.file_list.update(cx, |list, cx| {
+            let tree = list.is_tree();
+            list.set_tree(!tree, cx);
+        });
+        cx.notify();
     }
 
     /// ⌘`: into the agent terminal, or back to the file list if it's already there.
@@ -551,7 +573,7 @@ impl Render for Project {
         let mut cards = div().flex().flex_row().flex_1().min_h_0().px(px(GAP)).pt(px(GAP));
         if show_files {
             cards = cards
-                .child(self.render_files(&theme))
+                .child(self.render_files(&theme, cx))
                 .child(gap_handle("files-gap", cx.listener(|this, _: &MouseDownEvent, _, _| {
                     this.dragging = Some(Divider::Files)
                 })));
@@ -578,12 +600,18 @@ impl Render for Project {
 }
 
 impl Project {
-    fn render_files(&self, theme: &Theme) -> impl IntoElement {
+    fn render_files(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        // List / tree toggle: shows the view you'd switch to, like VS Code.
+        let tree = self.file_list.read(cx).is_tree();
+        let toggle = div()
+            .id("toggle-tree")
+            .child(icon_button(theme, if tree { icons::LIST_FLAT } else { icons::LIST_TREE }, true))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_tree_view(cx)));
         card(theme)
             .w(px(self.files_width))
             .flex_none()
             .child(icon_strip(theme, vec![strip_icon(theme, icons::SOURCE_CONTROL, true)]))
-            .child(title_row(theme, "Source Control", vec![icon_button(theme, icons::ELLIPSIS, true)]))
+            .child(title_row(theme, "Source Control", vec![toggle.into_any_element(), icon_button(theme, icons::ELLIPSIS, true)]))
             .child(cached(self.file_list.clone()))
     }
 
@@ -625,7 +653,8 @@ impl Project {
                     .on_click(cx.listener(|this, _, _, cx| this.diff_view.update(cx, |v, cx| v.next_change(cx)))),
             );
 
-        card(theme).flex_1().min_w_0().child(breadcrumb).child(cached(self.diff_view.clone()))
+        // The diff card uses the editor colour (darker than the side panels in the 2026 themes).
+        card(theme).bg(theme.editor).flex_1().min_w_0().child(breadcrumb).child(cached(self.diff_view.clone()))
     }
 
     /// `› folder › file` after the repo name.
@@ -712,6 +741,7 @@ impl Project {
     fn render_status_bar(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let vim = self.diff_view.read(cx).vim_status(cx);
         let command_line = vim.as_ref().and_then(|(_, line)| line.clone());
+        let code_font = Fonts::get(cx).code.clone();
         let mut branch = self.head.as_ref().map(|h| h.display_name().to_string()).unwrap_or_else(|| "…".into());
         let counts = self.status.as_ref().map(|s| s.counts()).unwrap_or_default();
         // Ahead/behind the upstream, like VS Code's sync indicator.
@@ -750,13 +780,13 @@ impl Project {
                         .child(label),
                 )
             })
-            // While typing `:` or `/`, the status bar becomes vim's command line.
+            // While typing `:` or `/`, the status bar becomes vim's command line (in the code font).
             .when_some(command_line.clone(), |d, line| {
                 d.child(
                     div()
                         .flex()
                         .items_center()
-                        .font_family(MONO_FONT)
+                        .font_family(code_font.clone())
                         .text_color(theme.foreground)
                         .child(line)
                         .child(div().w(px(7.)).h(px(14.)).bg(theme.cursor)),

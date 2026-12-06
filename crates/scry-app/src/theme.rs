@@ -1,4 +1,4 @@
-//! VS Code's default "Dark Modern" / "Light Modern" colors (spec: Look and feel), chosen from the
+//! VS Code's "2026 Dark" / "2026 Light" theme colors (spec: Look and feel), chosen from the
 //! OS appearance and kept as a GPUI global.
 
 use gpui::{App, Global, Rgba, WindowAppearance, rgb, rgba};
@@ -80,8 +80,8 @@ impl Global for Theme {}
 impl Theme {
     pub fn for_appearance(appearance: WindowAppearance) -> Self {
         match appearance {
-            WindowAppearance::Dark | WindowAppearance::VibrantDark => Self::dark_modern(),
-            WindowAppearance::Light | WindowAppearance::VibrantLight => Self::light_modern(),
+            WindowAppearance::Dark | WindowAppearance::VibrantDark => Self::dark_2026(),
+            WindowAppearance::Light | WindowAppearance::VibrantLight => Self::light_2026(),
         }
     }
 
@@ -89,136 +89,139 @@ impl Theme {
         cx.global::<Self>()
     }
 
-    pub fn dark_modern() -> Self {
+    /// VS Code's "2026 Dark" (extensions/theme-defaults/themes/2026-dark.json).
+    pub fn dark_2026() -> Self {
         Self {
             is_dark: true,
-            foreground: rgb(0xcccccc),
-            description: rgb(0x9d9d9d),
-            disabled: rgb(0x6e6e6e),
-            border: rgb(0x2b2b2b),
-            focus_border: rgb(0x0078d4),
+            foreground: rgb(0xbfbfbf),
+            description: rgb(0x8c8c8c),
+            disabled: rgb(0x555555),
+            border: rgb(0x2a2b2c),
+            focus_border: rgb(0x3994bc),
 
-            title_bar: rgb(0x2a2a2a),
-            tab_active_bg: rgb(0x1f1f1f),
-            tab_inactive_bg: rgb(0x181818),
-            tab_active_fg: rgb(0xffffff),
-            tab_inactive_fg: rgb(0x9d9d9d),
-            tab_active_border_top: rgb(0x0078d4),
-            tab_hover_bg: rgb(0x1f1f1f),
+            title_bar: rgb(0x191a1b),
+            tab_active_bg: rgb(0x121314),
+            tab_inactive_bg: rgb(0x191a1b),
+            tab_active_fg: rgb(0xbfbfbf),
+            tab_inactive_fg: rgb(0x8c8c8c),
+            tab_active_border_top: rgb(0x3994bc),
+            tab_hover_bg: rgb(0x121314),
 
-            side_bar: rgb(0x181818),
-            side_bar_title: rgb(0xcccccc),
-            editor: rgb(0x1f1f1f),
-            panel: rgb(0x181818),
+            side_bar: rgb(0x191a1b),
+            side_bar_title: rgb(0xbfbfbf),
+            editor: rgb(0x121314),
+            panel: rgb(0x191a1b),
 
-            input_bg: rgb(0x313131),
-            input_border: rgb(0x3c3c3c),
-            input_placeholder: rgb(0x989898),
+            input_bg: rgb(0x191a1b),
+            input_border: rgb(0x333536),
+            input_placeholder: rgb(0x6b6b6b),
 
-            badge_bg: rgb(0x616161),
-            badge_fg: rgb(0xf8f8f8),
-            button_hover_bg: rgba(0x5a5d5e50),
+            badge_bg: rgb(0x307e9f),
+            badge_fg: rgb(0xffffff),
+            button_hover_bg: rgba(0xffffff14),
 
-            status_bar: rgb(0x181818),
-            status_bar_fg: rgb(0xcccccc),
+            status_bar: rgb(0x191a1b),
+            status_bar_fg: rgb(0x8c8c8c),
 
-            diff_inserted_line: rgba(0x9bb95524),
-            diff_removed_line: rgba(0xff00001f),
-            diff_inserted_text: rgba(0x9ccc2c4d),
-            diff_removed_text: rgba(0xff000052),
+            diff_inserted_line: rgba(0x347d3926),
+            diff_removed_line: rgba(0xc93c3726),
+            diff_inserted_text: rgba(0x57ab5a4d),
+            diff_removed_text: rgba(0xf470674d),
             diff_filler: rgba(0x8080800d),
             diff_fold_bg: rgba(0x8080801a),
-            line_number: rgb(0x6e7681),
-            code_fg: rgb(0xcccccc),
+            line_number: rgb(0x858889),
+            code_fg: rgb(0xbbbebf),
 
-            list_hover_bg: rgb(0x2a2d2e),
-            list_active_bg: rgb(0x04395e),
-            list_inactive_bg: rgb(0x37373d),
-            list_focus_outline: rgb(0x0078d4),
+            list_hover_bg: rgba(0xffffff14),
+            list_active_bg: rgba(0xffffff22),
+            list_inactive_bg: rgb(0x2c2d2e),
+            list_focus_outline: rgba(0x3994bcb3),
 
-            window_bg: rgb(0x1f1f1f),
-            card_bg: rgb(0x181818),
-            card_border: rgb(0x2b2b2b),
+            // The body behind the cards and the active tab share the editor colour.
+            window_bg: rgb(0x121314),
+            card_bg: rgb(0x191a1b),
+            card_border: rgb(0x2a2b2c),
 
-            git_modified: rgb(0xe2c08d),
+            git_modified: rgb(0xe5ba7d),
             git_added: rgb(0x73c991),
-            git_deleted: rgb(0xc74e39),
-            git_conflict: rgb(0xe4676b),
+            git_deleted: rgb(0xf48771),
+            git_conflict: rgb(0xf48771),
 
-            mode_normal: rgb(0x0078d4),
-            mode_visual: rgb(0xc27d1a),
-            mode_search: rgb(0x388a34),
-            mode_command: rgb(0x8e5bd6),
-            cursor: rgb(0xaeafad),
-            selection_bg: rgba(0x264f78cc),
-            cursor_line_bg: rgba(0xffffff0a),
+            mode_normal: rgb(0x297aa0),
+            mode_visual: rgb(0xb5772a),
+            mode_search: rgb(0x3f8f4f),
+            mode_command: rgb(0x8a63d2),
+            cursor: rgb(0xbbbebf),
+            selection_bg: rgba(0x276782dd),
+            cursor_line_bg: rgb(0x242526),
             live: rgb(0x73c991),
         }
     }
 
-    pub fn light_modern() -> Self {
+    /// VS Code's "2026 Light" (extensions/theme-defaults/themes/2026-light.json).
+    pub fn light_2026() -> Self {
         Self {
             is_dark: false,
-            foreground: rgb(0x3b3b3b),
-            description: rgb(0x717171),
-            disabled: rgb(0xa0a0a0),
-            border: rgb(0xe5e5e5),
-            focus_border: rgb(0x005fb8),
+            foreground: rgb(0x202020),
+            description: rgb(0x606060),
+            disabled: rgb(0xbbbbbb),
+            border: rgb(0xe2e2e5),
+            focus_border: rgb(0x0069cc),
 
-            title_bar: rgb(0xdedede),
+            title_bar: rgb(0xfafafd),
             tab_active_bg: rgb(0xffffff),
-            tab_inactive_bg: rgb(0xf8f8f8),
-            tab_active_fg: rgb(0x3b3b3b),
-            tab_inactive_fg: rgb(0x868686),
-            tab_active_border_top: rgb(0x005fb8),
+            tab_inactive_bg: rgb(0xfafafd),
+            tab_active_fg: rgb(0x202020),
+            tab_inactive_fg: rgb(0x606060),
+            tab_active_border_top: rgb(0x000000),
             tab_hover_bg: rgb(0xffffff),
 
-            side_bar: rgb(0xf8f8f8),
-            side_bar_title: rgb(0x3b3b3b),
+            side_bar: rgb(0xfafafd),
+            side_bar_title: rgb(0x202020),
             editor: rgb(0xffffff),
-            panel: rgb(0xf8f8f8),
+            panel: rgb(0xfafafd),
 
             input_bg: rgb(0xffffff),
-            input_border: rgb(0xcecece),
-            input_placeholder: rgb(0x767676),
+            input_border: rgba(0xd8d8d8cc),
+            input_placeholder: rgb(0x999999),
 
-            badge_bg: rgb(0xcccccc),
-            badge_fg: rgb(0x3b3b3b),
-            button_hover_bg: rgba(0xb8b8b850),
+            badge_bg: rgb(0x0069cc),
+            badge_fg: rgb(0xffffff),
+            button_hover_bg: rgba(0x0000001f),
 
-            status_bar: rgb(0xf8f8f8),
-            status_bar_fg: rgb(0x3b3b3b),
+            status_bar: rgb(0xfafafd),
+            status_bar_fg: rgb(0x606060),
 
             diff_inserted_line: rgba(0x9bb95533),
             diff_removed_line: rgba(0xff000026),
-            diff_inserted_text: rgba(0x9ccc2c66),
-            diff_removed_text: rgba(0xff00004d),
+            diff_inserted_text: rgba(0x587c0c40),
+            diff_removed_text: rgba(0xad070740),
             diff_filler: rgba(0x8080800f),
             diff_fold_bg: rgba(0x8080801f),
-            line_number: rgb(0x6e7681),
-            code_fg: rgb(0x3b3b3b),
+            line_number: rgb(0x606060),
+            code_fg: rgb(0x202020),
 
-            list_hover_bg: rgb(0xf2f2f2),
-            list_active_bg: rgb(0xe4e6f1),
-            list_inactive_bg: rgb(0xe4e6f1),
-            list_focus_outline: rgb(0x005fb8),
+            list_hover_bg: rgba(0x00000014),
+            list_active_bg: rgba(0x00000025),
+            list_inactive_bg: rgba(0xdadada99),
+            list_focus_outline: rgb(0x0069cc),
 
-            window_bg: rgb(0xeeeeee),
-            card_bg: rgb(0xffffff),
-            card_border: rgb(0xdcdcdc),
+            window_bg: rgb(0xffffff),
+            card_bg: rgb(0xfafafd),
+            card_border: rgb(0xe2e2e5),
 
-            git_modified: rgb(0x895503),
+            git_modified: rgb(0x667309),
             git_added: rgb(0x587c0c),
             git_deleted: rgb(0xad0707),
             git_conflict: rgb(0xad0707),
 
-            mode_normal: rgb(0x005fb8),
+            mode_normal: rgb(0x0069cc),
             mode_visual: rgb(0xb36b00),
             mode_search: rgb(0x2e7d32),
             mode_command: rgb(0x7b4fc2),
-            cursor: rgb(0x000000),
-            selection_bg: rgba(0xadd6ffcc),
-            cursor_line_bg: rgba(0x0000000a),
+            cursor: rgb(0x202020),
+            selection_bg: rgba(0x0069cc40),
+            cursor_line_bg: rgba(0xeaeaea66),
             live: rgb(0x388a34),
         }
     }
@@ -241,46 +244,35 @@ impl Theme {
         }
     }
 
-    /// VS Code's Dark+ / Light+ token colors.
+    /// The 2026 themes' syntax colours (GitHub-style palette).
     pub fn token_color(&self, token: scry_core::Token) -> Rgba {
         use scry_core::Token::*;
         let hex = if self.is_dark {
             match token {
-                Keyword | VariableBuiltin | Tag => 0x569cd6,
-                Control => 0xc586c0,
-                String => 0xce9178,
-                Escape => 0xd7ba7d,
-                Comment => 0x6a9955,
-                Function => 0xdcdcaa,
-                Type => 0x4ec9b0,
-                Number => 0xb5cea8,
-                Constant => 0x4fc1ff,
-                Variable | Property | Attribute => 0x9cdcfe,
-                Operator | Punctuation => 0xcccccc,
-                Label => 0xc8c8c8,
+                Keyword | Control => 0xff7b72,
+                String => 0xa5d6ff,
+                Escape => 0x7ee787,
+                Comment => 0x8b949e,
+                Function => 0xd2a8ff,
+                Type => 0xffa657,
+                Number | Constant | VariableBuiltin | Property | Attribute | Label => 0x79c0ff,
+                Tag => 0x7ee787,
+                Variable | Operator | Punctuation => 0xc9d1d9,
             }
         } else {
             match token {
-                Keyword | VariableBuiltin => 0x0000ff,
-                Control => 0xaf00db,
-                String => 0xa31515,
-                Escape => 0xee0000,
-                Comment => 0x008000,
-                Function => 0x795e26,
-                Type => 0x267f99,
-                Number => 0x098658,
-                Constant => 0x0070c1,
-                Variable | Property => 0x001080,
-                Attribute => 0xe50000,
-                Tag => 0x800000,
-                Operator | Punctuation => 0x3b3b3b,
-                Label => 0x000000,
+                Keyword | Control => 0xcf222e,
+                String => 0x0a3069,
+                Escape => 0x116329,
+                Comment => 0x6e7781,
+                Function => 0x8250df,
+                Type => 0x953800,
+                Number | Constant | VariableBuiltin | Property | Attribute | Label => 0x0550ae,
+                Tag => 0x116329,
+                Variable | Operator | Punctuation => 0x1f2328,
             }
         };
         rgb(hex)
     }
 }
 
-/// UI and code fonts (spec: system font for UI, monospace for code).
-pub const UI_FONT: &str = ".SystemUIFont";
-pub const MONO_FONT: &str = "Menlo";

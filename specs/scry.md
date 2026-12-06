@@ -80,7 +80,7 @@ using your preferred editor with a single click.
   in the git directory only the index, HEAD, refs and merge/rebase state count
 - Diff: `imara-diff` (line, histogram), `similar` (word-level within changed line pairs)
 - Syntax highlighting: tree-sitter + `tree-sitter-highlight`, whole-file highlighting of both sides
-  (computed in the background with the diff), VS Code Dark+/Light+ token colors. Bundled grammars:
+  (computed in the background with the diff), the 2026 themes' token colors. Bundled grammars:
   Rust, JavaScript/JSX, TypeScript/TSX, Python, Go, JSON, TOML, YAML, Bash, CSS, HTML, C. Other
   files show uncolored; language injections (e.g. `<script>` in HTML) aren't highlighted yet
 - Terminal: libghostty-vt (Ghostty's terminal core, MIT, stable 1.0 C ABI) via the `ghostty-vt`
@@ -104,8 +104,12 @@ using your preferred editor with a single click.
   - `config.toml` is watched: saving it applies the settings right away ("Reloaded config.toml" in
     the status bar); a broken save keeps the current settings and shows the error
   - `config.toml` keys: `editor` (preset: code, cursor, zed, subl, idea, nvim, vim, hx, nano, open,
-    or a template with `{file}` `{line}` `{column}`), `vim_mode`, `agent_command`. Unknown keys and
-    wrong types are reported at startup and the defaults are used
+    or a template with `{file}` `{line}` `{column}`), `vim_mode`, `agent_command`, and fonts:
+    `ui_font` (sidebar, tabs, status bar; default the system font), `code_font` (diff, terminal,
+    vim command line; default Menlo), `code_font_size` and `terminal_font_size` (8–32, default 12;
+    diff rows and terminal lines scale with them). Unknown keys, wrong types and out-of-range sizes
+    are reported at startup and the defaults are used; a font that isn't installed falls back to
+    its default with a note in the status bar
   - No `editor` set: `$VISUAL`, `$EDITOR`, then the first installed of VS Code, Cursor, Zed, Sublime,
     then macOS `open`. Commands are split like a shell command but never run through a shell
   - Terminal editors (nvim, vim, hx, nano, …) open in a new session in the agent panel (labelled
@@ -139,7 +143,8 @@ using your preferred editor with a single click.
 
 Each part of the mockup maps to the VS Code element it should feel like:
 
-- **Theme**: VS Code's default "Dark Modern" and "Light Modern" colors, following the OS appearance.
+- **Theme**: VS Code's "2026 Dark" and "2026 Light" themes (`theme-defaults/themes/2026-*.json`),
+  following the OS appearance; the diff card uses the editor colour, darker than the side cards.
   UI font: system font (SF Pro on macOS); code font: a monospace font (SF Mono / Menlo by default,
   configurable). Icons: VS Code's Codicons (CC-BY 4.0), bundled as SVGs (GPUI won't load the Codicons font
   because it has no `m` glyph)
@@ -162,9 +167,10 @@ Each part of the mockup maps to the VS Code element it should feel like:
     Merge Changes) with count badges
   - Rows: file-type icon (Codicons, tinted per language/kind), file name, dimmed folder path, and
     the status letter on the right
-    (M, A, D, R, U, C) in VS Code's git decoration colors: modified `#E2C08D`, added/untracked
-    `#73C991`, deleted `#C74E39`, renamed `#73C991`, conflict `#E4676B`, ignored `#8C8C8C`
-  - List / tree view toggle; filter field at the bottom (a full text input: cursor, selection,
+    (M, A, D, R, U, C) in the 2026 themes' git decoration colors (dark): modified `#E5BA7D`,
+    added/untracked/renamed `#73C991`, deleted and conflict `#F48771`
+  - List / tree view toggle (title-bar button, saved per tab); the tree compacts single-child
+    folders (`app/src`), lists folders before files, and folders collapse with click, h/l, Enter; filter field at the bottom (a full text input: cursor, selection,
     ⌥/⌘ word and line movement, copy/cut/paste, input-method composition)
 - **Diff view = VS Code's diff editor**:
   - Side-by-side: two panes with line numbers, synced scrolling, filler rows for alignment, and

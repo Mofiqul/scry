@@ -26,10 +26,9 @@ use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system}
 use std::cell::Cell;
 use std::rc::Rc;
 
-use crate::theme::{MONO_FONT, Theme};
+use crate::settings::Fonts;
+use crate::theme::Theme;
 
-const FONT_SIZE: f32 = 12.0;
-const LINE_HEIGHT: f32 = 16.0;
 const PADDING: f32 = 8.0;
 
 /// A running shell: the PTY, the child process and libghostty's terminal state.
@@ -87,6 +86,9 @@ pub struct TerminalView {
     key_event: key::Event,
     size: (u16, u16),
     cell_width: Option<f32>,
+    /// The font the cell width was measured for, and the line height (from the settings).
+    metrics_for: Option<Fonts>,
+    line_height: f32,
     palette_dark: Option<bool>,
     scroll_remainder: f32,
     _reader: Option<Task<()>>,
@@ -134,6 +136,8 @@ impl TerminalView {
             key_event: key::Event::new().expect("libghostty key event"),
             size: (80, 24),
             cell_width: None,
+            metrics_for: None,
+            line_height: Fonts::default().terminal_line_height(),
             palette_dark: None,
             scroll_remainder: 0.0,
             _reader: None,
@@ -233,13 +237,13 @@ impl TerminalView {
     }
 
     fn resize(&mut self, cols: u16, rows: u16, cell_width: f32) {
-        if (cols, rows) == self.size || cols == 0 || rows == 0 {
+        if cols == 0 || rows == 0 {
             return;
         }
         self.size = (cols, rows);
         if let Some(session) = &mut self.session {
             let _ = session.master.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 });
-            let _ = session.terminal.resize(cols, rows, cell_width.round() as u32, LINE_HEIGHT as u32);
+            let _ = session.terminal.resize(cols, rows, cell_width.round() as u32, self.line_height as u32);
         }
     }
 
@@ -341,8 +345,8 @@ impl TerminalView {
 
     fn on_scroll(&mut self, event: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = &self.session else { return };
-        let delta = f32::from(event.delta.pixel_delta(px(LINE_HEIGHT)).y);
-        self.scroll_remainder += delta / LINE_HEIGHT;
+        let delta = f32::from(event.delta.pixel_delta(px(self.line_height)).y);
+        self.scroll_remainder += delta / self.line_height;
         let lines = self.scroll_remainder.trunc();
         if lines == 0.0 {
             return;
@@ -385,7 +389,7 @@ impl TerminalView {
         let origin = self.content_origin.get();
         let width = self.cell_width.unwrap_or(7.2);
         let x = (f32::from(position.x - origin.x) / width).floor().max(0.0) as u16;
-        let y = (f32::from(position.y - origin.y) / LINE_HEIGHT).floor().max(0.0) as u16;
+        let y = (f32::from(position.y - origin.y) / self.line_height).floor().max(0.0) as u16;
         (x.min(self.size.0.saturating_sub(1)), y.min(self.size.1.saturating_sub(1)))
     }
 
@@ -412,9 +416,9 @@ impl TerminalView {
         self.mouse_encoder
             .set_size(mouse::EncoderSize {
                 screen_width: (self.size.0 as f32 * width) as u32,
-                screen_height: (self.size.1 as f32 * LINE_HEIGHT) as u32,
+                screen_height: (self.size.1 as f32 * self.line_height) as u32,
                 cell_width: width.round().max(1.0) as u32,
-                cell_height: LINE_HEIGHT as u32,
+                cell_height: self.line_height as u32,
                 padding_top: 0,
                 padding_bottom: 0,
                 padding_right: 0,
@@ -653,15 +657,25 @@ impl Render for TerminalView {
         }
         let focused = self.focus.is_focused(window);
 
-        // Cell width from the font, once.
-        let cell_width = *self.cell_width.get_or_insert_with(|| {
-            let font_id = window.text_system().resolve_font(&font(MONO_FONT));
-            window
-                .text_system()
-                .advance(font_id, px(FONT_SIZE), 'm')
-                .map(|size| f32::from(size.width))
-                .unwrap_or(7.2)
-        });
+        // Cell size from the font; measured again when the font settings change.
+        let fonts = Fonts::get(cx).clone();
+        if self.metrics_for.as_ref() != Some(&fonts) {
+            let font_id = window.text_system().resolve_font(&font(fonts.code.clone()));
+            self.cell_width = Some(
+                window
+                    .text_system()
+                    .advance(font_id, px(fonts.terminal_size), 'm')
+                    .map(|size| f32::from(size.width))
+                    .unwrap_or(fonts.terminal_size * 0.6),
+            );
+            self.line_height = fonts.terminal_line_height();
+            if self.metrics_for.is_some() {
+                self.size = (0, 0); // re-fit the PTY to the new cell size
+            }
+            self.metrics_for = Some(fonts.clone());
+        }
+        let cell_width = self.cell_width.unwrap_or(7.2);
+        let line_height = self.line_height;
 
         let root = div()
             .id("terminal")
@@ -680,9 +694,9 @@ impl Render for TerminalView {
             .overflow_hidden()
             .p(px(PADDING))
             .bg(theme.card_bg)
-            .font_family(MONO_FONT)
-            .text_size(px(FONT_SIZE))
-            .line_height(px(LINE_HEIGHT))
+            .font_family(fonts.code.clone())
+            .text_size(px(fonts.terminal_size))
+            .line_height(px(line_height))
             .cursor_text();
 
         if let Some(error) = &self.error {
@@ -696,7 +710,7 @@ impl Render for TerminalView {
             move |bounds, _window, cx| {
                 origin.set(bounds.origin);
                 let cols = (f32::from(bounds.size.width) / cell_width).floor().max(2.0) as u16;
-                let rows = (f32::from(bounds.size.height) / LINE_HEIGHT).floor().max(1.0) as u16;
+                let rows = (f32::from(bounds.size.height) / line_height).floor().max(1.0) as u16;
                 entity
                     .update(cx, |this, cx| {
                         if this.size != (cols, rows) {
@@ -811,7 +825,7 @@ impl TerminalView {
             let runs: Vec<_> = gpui::combine_highlights(std::iter::empty(), runs).collect();
             lines.push(
                 div()
-                    .h(px(LINE_HEIGHT))
+                    .h(px(self.line_height))
                     .whitespace_nowrap()
                     .overflow_hidden()
                     .text_color(default_fg)
@@ -873,8 +887,8 @@ mod tests {
     fn runs_a_shell_and_encodes_typed_keys(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         cx.update(|cx| {
-            cx.set_global(Theme::dark_modern());
-            cx.set_global(crate::settings::Settings { config: scry_core::Config::default(), error: None });
+            cx.set_global(Theme::dark_2026());
+            cx.set_global(crate::settings::Settings::defaults());
         });
         let root = std::env::temp_dir();
         let window = cx.add_window(|_, cx| TerminalView::new(root, Some("echo agent_started_$((40+2))".into()), cx));
@@ -893,8 +907,8 @@ mod tests {
     fn setup(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         cx.update(|cx| {
-            cx.set_global(Theme::dark_modern());
-            cx.set_global(crate::settings::Settings { config: scry_core::Config::default(), error: None });
+            cx.set_global(Theme::dark_2026());
+            cx.set_global(crate::settings::Settings::defaults());
         });
     }
 
@@ -935,7 +949,7 @@ mod tests {
             assert!(v.tracking_mouse(&modifiers));
             assert!(!v.tracking_mouse(&gpui::Modifiers { shift: true, ..Default::default() }), "shift selects instead");
             // Column 2, row 1 (pixels inside the text area).
-            let at = gpui::point(px(100. + 2.5 * 8.), px(50. + 1.5 * LINE_HEIGHT));
+            let at = gpui::point(px(100. + 2.5 * 8.), px(50. + 1.5 * 16.));
             v.encode_mouse(mouse::Action::Press, Some(mouse::Button::Left), at, &modifiers)
         });
         assert_eq!(String::from_utf8_lossy(&bytes), "\x1b[<0;3;2M");

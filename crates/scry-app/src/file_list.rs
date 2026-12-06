@@ -33,17 +33,71 @@ pub enum FileListEvent {
 #[derive(Clone)]
 enum Row {
     Header { group: Group, count: usize },
-    File(Change),
+    /// Tree view only: a folder (single-child chains compacted into one row, like VS Code).
+    Folder { group: Group, path: String, key: String, name: String, depth: usize, count: usize },
+    /// A file, indented by `depth` levels in the tree view (0 in the list view).
+    File(Change, usize),
 }
 
 impl Row {
-    /// Identity that survives refreshes, so the selection sticks to the same file.
+    /// Identity that survives refreshes, so the selection sticks to the same row.
+    /// Folders are keyed by their path plus a trailing `/`, so they never collide with files.
     fn key(&self) -> (Group, Option<&str>) {
         match self {
             Row::Header { group, .. } => (*group, None),
-            Row::File(change) => (change.group, Some(change.path.as_str())),
+            Row::Folder { group, key, .. } => (*group, Some(key.as_str())),
+            Row::File(change, _) => (change.group, Some(change.path.as_str())),
         }
     }
+}
+
+const INDENT: f32 = 12.0;
+
+/// Builds the tree view's rows for one group's (already filtered, sorted) files.
+fn tree_rows(group: Group, files: &[&Change], collapsed: &HashSet<(Group, String)>) -> Vec<Row> {
+    #[derive(Default)]
+    struct Node<'a> {
+        dirs: std::collections::BTreeMap<String, Node<'a>>,
+        files: Vec<&'a Change>,
+    }
+    fn count(node: &Node) -> usize {
+        node.files.len() + node.dirs.values().map(count).sum::<usize>()
+    }
+    fn emit(node: &Node, prefix: &str, depth: usize, group: Group, collapsed: &HashSet<(Group, String)>, rows: &mut Vec<Row>) {
+        for (name, child) in &node.dirs {
+            let join = |a: &str, b: &str| if a.is_empty() { b.to_string() } else { format!("{a}/{b}") };
+            let mut name = name.clone();
+            let mut path = join(prefix, &name);
+            let mut child = child;
+            // Compact folders: `src/ui` when `src` only contains `ui`.
+            while child.files.is_empty() && child.dirs.len() == 1 {
+                let (next_name, next) = child.dirs.iter().next().unwrap();
+                name = format!("{name}/{next_name}");
+                path = join(&path, next_name);
+                child = next;
+            }
+            rows.push(Row::Folder { group, key: format!("{path}/"), path: path.clone(), name, depth, count: count(child) });
+            if !collapsed.contains(&(group, path.clone())) {
+                emit(child, &path, depth + 1, group, collapsed, rows);
+            }
+        }
+        // Files after folders, like VS Code.
+        rows.extend(node.files.iter().map(|f| Row::File((*f).clone(), depth)));
+    }
+
+    let mut root = Node::default();
+    for file in files {
+        let mut node = &mut root;
+        let mut parts: Vec<&str> = file.path.split('/').collect();
+        parts.pop(); // the file name
+        for part in parts {
+            node = node.dirs.entry(part.to_string()).or_default();
+        }
+        node.files.push(file);
+    }
+    let mut rows = Vec::new();
+    emit(&root, "", 0, group, collapsed, &mut rows);
+    rows
 }
 
 pub struct FileList {
@@ -51,6 +105,9 @@ pub struct FileList {
     error: Option<String>,
     filter: String,
     collapsed: HashSet<Group>,
+    /// Tree view: files grouped into folders.
+    tree: bool,
+    collapsed_folders: HashSet<(Group, String)>,
     rows: Vec<Row>,
     selected: Option<usize>,
     selected_key: Option<(Group, Option<String>)>,
@@ -77,6 +134,8 @@ impl FileList {
             error: None,
             filter: String::new(),
             collapsed: HashSet::new(),
+            tree: false,
+            collapsed_folders: HashSet::new(),
             rows: Vec::new(),
             selected: None,
             selected_key: None,
@@ -95,10 +154,41 @@ impl FileList {
         self.rebuild(cx);
         // Show a diff straight away: select the first changed file when the project opens.
         if first_load && self.selected.is_none() {
-            if let Some(first_file) = self.rows.iter().position(|r| matches!(r, Row::File(_))) {
+            if let Some(first_file) = self.rows.iter().position(|r| matches!(r, Row::File(..))) {
                 self.select(first_file, cx);
             }
         }
+    }
+
+    pub fn is_tree(&self) -> bool {
+        self.tree
+    }
+
+    /// Switches between the flat list and the folder tree (spec: list / tree view toggle).
+    pub fn set_tree(&mut self, tree: bool, cx: &mut Context<Self>) {
+        if tree != self.tree {
+            self.tree = tree;
+            self.rebuild(cx);
+        }
+    }
+
+    fn set_folder_collapsed(&mut self, group: Group, path: String, collapsed: bool, cx: &mut Context<Self>) {
+        if collapsed {
+            self.collapsed_folders.insert((group, path.clone()));
+            self.selected_key = Some((group, Some(format!("{path}/"))));
+        } else {
+            self.collapsed_folders.remove(&(group, path));
+        }
+        self.rebuild(cx);
+    }
+
+    /// The folder row containing the file at `index` (tree view).
+    fn parent_folder(&self, index: usize) -> Option<usize> {
+        let Row::File(_, depth) = self.rows.get(index)? else { return None };
+        if *depth == 0 {
+            return None;
+        }
+        (0..index).rev().find(|&i| matches!(&self.rows[i], Row::Folder { depth: d, .. } if *d + 1 == *depth))
     }
 
     /// Briefly highlights the rows of files that just changed (spec: changed rows flash), so agent
@@ -150,7 +240,11 @@ impl FileList {
                 }
                 rows.push(Row::Header { group, count: files.len() });
                 if !self.collapsed.contains(&group) {
-                    rows.extend(files.into_iter().cloned().map(Row::File));
+                    if self.tree {
+                        rows.extend(tree_rows(group, &files, &self.collapsed_folders));
+                    } else {
+                        rows.extend(files.into_iter().map(|f| Row::File(f.clone(), 0)));
+                    }
                 }
             }
         }
@@ -191,7 +285,7 @@ impl FileList {
         if key != self.selected_key {
             self.selected_key = key;
             let change = match row {
-                Some(Row::File(change)) => Some(change.clone()),
+                Some(Row::File(change, _)) => Some(change.clone()),
                 _ => None,
             };
             cx.emit(FileListEvent::SelectionChanged(change));
@@ -230,27 +324,66 @@ impl FileList {
         self.select(self.rows.len().saturating_sub(1), cx);
     }
     fn collapse(&mut self, _: &Collapse, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(group) = self.selected_group() {
-            self.set_collapsed(group, true, cx);
+        let Some(index) = self.selected else { return };
+        match self.rows.get(index).cloned() {
+            Some(Row::Folder { group, path, .. }) => {
+                if self.collapsed_folders.contains(&(group, path.clone())) {
+                    // Already closed: move up to the enclosing folder or the group.
+                    if let Some(up) = (0..index).rev().find(|&i| matches!(&self.rows[i], Row::Folder { .. } | Row::Header { .. })) {
+                        self.select(up, cx);
+                    }
+                } else {
+                    self.set_folder_collapsed(group, path, true, cx);
+                }
+            }
+            Some(Row::File(..)) if self.tree => match self.parent_folder(index) {
+                Some(parent) => self.select(parent, cx),
+                None => {
+                    if let Some(group) = self.selected_group() {
+                        self.set_collapsed(group, true, cx);
+                    }
+                }
+            },
+            _ => {
+                if let Some(group) = self.selected_group() {
+                    self.set_collapsed(group, true, cx);
+                }
+            }
         }
     }
     fn expand(&mut self, _: &Expand, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(group) = self.selected_group() {
-            self.set_collapsed(group, false, cx);
+        match self.selected.and_then(|i| self.rows.get(i)).cloned() {
+            Some(Row::Folder { group, path, .. }) => self.set_folder_collapsed(group, path, false, cx),
+            _ => {
+                if let Some(group) = self.selected_group() {
+                    self.set_collapsed(group, false, cx);
+                }
+            }
         }
     }
     fn toggle_group(&mut self, _: &ToggleGroup, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(Row::Header { group, .. }) = self.selected.and_then(|i| self.rows.get(i)).cloned() {
-            let collapsed = self.collapsed.contains(&group);
-            self.set_collapsed(group, !collapsed, cx);
+        match self.selected.and_then(|i| self.rows.get(i)).cloned() {
+            Some(Row::Header { group, .. }) => {
+                let collapsed = self.collapsed.contains(&group);
+                self.set_collapsed(group, !collapsed, cx);
+            }
+            Some(Row::Folder { group, path, .. }) => {
+                let collapsed = self.collapsed_folders.contains(&(group, path.clone()));
+                self.set_folder_collapsed(group, path, !collapsed, cx);
+            }
+            _ => {}
         }
     }
     fn open_selected(&mut self, _: &OpenSelected, _: &mut Window, cx: &mut Context<Self>) {
         match self.selected.and_then(|i| self.rows.get(i)).cloned() {
-            Some(Row::File(change)) => cx.emit(FileListEvent::Open(change)),
+            Some(Row::File(change, _)) => cx.emit(FileListEvent::Open(change)),
             Some(Row::Header { group, .. }) => {
                 let collapsed = self.collapsed.contains(&group);
                 self.set_collapsed(group, !collapsed, cx);
+            }
+            Some(Row::Folder { group, path, .. }) => {
+                let collapsed = self.collapsed_folders.contains(&(group, path.clone()));
+                self.set_folder_collapsed(group, path, !collapsed, cx);
             }
             None => {}
         }
@@ -275,7 +408,7 @@ impl FileList {
 
     fn accept_filter(&mut self, _: &AcceptFilter, window: &mut Window, cx: &mut Context<Self>) {
         // Jump into the list on the first matching file.
-        if let Some(first_file) = self.rows.iter().position(|r| matches!(r, Row::File(_))) {
+        if let Some(first_file) = self.rows.iter().position(|r| matches!(r, Row::File(..))) {
             self.select(first_file, cx);
         }
         self.focus_list(window);
@@ -389,7 +522,24 @@ impl FileList {
                     }))
                     .into_any_element()
             }
-            Row::File(change) => {
+            Row::Folder { group, path, name, depth, count, .. } => {
+                let (group, path, depth) = (*group, path.clone(), *depth);
+                let collapsed = self.collapsed_folders.contains(&(group, path.clone()));
+                row.pl(px(6. + depth as f32 * INDENT))
+                    .child(icon(if collapsed { icons::CHEVRON_RIGHT } else { icons::CHEVRON_DOWN }, 16.).text_color(theme.description))
+                    .child(icon(if collapsed { icons::FOLDER } else { icons::FOLDER_OPENED }, 16.).text_color(theme.description))
+                    .child(div().flex_1().min_w_0().truncate().child(name.clone()))
+                    .child(div().text_size(px(11.)).text_color(theme.description).child(count.to_string()))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.focus_list(window);
+                        this.select(index, cx);
+                        let collapsed = this.collapsed_folders.contains(&(group, path.clone()));
+                        this.set_folder_collapsed(group, path.clone(), !collapsed, cx);
+                    }))
+                    .into_any_element()
+            }
+            Row::File(change, depth) => {
+                let depth = *depth;
                 let color = status_color(theme, change.status);
                 let (dir, name) = match change.path.rsplit_once('/') {
                     Some((dir, name)) => (dir.to_string(), name.to_string()),
@@ -399,13 +549,14 @@ impl FileList {
                 let change_for_open = change.clone();
                 let flash = self.flashing.get(&change.path).copied().filter(|_| !is_selected);
                 let flash_color: gpui::Hsla = theme.focus_border.into();
-                let row = row.pl(px(22.))
+                let row = row.pl(px(22. + depth as f32 * INDENT))
                     .child({
                         let (glyph, color) = icons::for_file(&change.path);
                         icon(glyph, 16.).text_color(color.map(gpui::rgb).unwrap_or(theme.description))
                     })
                     .child(div().flex_none().text_color(color).when(deleted, |d| d.line_through()).child(name))
-                    .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(theme.description).child(dir))
+                    // The tree already shows the folder.
+                    .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(theme.description).child(if self.tree { String::new() } else { dir }))
                     .child(
                         div()
                             .flex_none()
@@ -536,7 +687,8 @@ mod tests {
             .iter()
             .map(|r| match r {
                 Row::Header { group, count } => format!("# {} ({count})", group_title(*group)),
-                Row::File(c) => c.path.clone(),
+                Row::Folder { name, depth, .. } => format!("{}{name}/", "  ".repeat(*depth)),
+                Row::File(c, depth) => format!("{}{}", "  ".repeat(*depth), if list.tree { c.path.rsplit('/').next().unwrap().to_string() } else { c.path.clone() }),
             })
             .collect()
     }
@@ -604,6 +756,49 @@ mod tests {
     }
 
     #[gpui::test]
+    fn tree_view_groups_files_into_compacted_folders(cx: &mut TestAppContext) {
+        let (list, _) = setup(cx);
+        let nested = status(&[
+            (".M", "README.md"),
+            (".M", "crates/app/src/main.rs"),
+            (".M", "crates/app/src/ui/tab.rs"),
+            ("??", "crates/core/lib.rs"),
+        ]);
+        list.update(cx, |l, cx| {
+            l.set_status(nested, cx);
+            l.set_tree(true, cx);
+        });
+        list.read_with(cx, |l, _| {
+            assert_eq!(
+                rows(l),
+                [
+                    "# Changes (4)",
+                    "crates/",
+                    "  app/src/", // `app` only contains `src`: compacted
+                    "    ui/",
+                    "      tab.rs",
+                    "    main.rs",
+                    "  core/",
+                    "    lib.rs",
+                    "README.md", // files after folders
+                ]
+            );
+        });
+        // Collapsing a folder hides what's inside and keeps it selected.
+        list.update(cx, |l, cx| {
+            l.select(2, cx);
+            l.set_folder_collapsed(Group::Changes, "crates/app/src".into(), true, cx);
+        });
+        list.read_with(cx, |l, _| {
+            assert_eq!(rows(l), ["# Changes (4)", "crates/", "  app/src/", "  core/", "    lib.rs", "README.md"]);
+            assert_eq!(l.selected, Some(2));
+        });
+        // Back to the flat list.
+        list.update(cx, |l, cx| l.set_tree(false, cx));
+        list.read_with(cx, |l, _| assert_eq!(rows(l).len(), 5));
+    }
+
+    #[gpui::test]
     fn collapsing_hides_files_and_selects_the_header(cx: &mut TestAppContext) {
         let (list, _) = setup(cx);
         list.update(cx, |l, cx| {
@@ -621,8 +816,8 @@ mod tests {
     #[gpui::test]
     fn typing_in_the_filter_field_filters_the_list(cx: &mut TestAppContext) {
         cx.update(|cx| {
-            cx.set_global(crate::theme::Theme::dark_modern());
-            cx.set_global(crate::settings::Settings { config: scry_core::Config::default(), error: None });
+            cx.set_global(crate::theme::Theme::dark_2026());
+            cx.set_global(crate::settings::Settings::defaults());
             crate::actions::bind_keys(cx);
             crate::text_input::bind_keys(cx);
         });

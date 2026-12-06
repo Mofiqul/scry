@@ -12,7 +12,8 @@ use crate::actions::*;
 use crate::project::{DiffMode, Project};
 use crate::tab_strip::{TabInfo, TabStrip};
 use crate::icons::{self, icon};
-use crate::theme::{Theme, UI_FONT};
+use crate::settings::Fonts;
+use crate::theme::Theme;
 
 /// Height of the title bar (it holds the project tabs); the traffic lights are centred in it.
 pub const TITLE_BAR_HEIGHT: f32 = 38.0;
@@ -94,7 +95,7 @@ impl Workspace {
 
     fn snapshot(&self, cx: &gpui::App) -> Session {
         Session {
-            tabs: self.projects.iter().map(|p| p.read(cx).tab_state()).collect::<Vec<TabState>>(),
+            tabs: self.projects.iter().map(|p| p.read(cx).tab_state(cx)).collect::<Vec<TabState>>(),
             active: self.active,
             window: self.window_state,
         }
@@ -137,12 +138,23 @@ impl Workspace {
     /// Settings were reloaded from config.toml: redraw with them and say so in the status bar.
     pub fn config_reloaded(&mut self, error: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         window.refresh();
-        let (text, is_error) = match error {
-            Some(error) => (format!("config.toml not applied: {error}"), true),
-            None => ("Reloaded config.toml".to_string(), false),
+        // Panes are cached views: make each one redraw with the new fonts and settings.
+        for project in self.projects.clone() {
+            project.update(cx, |p, cx| p.settings_changed(cx));
+        }
+        let warning = cx.global::<crate::settings::Settings>().font_warning.clone();
+        let (text, is_error) = match (error, warning) {
+            (Some(error), _) => (format!("config.toml not applied: {error}"), true),
+            (None, Some(warning)) => (format!("Reloaded config.toml, but {warning}"), true),
+            (None, None) => ("Reloaded config.toml".to_string(), false),
         };
-        self.with_active(cx, |project, cx| project.show_message(text, is_error, cx));
+        self.show_message(text, is_error, cx);
         cx.notify();
+    }
+
+    /// Shows a message in the active tab's status bar.
+    pub fn show_message(&mut self, text: String, is_error: bool, cx: &mut Context<Self>) {
+        self.with_active(cx, |project, cx| project.show_message(text, is_error, cx));
     }
 
     /// Opens forwarded paths (from a second `scry` invocation) and brings the window forward.
@@ -369,7 +381,7 @@ impl Render for Workspace {
             .flex()
             .flex_col()
             .size_full()
-            .font_family(UI_FONT)
+            .font_family(Fonts::get(cx).ui.clone())
             .text_size(px(13.))
             .text_color(theme.foreground)
             .bg(theme.window_bg)

@@ -31,11 +31,13 @@ pub struct TabState {
     pub show_agent: bool,
     pub files_width: f32,
     pub agent_width: f32,
+    /// File list shown as a folder tree rather than a flat list.
+    pub tree: bool,
 }
 
 impl Default for TabState {
     fn default() -> Self {
-        Self { path: PathBuf::new(), inline: false, show_files: true, show_agent: true, files_width: 280.0, agent_width: 400.0 }
+        Self { path: PathBuf::new(), inline: false, show_files: true, show_agent: true, files_width: 280.0, agent_width: 400.0, tree: false }
     }
 }
 

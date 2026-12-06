@@ -5,24 +5,43 @@
 //! # editor = "code -g {file}:{line}:{column}"   # or a command template
 //! vim_mode = true
 //! agent_command = "claude"   # run in the agent terminal when a project opens
+//! ui_font = "SF Pro"         # sidebar, tabs, status bar (default: the system font)
+//! code_font = "JetBrains Mono"   # diff and terminal (default: Menlo)
+//! code_font_size = 13        # diff text, 8–32 (default 12)
+//! terminal_font_size = 13    # agent terminal, 8–32 (default 12)
 //! ```
 
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     /// Editor preset name or command template; `None` means auto-detect.
     pub editor: Option<String>,
     pub vim_mode: bool,
     pub agent_command: Option<String>,
+    pub ui_font: Option<String>,
+    pub code_font: Option<String>,
+    pub code_font_size: Option<f32>,
+    pub terminal_font_size: Option<f32>,
 }
+
+/// Font sizes outside this range are rejected (they'd make the panes unusable).
+pub const FONT_SIZES: std::ops::RangeInclusive<f32> = 8.0..=32.0;
 
 impl Default for Config {
     fn default() -> Self {
-        Self { editor: None, vim_mode: true, agent_command: None }
+        Self {
+            editor: None,
+            vim_mode: true,
+            agent_command: None,
+            ui_font: None,
+            code_font: None,
+            code_font_size: None,
+            terminal_font_size: None,
+        }
     }
 }
 
@@ -57,7 +76,15 @@ impl Config {
     }
 
     pub fn parse(text: &str) -> Result<Self, String> {
-        toml::from_str(text).map_err(|e| e.message().to_string())
+        let config: Self = toml::from_str(text).map_err(|e| e.message().to_string())?;
+        for (key, size) in [("code_font_size", config.code_font_size), ("terminal_font_size", config.terminal_font_size)] {
+            if let Some(size) = size
+                && !FONT_SIZES.contains(&size)
+            {
+                return Err(format!("{key} = {size} is out of range ({}–{})", FONT_SIZES.start(), FONT_SIZES.end()));
+            }
+        }
+        Ok(config)
     }
 }
 
@@ -114,6 +141,17 @@ mod tests {
         assert_eq!(config.editor.as_deref(), Some("zed"));
         assert!(!config.vim_mode);
         assert_eq!(config.agent_command.as_deref(), Some("claude"));
+    }
+
+    #[test]
+    fn reads_font_settings_with_integer_or_float_sizes() {
+        let config = Config::parse("ui_font = \"SF Pro\"\ncode_font = \"SF Mono\"\ncode_font_size = 15\nterminal_font_size = 13.5\n").unwrap();
+        assert_eq!(config.ui_font.as_deref(), Some("SF Pro"));
+        assert_eq!(config.code_font.as_deref(), Some("SF Mono"));
+        assert_eq!(config.code_font_size, Some(15.0));
+        assert_eq!(config.terminal_font_size, Some(13.5));
+        assert!(Config::parse("code_font_size = 2").unwrap_err().contains("out of range"));
+        assert!(Config::parse("terminal_font_size = 99").is_err());
     }
 
     #[test]

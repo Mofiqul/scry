@@ -248,7 +248,8 @@ tree-sitter syntax highlighting; LSP support; full vim mode. In detail:
 
 - **Left pane tabs**: the icon row at the top of the left card becomes tabs, Explorer and Source
   Control (Codicons `files` and `source-control`, the active one highlighted, like VS Code's
-  activity bar). The choice is kept per project tab
+  activity bar). The choice is kept per project tab (Source Control by default); ⇧⌘E shows the
+  Explorer, ⌃⇧G Source Control, each focusing its list
 - **Explorer = VS Code's file explorer**:
   - Every file in the repo: tracked and untracked; gitignored ones dimmed (and folders like
     `target/` or `node_modules/` stay collapsed until opened). Folders first, then files, sorted
@@ -259,6 +260,7 @@ tree-sitter syntax highlighting; LSP support; full vim mode. In detail:
     The tree reveals and selects the active editor's file
   - Live: files appearing, disappearing or changing status update the tree
   - Keys: same as the file list (arrows / `j k`, `h l` to fold, Enter / `o` to open)
+  - A root row with the repo's name (collapsible) and indent guides, like VS Code
 - **Editor area = VS Code's editor group**: the middle card gets a tab bar (same style as the
   terminal tabs: rounded active tab with flares). Tabs are one of:
   - **File** (from the Explorer): gpui-kit's editor, editable, with line numbers, folding,
@@ -269,8 +271,15 @@ tree-sitter syntax highlighting; LSP support; full vim mode. In detail:
   - **Diff** (from Source Control): today's diff view, unchanged (side-by-side / inline, ribbons,
     fold, vim keys)
   - A single click opens a preview tab (title in italics) that the next single click replaces;
-    double-click or a change makes it permanent. ⌘W closes the active editor tab, ⌃Tab cycles;
-    each tab has its own breadcrumb and scroll position. Open tabs are restored with the session
+    double-click, Enter or an edit makes it permanent (Source Control rows open diff tabs, the
+    Explorer and the rows' "open file" button open file tabs). Double-clicking a diff line opens
+    the file in a tab at that line; ⌘E still opens the external editor
+  - ⌘S saves, ⌘W closes the active editor tab (the project tab once none are left), ⌃Tab / ⌃⇧Tab
+    cycle editor tabs (project tabs keep ⌘⇧] / ⌘⇧[). Each tab has its own breadcrumb; diff tabs
+    share one diff view (switching back reloads it). File tabs are restored with the session; diff
+    tabs follow the live status instead
+  - The Explorer reveals and selects the active tab's file
+  - Until vim mode reaches file tabs (later phase), the status bar shows `Ln, Col` for them
 - **Syntax highlighting**: tree-sitter through gpui-kit for the same languages as the diff view
   (Rust, JS/JSX, TS/TSX, Python, Go, JSON, TOML, YAML, Bash, CSS, HTML, C), using the theme's token
   colors

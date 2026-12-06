@@ -33,11 +33,16 @@ pub struct TabState {
     pub agent_width: f32,
     /// File list shown as a folder tree rather than a flat list.
     pub tree: bool,
+    /// The left pane shows the Explorer rather than Source Control.
+    pub explorer: bool,
+    /// Open file tabs (repo-relative paths) and which one is active.
+    pub files: Vec<String>,
+    pub active_file: Option<usize>,
 }
 
 impl Default for TabState {
     fn default() -> Self {
-        Self { path: PathBuf::new(), inline: false, show_files: true, show_agent: true, files_width: 280.0, agent_width: 400.0, tree: false }
+        Self { path: PathBuf::new(), inline: false, show_files: true, show_agent: true, files_width: 280.0, agent_width: 400.0, tree: false, explorer: false, files: Vec::new(), active_file: None }
     }
 }
 

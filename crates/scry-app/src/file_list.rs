@@ -34,8 +34,12 @@ pub enum CommitMode {
 pub enum FileListEvent {
     /// A file row was selected (`None`: a group header, or nothing).
     SelectionChanged(Option<Change>),
+    /// The first file, picked automatically when the project opens (not by the user).
+    AutoSelected(Change),
     /// Enter / `o` / double-click on a file, or its "open file" action: open it in the editor.
     Open(Change),
+    /// The row's "open file" button: open the file itself in a tab.
+    OpenFile(Change),
     /// Source control actions (spec: Source control actions). Discards are already confirmed.
     Stage(Vec<Change>),
     Unstage(Vec<Change>),
@@ -134,6 +138,8 @@ pub struct FileList {
     committing: bool,
     /// The Commit button's menu is open.
     commit_menu: bool,
+    /// The current selection change is the automatic first pick.
+    auto_selecting: bool,
     scroll: UniformListScrollHandle,
     /// Paths flashing because they just changed, with a generation number (restarts the fade).
     flashing: HashMap<String, u64>,
@@ -166,6 +172,7 @@ impl FileList {
             commit_input,
             committing: false,
             commit_menu: false,
+            auto_selecting: false,
             scroll: UniformListScrollHandle::new(),
             flashing: HashMap::new(),
             flash_generation: 0,
@@ -185,7 +192,9 @@ impl FileList {
         // Show a diff straight away: select the first changed file when the project opens.
         if first_load && self.selected.is_none() {
             if let Some(first_file) = self.rows.iter().position(|r| matches!(r, Row::File(..))) {
+                self.auto_selecting = true;
                 self.select(first_file, cx);
+                self.auto_selecting = false;
             }
         }
     }
@@ -490,7 +499,10 @@ impl FileList {
                 Some(Row::File(change, _)) => Some(change.clone()),
                 _ => None,
             };
-            cx.emit(FileListEvent::SelectionChanged(change));
+            cx.emit(match change {
+                Some(change) if self.auto_selecting => FileListEvent::AutoSelected(change),
+                change => FileListEvent::SelectionChanged(change),
+            });
         }
     }
 
@@ -829,7 +841,7 @@ impl FileList {
         if let Some(change) = open {
             actions = actions.child(button("open-file", icons::GO_TO_FILE).on_click(cx.listener(move |_, _, _, cx| {
                 cx.stop_propagation();
-                cx.emit(FileListEvent::Open(change.clone()));
+                cx.emit(FileListEvent::OpenFile(change.clone()));
             })));
         }
         if group == Group::Changes {
@@ -1052,7 +1064,7 @@ fn placeholder(theme: &Theme, text: String) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{AppContext as _, TestAppContext};
+    use gpui::{TestAppContext};
     use scry_core::status::parse_porcelain_v2;
 
     const OID: &str = "1111111111111111111111111111111111111111";

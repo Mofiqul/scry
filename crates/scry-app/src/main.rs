@@ -2,6 +2,9 @@
 
 mod actions;
 mod diff_view;
+mod editor_area;
+mod file_editor;
+mod explorer;
 mod file_list;
 mod icons;
 mod project;
@@ -64,7 +67,7 @@ fn main() {
     app.run(move |cx: &mut App| {
         // GPUI Kit's components (the code editor) need their globals before any window opens.
         gpui_kit::init(cx);
-        cx.set_global(Theme::dark_2026());
+        Theme::dark_2026().install(cx);
         cx.set_global(Settings::load(cx));
         actions::bind_keys(cx);
         text_input::bind_keys(cx);
@@ -85,7 +88,7 @@ fn main() {
                     ..Default::default()
                 },
                 |window, cx| {
-                    cx.set_global(Theme::for_appearance(window.appearance()));
+                    Theme::for_appearance(window.appearance()).install(cx);
                     cx.new(|cx| Workspace::new(window, cx))
                 },
             )

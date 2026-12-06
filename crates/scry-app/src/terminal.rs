@@ -898,7 +898,7 @@ impl TerminalView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{AppContext as _, TestAppContext, VisualTestContext};
+    use gpui::{TestAppContext, VisualTestContext};
 
     /// Waits (in real time) for the shell's output to reach the screen.
     fn wait_for(view: &gpui::Entity<TerminalView>, cx: &mut VisualTestContext, needle: &str) -> String {

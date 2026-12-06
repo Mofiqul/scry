@@ -6166,6 +6166,7 @@ dependencies = [
  "gpui-pre",
  "portable-pty",
  "scry-core",
+ "serde_json",
  "shlex",
  "trash",
  "unicode-segmentation",

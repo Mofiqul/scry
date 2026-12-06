@@ -38,7 +38,7 @@ impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         // Follow the OS light/dark appearance.
         cx.observe_window_appearance(window, |_, window, cx| {
-            cx.set_global(Theme::for_appearance(window.appearance()));
+            Theme::for_appearance(window.appearance()).install(cx);
             cx.notify();
         })
         .detach();
@@ -84,7 +84,7 @@ impl Workspace {
             self.open_path(&tab.path, window, cx);
             if let Some(project) = self.projects.last().cloned() {
                 if project.read(cx).repository.root() == tab.path {
-                    project.update(cx, |p, cx| p.apply_tab_state(tab, cx));
+                    project.update(cx, |p, cx| p.apply_tab_state(tab, window, cx));
                 }
             }
         }
@@ -137,6 +137,8 @@ impl Workspace {
 
     /// Settings were reloaded from config.toml: redraw with them and say so in the status bar.
     pub fn config_reloaded(&mut self, error: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        // Fonts may have changed: GPUI Kit's editor reads them from its theme.
+        Theme::get(cx).clone().install(cx);
         window.refresh();
         // Panes are cached views: make each one redraw with the new fonts and settings.
         for project in self.projects.clone() {
@@ -200,7 +202,7 @@ impl Workspace {
             self.activate(index, cx);
             return;
         }
-        let project = cx.new(|cx| Project::new(repository, cx));
+        let project = cx.new(|cx| Project::new(repository, window, cx));
         cx.observe(&project, |_, _, cx| cx.notify()).detach();   // title and tabs follow project state
         project.update(cx, |p, cx| p.focus_file_list(window, cx));
         self.projects.push(project);
@@ -278,8 +280,28 @@ impl Workspace {
     fn on_open(&mut self, _: &OpenProject, window: &mut Window, cx: &mut Context<Self>) {
         self.prompt_open(window, cx);
     }
-    fn on_close(&mut self, _: &CloseTab, _: &mut Window, cx: &mut Context<Self>) {
-        self.close(self.active, cx);
+    /// ⌘W: the active editor tab, or the project tab once it has none.
+    fn on_close(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
+        let closed_editor = self
+            .active_project()
+            .cloned()
+            .is_some_and(|project| project.update(cx, |p, cx| p.close_active_editor(window, cx)));
+        if !closed_editor {
+            self.close(self.active, cx);
+        }
+    }
+    fn on_save_file(&mut self, _: &SaveFile, _: &mut Window, cx: &mut Context<Self>) {
+        self.with_active(cx, |p, cx| p.save_active(cx));
+    }
+    fn on_next_editor_tab(&mut self, _: &NextEditorTab, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(project) = self.active_project().cloned() {
+            project.update(cx, |p, cx| p.cycle_editor_tabs(true, window, cx));
+        }
+    }
+    fn on_previous_editor_tab(&mut self, _: &PreviousEditorTab, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(project) = self.active_project().cloned() {
+            project.update(cx, |p, cx| p.cycle_editor_tabs(false, window, cx));
+        }
     }
     fn on_next(&mut self, _: &NextTab, _: &mut Window, cx: &mut Context<Self>) {
         if !self.projects.is_empty() {
@@ -293,6 +315,16 @@ impl Workspace {
     }
     fn on_toggle_files(&mut self, _: &ToggleFileList, _: &mut Window, cx: &mut Context<Self>) {
         self.with_active(cx, |p, cx| p.toggle_files(cx));
+    }
+    fn on_show_explorer(&mut self, _: &ShowExplorer, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(project) = self.active_project().cloned() {
+            project.update(cx, |p, cx| p.show_left_view(crate::project::LeftView::Explorer, window, cx));
+        }
+    }
+    fn on_show_source_control(&mut self, _: &ShowSourceControl, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(project) = self.active_project().cloned() {
+            project.update(cx, |p, cx| p.show_left_view(crate::project::LeftView::SourceControl, window, cx));
+        }
     }
     fn on_toggle_agent(&mut self, _: &ToggleAgentPanel, _: &mut Window, cx: &mut Context<Self>) {
         self.with_active(cx, |p, cx| p.toggle_agent(cx));
@@ -348,6 +380,11 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(Self::on_toggle_files))
             .on_action(cx.listener(Self::on_toggle_agent))
+            .on_action(cx.listener(Self::on_show_explorer))
+            .on_action(cx.listener(Self::on_save_file))
+            .on_action(cx.listener(Self::on_next_editor_tab))
+            .on_action(cx.listener(Self::on_previous_editor_tab))
+            .on_action(cx.listener(Self::on_show_source_control))
             .on_action(cx.listener(Self::on_side_by_side))
             .on_action(cx.listener(Self::on_inline))
             .on_action(cx.listener(Self::on_toggle_diff_mode))

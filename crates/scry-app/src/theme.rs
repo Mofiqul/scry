@@ -290,3 +290,76 @@ impl Theme {
     }
 }
 
+/// `#rrggbb` / `#rrggbbaa` for an [`Rgba`], for gpui-kit's JSON theme format.
+fn hex(color: Rgba) -> String {
+    let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    format!("#{:02x}{:02x}{:02x}{:02x}", byte(color.r), byte(color.g), byte(color.b), byte(color.a))
+}
+
+impl Theme {
+    /// Sets this theme as the global and makes GPUI Kit's components (the code editor) follow
+    /// it: light/dark mode, the configured fonts, Scry's colors and token colors.
+    pub fn install(self, cx: &mut App) {
+        use gpui_kit::component::{Theme as KitTheme, ThemeMode};
+        use gpui_kit::component::highlighter::HighlightTheme;
+
+        let fonts = cx.try_global::<crate::settings::Settings>().map(|s| s.fonts.clone()).unwrap_or_default();
+        KitTheme::change(if self.is_dark { ThemeMode::Dark } else { ThemeMode::Light }, None, cx);
+
+        // Editor colors and syntax in the Zed-compatible format the kit reads.
+        let token = |t: scry_core::Token| serde_json::json!({ "color": hex(self.token_color(t)) });
+        use scry_core::Token::*;
+        let highlight = serde_json::json!({
+            "name": "Scry",
+            "appearance": if self.is_dark { "dark" } else { "light" },
+            "style": {
+                "editor.background": hex(self.editor),
+                "editor.foreground": hex(self.code_fg),
+                "editor.active_line.background": hex(self.cursor_line_bg),
+                "editor.line_number": hex(self.line_number),
+                "editor.active_line_number": hex(self.foreground),
+                "editor.gutter.background": hex(self.editor),
+                "syntax": {
+                    "keyword": token(Keyword), "string": token(String), "string.escape": token(Escape),
+                    "comment": token(Comment), "comment_doc": token(Comment), "function": token(Function),
+                    "type": token(Type), "number": token(Number), "boolean": token(Constant),
+                    "constant": token(Constant), "variable.special": token(VariableBuiltin),
+                    "property": token(Property), "attribute": token(Attribute), "tag": token(Tag),
+                    "label": token(Label), "variable": token(Variable), "operator": token(Operator),
+                    "punctuation": token(Punctuation), "punctuation.bracket": token(Punctuation),
+                    "punctuation.delimiter": token(Punctuation)
+                }
+            }
+        });
+        let highlight: Option<HighlightTheme> = serde_json::from_value(highlight).ok();
+
+        let kit = KitTheme::global_mut(cx);
+        kit.font_family = fonts.ui.clone();
+        kit.mono_font_family = fonts.code.clone();
+        kit.mono_font_size = gpui::px(fonts.code_size);
+        if let Some(highlight) = highlight {
+            kit.highlight_theme = std::sync::Arc::new(highlight);
+        }
+        let c = &mut kit.colors;
+        let h = |color: Rgba| gpui::Hsla::from(color);
+        c.background = h(self.editor);
+        c.foreground = h(self.code_fg);
+        c.border = h(self.card_border);
+        c.caret = h(self.cursor);
+        c.selection = h(self.selection_bg);
+        c.input = h(self.input_border);
+        c.ring = h(self.focus_border);
+        c.popover = h(self.side_bar);
+        c.popover_foreground = h(self.foreground);
+        c.muted = h(self.list_hover_bg);
+        c.muted_foreground = h(self.description);
+        c.accent = h(self.list_hover_bg);
+        c.accent_foreground = h(self.foreground);
+        c.list_active = h(self.list_active_bg);
+        c.list_hover = h(self.list_hover_bg);
+        c.primary = h(self.button_bg);
+        c.primary_hover = h(self.button_hover);
+        c.primary_foreground = h(self.button_fg);
+        cx.set_global(self);
+    }
+}

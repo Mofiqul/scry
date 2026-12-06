@@ -53,6 +53,7 @@ icons! {
     FILE_MEDIA => "file-media",
     FILE_PDF => "file-pdf",
     FILE_ZIP => "file-zip",
+    FILES => "files",
     FOLDER => "folder",
     FOLDER_OPENED => "folder-opened",
     LIST_FLAT => "list-flat",

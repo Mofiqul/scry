@@ -13,6 +13,9 @@ use scry_core::{Change, Editor, FileDiff, FileStatus, Head, RepoWatcher, Reposit
 use crate::diff_view::{DiffContent, DiffData, DiffView, DiffViewEvent};
 use crate::settings::Settings;
 use crate::terminal::{TerminalEvent, TerminalView};
+use crate::editor_area::{TabLook, Tabs, active_after_removal, render_tab};
+use crate::explorer::{Explorer, ExplorerEvent};
+use crate::file_editor::{FileEditor, FileEditorEvent};
 use crate::file_list::{CommitMode, FileList, FileListEvent, status_color};
 use crate::icons::{self, icon};
 use crate::settings::Fonts;
@@ -61,6 +64,20 @@ const ICON_STRIP_HEIGHT: f32 = 32.0;
 const TERMINAL_TAB_HEIGHT: f32 = 30.0;
 const TITLE_ROW_HEIGHT: f32 = 30.0;
 
+/// What an editor tab holds (spec: section 2, editor area).
+pub enum EditorItem {
+    File(Entity<FileEditor>),
+    /// Diff tabs share the project's one diff view; activating one loads its change.
+    Diff(Change),
+}
+
+/// What the left pane shows (spec: section 2, left pane tabs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeftView {
+    Explorer,
+    SourceControl,
+}
+
 /// The file watcher's state, shown in the status bar.
 #[derive(Clone, Debug, PartialEq)]
 pub enum WatchState {
@@ -90,6 +107,12 @@ pub struct Project {
     agent_width: f32,
     dragging: Option<Divider>,
     pub file_list: Entity<FileList>,
+    pub explorer: Entity<Explorer>,
+    pub left_view: LeftView,
+    /// Tabs in the middle card.
+    pub editor_tabs: Tabs<EditorItem>,
+    /// The window, for work that needs it after a background refresh (reloading open files).
+    window: gpui::AnyWindowHandle,
     /// The selected file row, if any.
     pub selected: Option<Change>,
     pub diff_view: Entity<DiffView>,
@@ -112,8 +135,9 @@ pub struct Project {
 }
 
 impl Project {
-    pub fn new(repository: Repository, cx: &mut Context<Self>) -> Self {
+    pub fn new(repository: Repository, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let terminal_root = repository.root().to_path_buf();
+        let explorer_repository = repository.clone();
         let mut project = Self {
             repository,
             head: None,
@@ -130,6 +154,10 @@ impl Project {
             agent_width: 400.0,
             dragging: None,
             file_list: cx.new(FileList::new),
+            explorer: cx.new(|cx| Explorer::new(explorer_repository, cx)),
+            left_view: LeftView::SourceControl,
+            editor_tabs: Tabs::default(),
+            window: window.window_handle(),
             selected: None,
             diff_view: cx.new(DiffView::new),
             _diff_task: None,
@@ -147,15 +175,23 @@ impl Project {
         let agent_command = cx.global::<Settings>().config.agent_command.clone();
         let agent = cx.new(|cx| TerminalView::new(terminal_root, agent_command, cx));
         project.add_terminal(agent, cx);
-        cx.subscribe(&project.file_list, |this, _, event, cx| match event {
-            FileListEvent::SelectionChanged(change) => this.select(change.clone(), cx),
-            FileListEvent::Open(change) => {
-                // At the current change when it's the file on screen, else the top.
-                let line = (this.selected.as_ref() == Some(change))
-                    .then(|| this.diff_view.read(cx).current_line())
-                    .flatten()
-                    .unwrap_or(1);
-                this.open_in_editor(change.clone(), line, cx);
+        cx.subscribe_in(&project.file_list, window, |this, _, event, window, cx| match event {
+            // A file row opens its diff in a preview tab; Enter / double-click keeps the tab.
+            FileListEvent::SelectionChanged(Some(change)) => this.open_diff_tab(change.clone(), true, cx),
+            FileListEvent::SelectionChanged(None) => {}
+            // The automatic first pick shows a diff only when no tabs were restored.
+            FileListEvent::AutoSelected(change) => {
+                if this.editor_tabs.is_empty() {
+                    this.open_diff_tab(change.clone(), true, cx);
+                }
+            }
+            FileListEvent::Open(change) => this.open_diff_tab(change.clone(), false, cx),
+            FileListEvent::OpenFile(change) => {
+                if change.status == FileStatus::Deleted {
+                    this.show_message(format!("{} was deleted; nothing to open", change.path), true, cx);
+                } else {
+                    this.open_file_tab(change.path.clone(), false, None, true, window, cx);
+                }
             }
             FileListEvent::Stage(changes) => this.run_git_action(changes.clone(), |repo, changes| repo.stage(changes), cx),
             FileListEvent::Unstage(changes) => this.run_git_action(changes.clone(), |repo, changes| repo.unstage(changes), cx),
@@ -164,10 +200,16 @@ impl Project {
             FileListEvent::Notice(text) => this.show_message(text.clone(), false, cx),
         })
         .detach();
-        cx.subscribe(&project.diff_view, |this, _, event, cx| match event {
+        cx.subscribe_in(&project.explorer, window, |this, _, event, window, cx| match event {
+            ExplorerEvent::Selected(path) => this.open_file_tab(path.clone(), true, None, false, window, cx),
+            ExplorerEvent::Open(path) => this.open_file_tab(path.clone(), false, None, true, window, cx),
+        })
+        .detach();
+        cx.subscribe_in(&project.diff_view, window, |this, _, event, window, cx| match event {
+            // Double-click / Enter on a diff line: the file in a tab at that line.
             DiffViewEvent::OpenAt(line) => {
-                if let Some(change) = this.selected.clone() {
-                    this.open_in_editor(change, *line, cx);
+                if let Some(change) = this.selected.clone().filter(|c| c.status != FileStatus::Deleted) {
+                    this.open_file_tab(change.path, false, Some(*line), true, window, cx);
                 }
             }
             DiffViewEvent::Message(text, error) => this.show_message(text.clone(), *error, cx),
@@ -236,6 +278,211 @@ impl Project {
 
     /// Reloads the branch, `git status` and the selected file's diff on a background thread.
     /// Requests that arrive while a refresh runs are merged into one follow-up refresh.
+    // MARK: Editor tabs (spec: section 2, editor area)
+
+    /// Opens a change's diff in a tab (a preview tab unless `preview` is false).
+    fn open_diff_tab(&mut self, change: Change, preview: bool, cx: &mut Context<Self>) {
+        let key = format!("diff:{:?}:{}", change.group, change.path);
+        let item = change.clone();
+        let index = self.editor_tabs.open(key, preview, || EditorItem::Diff(item));
+        // The status may have moved on (e.g. M to A); keep the tab's change current.
+        self.editor_tabs.tabs[index].item = EditorItem::Diff(change);
+        self.after_tab_change(cx);
+    }
+
+    /// Opens a repo-relative file in a tab, optionally at a 1-based line and focused.
+    pub fn open_file_tab(&mut self, path: String, preview: bool, line: Option<usize>, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let key = format!("file:{path}");
+        let root = self.repository.root().to_path_buf();
+        let mut created = None;
+        let index = self.editor_tabs.open(key, preview, || {
+            let editor = cx.new(|cx| FileEditor::new(&root, path.clone(), window, cx));
+            created = Some(editor.clone());
+            EditorItem::File(editor)
+        });
+        if let Some(editor) = created {
+            self.watch_file_editor(&editor, cx);
+        }
+        self.after_tab_change(cx);
+        if let EditorItem::File(editor) = &self.editor_tabs.tabs[index].item {
+            let editor = editor.clone();
+            if let Some(line) = line {
+                editor.update(cx, |e, cx| e.go_to_line(line, window, cx));
+            }
+            if focus {
+                editor.update(cx, |e, cx| e.focus(window, cx));
+            }
+        }
+    }
+
+    fn watch_file_editor(&mut self, editor: &Entity<FileEditor>, cx: &mut Context<Self>) {
+        cx.subscribe(editor, |this, editor, event, cx| match event {
+            FileEditorEvent::DirtyChanged => cx.notify(),
+            // Editing keeps a preview tab.
+            FileEditorEvent::Edited => {
+                if let Some(index) = this.tab_of(&editor).filter(|&i| this.editor_tabs.tabs[i].preview) {
+                    this.editor_tabs.pin(index);
+                    cx.notify();
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn tab_of(&self, editor: &Entity<FileEditor>) -> Option<usize> {
+        self.editor_tabs.tabs.iter().position(|t| matches!(&t.item, EditorItem::File(e) if e == editor))
+    }
+
+    /// The active tab changed: load a diff tab's change, or reveal a file tab's file.
+    fn after_tab_change(&mut self, cx: &mut Context<Self>) {
+        let path = match self.editor_tabs.active_tab().map(|t| &t.item) {
+            Some(EditorItem::Diff(change)) => {
+                let change = change.clone();
+                let path = change.path.clone();
+                if self.selected.as_ref() != Some(&change) {
+                    self.select(Some(change), cx);
+                }
+                Some(path)
+            }
+            Some(EditorItem::File(editor)) => {
+                self.selected = None;
+                self._diff_task = None;
+                Some(editor.read(cx).path.clone())
+            }
+            None => {
+                self.select(None, cx);
+                None
+            }
+        };
+        if let Some(path) = path {
+            self.explorer.update(cx, |explorer, cx| explorer.reveal(&path, cx));
+        }
+        cx.notify();
+    }
+
+    fn activate_editor_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if index < self.editor_tabs.tabs.len() {
+            self.editor_tabs.active = Some(index);
+            self.after_tab_change(cx);
+            self.focus_editor_area(window, cx);
+        }
+    }
+
+    /// ⌃Tab / ⌃⇧Tab.
+    pub fn cycle_editor_tabs(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editor_tabs.cycle(forward).is_some() {
+            self.after_tab_change(cx);
+            self.focus_editor_area(window, cx);
+        }
+    }
+
+    /// Closes a tab; an unsaved file asks Save / Don't Save / Cancel first.
+    pub fn close_editor_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.editor_tabs.tabs.get(index) else { return };
+        if let EditorItem::File(editor) = &tab.item
+            && editor.read(cx).is_dirty()
+        {
+            let editor = editor.clone();
+            let name = editor.read(cx).name().to_string();
+            let answer = window.prompt(
+                gpui::PromptLevel::Warning,
+                &format!("Do you want to save the changes you made to {name}?"),
+                Some("Your changes will be lost if you don't save them."),
+                &["Save", "Don't Save", "Cancel"],
+                cx,
+            );
+            cx.spawn_in(window, async move |this, cx| {
+                let answer = answer.await.unwrap_or(2);
+                this.update_in(cx, |this, window, cx| {
+                    if answer == 0 {
+                        if let Err(error) = editor.update(cx, |e, cx| e.save(cx)) {
+                            this.show_message(error, true, cx);
+                            return;
+                        }
+                    }
+                    if answer <= 1 && let Some(index) = this.tab_of(&editor) {
+                        this.finish_close(index, window, cx);
+                    }
+                })
+                .ok();
+            })
+            .detach();
+            return;
+        }
+        self.finish_close(index, window, cx);
+    }
+
+    fn finish_close(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor_tabs.close(index);
+        self.after_tab_change(cx);
+        self.focus_editor_area(window, cx);
+    }
+
+    /// ⌘W: closes the active editor tab. `false` when there's none (the project tab closes).
+    pub fn close_active_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        match self.editor_tabs.active {
+            Some(index) => {
+                self.close_editor_tab(index, window, cx);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// ⌘S on the active file tab.
+    pub fn save_active(&mut self, cx: &mut Context<Self>) {
+        if let Some(EditorItem::File(editor)) = self.editor_tabs.active_tab().map(|t| &t.item) {
+            let editor = editor.clone();
+            match editor.update(cx, |e, cx| e.save(cx)) {
+                Ok(()) => {
+                    let name = editor.read(cx).name().to_string();
+                    self.show_message(format!("Saved {name}"), false, cx);
+                }
+                Err(error) => self.show_message(error, true, cx),
+            }
+        }
+    }
+
+    /// Focuses the active tab's content (Tab from the lists).
+    pub fn focus_editor_area(&self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.editor_tabs.active_tab().map(|t| &t.item) {
+            Some(EditorItem::File(editor)) => editor.update(cx, |e, cx| e.focus(window, cx)),
+            _ => self.diff_view.update(cx, |v, cx| v.focus(window, cx)),
+        }
+    }
+
+    /// After a refresh: open files reload when changed on disk; unsaved ones ask first.
+    fn check_open_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let editors: Vec<Entity<FileEditor>> = self
+            .editor_tabs
+            .tabs
+            .iter()
+            .filter_map(|t| match &t.item {
+                EditorItem::File(e) => Some(e.clone()),
+                EditorItem::Diff(_) => None,
+            })
+            .collect();
+        for editor in editors {
+            let conflict = editor.update(cx, |e, cx| e.check_disk(window, cx));
+            if conflict {
+                let name = editor.read(cx).name().to_string();
+                let answer = window.prompt(
+                    gpui::PromptLevel::Warning,
+                    &format!("{name} changed on disk."),
+                    Some("You have unsaved changes in this file. Reload it from disk and lose them?"),
+                    &["Keep My Changes", "Reload"],
+                    cx,
+                );
+                cx.spawn_in(window, async move |_, cx| {
+                    if answer.await == Ok(1) {
+                        editor.update_in(cx, |e, window, cx| e.reload(window, cx)).ok();
+                    }
+                })
+                .detach();
+            }
+        }
+    }
+
     // MARK: Source control actions (spec: Source control actions)
 
     /// Runs a stage / unstage / discard off the UI thread, then refreshes the list straight away
@@ -320,13 +567,21 @@ impl Project {
         }
         self.refreshing = true;
         let repository = self.repository.clone();
+        // The file tree is only listed while the Explorer is on screen.
+        let want_files = self.left_view == LeftView::Explorer;
         cx.spawn(async move |this, cx| {
-            let (head, status) = cx
+            let (head, status, files) = cx
                 .background_executor()
-                .spawn(async move { (repository.head().ok(), repository.status()) })
+                .spawn(async move {
+                    let files = want_files.then(|| repository.files().map_err(|e| e.to_string()));
+                    (repository.head().ok(), repository.status(), files)
+                })
                 .await;
             this.update(cx, |this, cx| {
                 this.head = head;
+                if let Some(files) = files {
+                    this.explorer.update(cx, |explorer, cx| explorer.set_files(files, cx));
+                }
                 match status {
                     Ok(status) => {
                         let first_load = this.status.is_none();
@@ -342,6 +597,7 @@ impl Project {
                                 list.flash(flash, cx);
                             }
                         });
+                        this.explorer.update(cx, |explorer, cx| explorer.set_status(&status, cx));
                         this.status = Some(status);
                         this.status_error = None;
                     }
@@ -362,6 +618,13 @@ impl Project {
                 cx.notify();
             })
             .ok();
+            // Open files may have changed on disk too (reloading needs the window).
+            if let Ok(window) = this.read_with(cx, |this, _| this.window) {
+                cx.update_window(window, |_, window, cx| {
+                    this.update(cx, |this, cx| this.check_open_files(window, cx)).ok();
+                })
+                .ok();
+            }
         })
         .detach();
     }
@@ -426,7 +689,13 @@ impl Project {
                 let line = self.diff_view.read(cx).current_line().unwrap_or(1);
                 self.open_in_editor(change, line, cx);
             }
-            None => self.show_message("Select a file to open it".into(), true, cx),
+            None => match self.editor_tabs.active_tab().map(|t| &t.item) {
+                Some(EditorItem::File(editor)) => {
+                    let (path, line) = (editor.read(cx).path.clone(), editor.read(cx).cursor(cx).map_or(1, |c| c.0));
+                    self.open_path_in_editor(path, line, cx);
+                }
+                _ => self.show_message("Select a file to open it".into(), true, cx),
+            },
         }
     }
 
@@ -436,6 +705,12 @@ impl Project {
             self.show_message(format!("{} was deleted; nothing to open", change.path), true, cx);
             return;
         }
+        self.open_path_in_editor(change.path, line, cx);
+    }
+
+    /// Opens a repo-relative path in the configured editor at `line`.
+    pub fn open_path_in_editor(&mut self, path: String, line: usize, cx: &mut Context<Self>) {
+        let change = Change { path, orig_path: None, status: FileStatus::Modified, group: scry_core::Group::Changes };
         let setting = cx.global::<Settings>().config.editor.clone();
         let editor = Editor::resolve(setting.as_deref(), |var| std::env::var(var).ok());
         let root = self.repository.root().to_path_buf();
@@ -594,17 +869,48 @@ impl Project {
             files_width: self.files_width,
             agent_width: self.agent_width,
             tree: self.file_list.read(cx).is_tree(),
+            explorer: self.left_view == LeftView::Explorer,
+            files: self.open_file_paths(cx),
+            active_file: self.editor_tabs.active_tab().and_then(|t| match &t.item {
+                EditorItem::File(editor) => self.open_file_paths(cx).iter().position(|p| *p == editor.read(cx).path),
+                EditorItem::Diff(_) => None,
+            }),
         }
     }
 
+    /// Kept file tabs (not previews), for the session.
+    fn open_file_paths(&self, cx: &gpui::App) -> Vec<String> {
+        self.editor_tabs
+            .tabs
+            .iter()
+            .filter(|t| !t.preview)
+            .filter_map(|t| match &t.item {
+                EditorItem::File(editor) => Some(editor.read(cx).path.clone()),
+                EditorItem::Diff(_) => None,
+            })
+            .collect()
+    }
+
     /// Restores a saved layout.
-    pub fn apply_tab_state(&mut self, state: &TabState, cx: &mut Context<Self>) {
+    pub fn apply_tab_state(&mut self, state: &TabState, window: &mut Window, cx: &mut Context<Self>) {
         self.show_files = state.show_files;
         self.show_agent = state.show_agent;
         self.files_width = state.files_width.clamp(MIN_FILES, MAX_FILES);
         self.agent_width = state.agent_width.clamp(MIN_AGENT, MAX_AGENT);
         self.set_diff_mode(if state.inline { DiffMode::Inline } else { DiffMode::SideBySide }, cx);
         self.file_list.update(cx, |list, cx| list.set_tree(state.tree, cx));
+        self.set_left_view(if state.explorer { LeftView::Explorer } else { LeftView::SourceControl }, cx);
+        // Saved file tabs that still exist.
+        let root = self.repository.root().to_path_buf();
+        for path in state.files.iter().filter(|p| root.join(p).is_file()) {
+            self.open_file_tab(path.clone(), false, None, false, window, cx);
+        }
+        if let Some(path) = state.active_file.and_then(|i| state.files.get(i))
+            && let Some(index) = self.editor_tabs.position(&format!("file:{path}"))
+        {
+            self.editor_tabs.active = Some(index);
+            self.after_tab_change(cx);
+        }
     }
 
     /// Switches the file list between a flat list and a folder tree.
@@ -630,17 +936,41 @@ impl Project {
     }
 
     /// Tab: file list ⇄ diff.
+    /// Tab: between the left list and the editor area.
     pub fn focus_other_pane(&self, window: &mut Window, cx: &mut Context<Self>) {
         if self.diff_view.read(cx).is_focused(window) {
             self.focus_file_list(window, cx);
         } else {
-            self.diff_view.update(cx, |v, cx| v.focus(window, cx));
+            self.focus_editor_area(window, cx);
         }
     }
 
+    /// Focuses the left pane's list (the Explorer or the Source Control file list).
     pub fn focus_file_list(&self, window: &mut Window, cx: &mut Context<Self>) {
-        self.file_list.update(cx, |v, cx| v.focus_list(window, cx));
+        match self.left_view {
+            LeftView::Explorer => self.explorer.update(cx, |v, cx| v.focus(window, cx)),
+            LeftView::SourceControl => self.file_list.update(cx, |v, cx| v.focus_list(window, cx)),
+        }
     }
+
+    /// Switches the left pane (tabs, ⇧⌘E / ⌃⇧G), showing it if hidden, and focuses its list.
+    pub fn show_left_view(&mut self, view: LeftView, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_left_view(view, cx);
+        self.show_files = true;
+        self.focus_file_list(window, cx);
+        cx.notify();
+    }
+
+    fn set_left_view(&mut self, view: LeftView, cx: &mut Context<Self>) {
+        if self.left_view != view {
+            self.left_view = view;
+            if view == LeftView::Explorer {
+                self.refresh(cx); // list the files
+            }
+            cx.notify();
+        }
+    }
+
 
     pub fn focus_filter(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.file_list.update(cx, |list, cx| list.focus_filter(window, cx));
@@ -735,65 +1065,175 @@ impl Render for Project {
 
 impl Project {
     fn render_files(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        // List / tree toggle: shows the view you'd switch to, like VS Code.
-        let tree = self.file_list.read(cx).is_tree();
-        let toggle = div()
-            .id("toggle-tree")
-            .child(icon_button(theme, if tree { icons::LIST_FLAT } else { icons::LIST_TREE }, true))
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_tree_view(cx)));
-        card(theme)
-            .w(px(self.files_width))
-            .flex_none()
-            .child(icon_strip(theme, vec![strip_icon(theme, icons::SOURCE_CONTROL, true)]))
-            .child(title_row(theme, "Source Control", vec![toggle.into_any_element(), icon_button(theme, icons::ELLIPSIS, true)]))
-            .child(cached(self.file_list.clone()))
+        // Left pane tabs, like VS Code's activity bar: Explorer and Source Control.
+        let tab = |id: &'static str, glyph: &'static str, view: LeftView, cx: &mut Context<Self>| {
+            div()
+                .id(id)
+                .cursor_pointer()
+                .child(strip_icon(theme, glyph, self.left_view == view))
+                .on_click(cx.listener(move |this, _, window, cx| this.show_left_view(view, window, cx)))
+                .into_any_element()
+        };
+        let tabs = vec![
+            tab("left-explorer", icons::FILES, LeftView::Explorer, cx),
+            tab("left-source-control", icons::SOURCE_CONTROL, LeftView::SourceControl, cx),
+        ];
+        let card = card(theme).w(px(self.files_width)).flex_none().child(icon_strip(theme, tabs));
+        match self.left_view {
+            LeftView::Explorer => card
+                .child(title_row(theme, "Explorer", vec![icon_button(theme, icons::ELLIPSIS, true)]))
+                .child(cached(self.explorer.clone())),
+            LeftView::SourceControl => {
+                // List / tree toggle: shows the view you'd switch to, like VS Code.
+                let tree = self.file_list.read(cx).is_tree();
+                let toggle = div()
+                    .id("toggle-tree")
+                    .child(icon_button(theme, if tree { icons::LIST_FLAT } else { icons::LIST_TREE }, true))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_tree_view(cx)));
+                card.child(title_row(theme, "Source Control", vec![toggle.into_any_element(), icon_button(theme, icons::ELLIPSIS, true)]))
+                    .child(cached(self.file_list.clone()))
+            }
+        }
     }
 
+    /// The middle card: editor tabs, the active tab's breadcrumb, then its content.
     fn render_diff(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        let position = self.diff_view.read(cx).change_position();
+        let card = card(theme).bg(theme.editor).flex_1().min_w_0();
+        if self.editor_tabs.is_empty() {
+            return card.child(cached(self.diff_view.clone())); // "No file selected"
+        }
+        let tab_bar = self.render_editor_tab_bar(theme, cx);
+        let is_diff = matches!(self.editor_tabs.active_tab().map(|t| &t.item), Some(EditorItem::Diff(_)));
+        let position = if is_diff { self.diff_view.read(cx).change_position() } else { None };
         let breadcrumb = div()
             .flex()
             .flex_none()
             .items_center()
-            .h(px(30.))
+            .h(px(26.))
             .px_3()
             .gap_1()
-            .border_b_1()
-            .border_color(theme.card_border)
             .text_size(px(12.))
             .text_color(theme.description)
             .child(self.name())
-            .children(self.breadcrumb_parts(theme))
+            .children(self.breadcrumb_parts(theme, cx))
             .child(div().flex_1())
-            .when_some(position, |d, (current, total)| {
-                d.child(div().pr_1().child(format!("{current} of {total}")))
-            })
+            .when_some(position, |d, (current, total)| d.child(div().pr_1().child(format!("{current} of {total}"))))
             .child(
                 div()
                     .id("open-in-editor")
-                    .child(icon_button(theme, icons::GO_TO_FILE, self.selected.is_some()))
+                    .child(icon_button(theme, icons::GO_TO_FILE, true))
                     .on_click(cx.listener(|this, _, _, cx| this.open_selected(cx))),
             )
-            .child(
-                div()
-                    .id("previous-change")
-                    .child(icon_button(theme, icons::CHEVRON_LEFT, position.is_some()))
-                    .on_click(cx.listener(|this, _, _, cx| this.diff_view.update(cx, |v, cx| v.previous_change(cx)))),
-            )
-            .child(
-                div()
-                    .id("next-change")
-                    .child(icon_button(theme, icons::CHEVRON_RIGHT, position.is_some()))
-                    .on_click(cx.listener(|this, _, _, cx| this.diff_view.update(cx, |v, cx| v.next_change(cx)))),
-            );
+            .when(is_diff, |d| {
+                d.child(
+                    div()
+                        .id("previous-change")
+                        .child(icon_button(theme, icons::CHEVRON_LEFT, position.is_some()))
+                        .on_click(cx.listener(|this, _, _, cx| this.diff_view.update(cx, |v, cx| v.previous_change(cx)))),
+                )
+                .child(
+                    div()
+                        .id("next-change")
+                        .child(icon_button(theme, icons::CHEVRON_RIGHT, position.is_some()))
+                        .on_click(cx.listener(|this, _, _, cx| this.diff_view.update(cx, |v, cx| v.next_change(cx)))),
+                )
+            });
+        let content = match self.editor_tabs.active_tab().map(|t| &t.item) {
+            Some(EditorItem::File(editor)) => cached(editor.clone()).into_any_element(),
+            _ => cached(self.diff_view.clone()).into_any_element(),
+        };
+        card.child(tab_bar).child(breadcrumb).child(content)
+    }
 
-        // The diff card uses the editor colour (darker than the side panels in the 2026 themes).
-        card(theme).bg(theme.editor).flex_1().min_w_0().child(breadcrumb).child(cached(self.diff_view.clone()))
+    /// The editor tab bar (same look as the terminal tabs).
+    fn render_editor_tab_bar(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let mut tabs = div()
+            .id("editor-tabs")
+            .flex()
+            .flex_row()
+            .items_end()
+            .h_full()
+            .min_w_0()
+            .flex_shrink_1()
+            .px(px(tab_strip::RADIUS))
+            .overflow_x_scroll();
+        for (index, tab) in self.editor_tabs.tabs.iter().enumerate() {
+            let active = self.editor_tabs.active == Some(index);
+            let look = match &tab.item {
+                EditorItem::File(editor) => {
+                    let editor = editor.read(cx);
+                    let (glyph, color) = icons::for_file(&editor.path);
+                    TabLook {
+                        title: editor.name().to_string(),
+                        glyph,
+                        glyph_color: color.map(|c| gpui::rgb(c).into()),
+                        title_color: None,
+                        preview: tab.preview,
+                        dirty: editor.is_dirty(),
+                        deleted: editor.deleted,
+                    }
+                }
+                EditorItem::Diff(change) => TabLook {
+                    title: format!("{} ({})", change.path.rsplit('/').next().unwrap_or(&change.path), match change.group {
+                        scry_core::Group::Staged => "Index",
+                        _ => "Working Tree",
+                    }),
+                    glyph: icons::DIFF_SINGLE,
+                    glyph_color: None,
+                    title_color: Some(status_color(theme, change.status).into()),
+                    preview: tab.preview,
+                    dirty: false,
+                    deleted: false,
+                },
+            };
+            let key = tab.key.clone();
+            let this = cx.entity().downgrade();
+            let close_this = this.clone();
+            let close_key = key.clone();
+            tabs = tabs.child(render_tab(
+                index,
+                active,
+                look,
+                theme,
+                move |event, window, cx| {
+                    // Look the tab up by key: tabs may have moved since this frame was drawn.
+                    this.update(cx, |this, cx| {
+                        if let Some(index) = this.editor_tabs.position(&key) {
+                            if event.click_count() == 2 {
+                                this.editor_tabs.pin(index);
+                            }
+                            this.activate_editor_tab(index, window, cx);
+                        }
+                    })
+                    .ok();
+                },
+                move |window, cx| {
+                    close_this
+                        .update(cx, |this, cx| {
+                            if let Some(index) = this.editor_tabs.position(&close_key) {
+                                this.close_editor_tab(index, window, cx);
+                            }
+                        })
+                        .ok();
+                },
+            ));
+        }
+        div()
+            .flex()
+            .flex_none()
+            .h(px(TERMINAL_TAB_HEIGHT))
+            .bg(theme.tab_bar_bg)
+            .child(tabs)
+            .child(div().flex_1())
+            .into_any_element()
     }
 
     /// `› folder › file` after the repo name.
-    fn breadcrumb_parts(&self, theme: &Theme) -> Vec<AnyElement> {
+    fn breadcrumb_parts(&self, theme: &Theme, cx: &gpui::App) -> Vec<AnyElement> {
         let chevron = || icon(icons::CHEVRON_RIGHT, 12.).text_color(theme.description).into_any_element();
+        if let Some(EditorItem::File(editor)) = self.editor_tabs.active_tab().map(|t| &t.item) {
+            return editor.read(cx).path.split('/').flat_map(|segment| [chevron(), div().child(segment.to_string()).into_any_element()]).collect();
+        }
         let Some(change) = &self.selected else {
             return vec![chevron(), div().child("No file selected").into_any_element()];
         };
@@ -1022,8 +1462,16 @@ impl Project {
             .when_some(self.message.clone(), |d, (text, error)| {
                 d.child(div().truncate().text_color(if error { theme.git_deleted } else { theme.foreground }).child(text))
             })
-            .child(self.selected.as_ref().map(|c| c.path.clone()).unwrap_or_else(|| "No file".into()))
-            .child(
+            .map(|d| match self.editor_tabs.active_tab().map(|t| &t.item) {
+                // A file tab: its path and the cursor, VS Code's `Ln, Col`.
+                Some(EditorItem::File(editor)) => {
+                    let editor = editor.read(cx);
+                    let cursor = editor.cursor(cx).map(|(line, column)| format!("Ln {line}, Col {column}")).unwrap_or_default();
+                    d.child(editor.path.clone()).child(cursor)
+                }
+                _ => d.child(self.selected.as_ref().map(|c| c.path.clone()).unwrap_or_else(|| "No file".into())),
+            })
+            .when(!matches!(self.editor_tabs.active_tab().map(|t| &t.item), Some(EditorItem::File(_))), |d| d.child(
                 div()
                     .id("diff-mode")
                     .px_1()
@@ -1035,7 +1483,7 @@ impl Project {
                         let mode = this.diff_mode.toggled();
                         this.set_diff_mode(mode, cx);
                     })),
-            )
+            ))
             .child(
                 div()
                     .flex()
@@ -1143,25 +1591,6 @@ fn cached<V: Render>(view: Entity<V>) -> impl IntoElement {
     gpui::AnyView::from(view).cached(gpui::StyleRefinement::default().flex().flex_col().flex_1().min_h_0().min_w_0())
 }
 
-/// Which tab is active after removing tab `removed`: tabs after it shift left; removing the active
-/// tab selects the one before it (or the new first tab).
-fn active_after_removal(active: usize, removed: usize) -> usize {
-    if active > removed { active - 1 } else if active == removed { removed.saturating_sub(1) } else { active }
-}
-
-#[cfg(test)]
-mod terminal_tab_tests {
-    use super::active_after_removal;
-
-    #[test]
-    fn active_tab_index_after_closing_a_tab() {
-        assert_eq!(active_after_removal(3, 1), 2, "a tab before the active one: shift left");
-        assert_eq!(active_after_removal(1, 3), 1, "a tab after it: unchanged");
-        assert_eq!(active_after_removal(2, 2), 1, "the active middle tab: the one before it");
-        assert_eq!(active_after_removal(0, 0), 0, "the active first tab: the new first tab");
-        assert_eq!(active_after_removal(4, 4), 3, "the active last tab: the new last tab");
-    }
-}
 
 /// Discarded untracked files go to the Trash (spec: never deleted outright). Uses the system's
 /// file manager call rather than scripting Finder, which would ask for automation permission and

@@ -648,7 +648,7 @@ impl Render for DiffView {
         let diff = match &self.content {
             DiffContent::Diff(diff) => diff.clone(),
             DiffContent::Empty => {
-                return root.child(message(&theme, "No file selected", Some("Select a changed file in Source Control to see its diff.")));
+                return root.child(message(&theme, "No editor open", Some("Open a file from the Explorer, or a change from Source Control to see its diff.")));
             }
             DiffContent::Loading => return root,
             DiffContent::Binary => return root.child(message(&theme, "Binary file", None)),
@@ -1089,7 +1089,7 @@ fn message(theme: &Theme, title: &str, detail: Option<&str>) -> impl IntoElement
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{AppContext as _, TestAppContext, VisualTestContext};
+    use gpui::{TestAppContext, VisualTestContext};
 
     /// A diff view in a test window, focused, showing `old` → `new`.
     fn diff_window(cx: &mut TestAppContext, old: &str, new: &str) -> (gpui::Entity<DiffView>, VisualTestContext) {
@@ -1181,7 +1181,7 @@ mod tests {
 
         // A sideways swipe scrolls too, clamped to the line length.
         view.update_in(&mut cx, |v, window, cx| {
-            let event = gpui::ScrollWheelEvent {
+            let event = gpui::ScrollEvent {
                 delta: gpui::ScrollDelta::Pixels(gpui::point(px(-120.), px(0.))),
                 ..Default::default()
             };

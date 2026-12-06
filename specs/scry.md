@@ -167,7 +167,9 @@ Each part of the mockup maps to the VS Code element it should feel like:
   - List / tree view toggle; filter field at the bottom (a full text input: cursor, selection,
     ⌥/⌘ word and line movement, copy/cut/paste, input-method composition)
 - **Diff view = VS Code's diff editor**:
-  - Side-by-side: two panes with line numbers, synced scrolling, filler rows for alignment
+  - Side-by-side: two panes with line numbers, synced scrolling, filler rows for alignment, and
+    curved ribbons in the gap between the panes joining each change block's lines on the left to
+    its lines on the right (green added, red removed, amber changed)
   - Inline: removed lines above added lines
   - Long lines scroll sideways (trackpad swipe or Shift+wheel), both sides together; the vim cursor
     stays in view

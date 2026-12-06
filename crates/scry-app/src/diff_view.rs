@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use gpui::{
     AnyElement, ClipboardItem, Context, FocusHandle, HighlightStyle, IntoElement, KeyDownEvent, Keystroke, Render,
-    Rgba, ScrollStrategy, SharedString, StyledText, UniformListScrollHandle, Window, div, prelude::*, px, relative,
-    uniform_list,
+    Rgba, ScrollStrategy, SharedString, StyledText, UniformListScrollHandle, Window, canvas, div, prelude::*, px,
+    relative, uniform_list,
 };
 use scry_core::vim::{Buffer, Command, Cursor, Effect, Key, Vim};
 use scry_core::{DisplayRow, FOLD_CONTEXT, FileDiff, LineSpans, Row, RowKind, Token, fold_unchanged};
@@ -25,6 +25,8 @@ const ROW_HEIGHT: f32 = 19.0;
 const CODE_SIZE: f32 = 12.0;
 const TAB_WIDTH: usize = 4;
 const RULER_WIDTH: f32 = 10.0;
+/// The gap between the two sides of a side-by-side diff, where the ribbons are drawn.
+const RIBBON_WIDTH: f32 = 26.0;
 
 /// A computed diff plus syntax highlighting for each side (when the language is supported).
 pub struct DiffData {
@@ -67,8 +69,18 @@ pub enum Side {
     New,
 }
 
+/// One change block's connector between the sides: from its start row, `left` rows have an old
+/// line and `right` rows have a new line (the rest are fillers keeping the sides aligned).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Ribbon {
+    start: usize,
+    left: usize,
+    right: usize,
+}
+
 pub struct DiffView {
     content: DiffContent,
+    ribbons: Vec<Ribbon>,
     mode: DiffMode,
     rows: Vec<DisplayRow>,
     /// Display-row indexes where a block of changes starts (targets for ]c / [c).
@@ -123,6 +135,7 @@ impl DiffView {
     pub fn new(cx: &mut Context<Self>) -> Self {
         Self {
             content: DiffContent::Empty,
+            ribbons: Vec::new(),
             mode: DiffMode::SideBySide,
             rows: Vec::new(),
             change_starts: Vec::new(),
@@ -144,7 +157,7 @@ impl DiffView {
     /// Width of the visible code column (one side in side-by-side mode).
     fn code_width(&self) -> f32 {
         let column = match self.mode {
-            DiffMode::SideBySide => (self.list_width - 1.0) / 2.0 - self.gutter_width,
+            DiffMode::SideBySide => (self.list_width - RIBBON_WIDTH) / 2.0 - self.gutter_width,
             DiffMode::Inline => self.list_width - 2.0 * self.gutter_width - 14.0,
         };
         (column - RULER_WIDTH - 4.0).max(40.0)
@@ -404,6 +417,21 @@ impl DiffView {
         self.change_starts = (0..self.rows.len())
             .filter(|&i| is_change(&self.rows[i]) && (i == 0 || !is_change(&self.rows[i - 1])))
             .collect();
+        self.ribbons = self
+            .change_starts
+            .iter()
+            .map(|&start| {
+                let block = self.rows[start..].iter().take_while(|r| is_change(r));
+                let (mut left, mut right) = (0, 0);
+                for row in block {
+                    if let DisplayRow::Line(row) = row {
+                        left += row.old.is_some() as usize;
+                        right += row.new.is_some() as usize;
+                    }
+                }
+                Ribbon { start, left, right }
+            })
+            .collect();
         if let Some(current) = self.current_change {
             self.current_change = (current < self.change_starts.len()).then_some(current);
         }
@@ -662,7 +690,12 @@ impl Render for DiffView {
         let mut list = list;
         list.style().restrict_scroll_to_axis = Some(true);
 
-        root.child(list).child(self.render_ruler(&theme))
+        let root = root.child(list).child(self.render_ruler(&theme));
+        if self.mode == DiffMode::SideBySide {
+            root.child(self.render_ribbons(&theme))
+        } else {
+            root
+        }
     }
 }
 
@@ -743,7 +776,8 @@ impl DiffView {
                     .h(px(ROW_HEIGHT))
                     .w_full()
                     .child(half(theme, gutter, side(diff, row, Side::Old), row.kind, Side::Old, old_decor))
-                    .child(div().w(px(1.)).h_full().bg(theme.card_border))
+                    // The gap between the sides; the ribbons are painted over it (see `render_ribbons`).
+                    .child(div().flex_none().w(px(RIBBON_WIDTH)).h_full().border_l_1().border_r_1().border_color(theme.card_border))
                     .child(half(theme, gutter, side(diff, row, Side::New), row.kind, Side::New, new_decor))
                     .into_any_element()
             }
@@ -766,6 +800,56 @@ impl DiffView {
                 }
             }))
             .into_any_element()
+    }
+
+    /// Curved connectors between the sides, one per change block (green: added, red: removed,
+    /// amber: changed), joining the block's lines on the left to its lines on the right. Painted
+    /// over the gap column and moved with the list's scroll position.
+    fn render_ribbons(&self, theme: &Theme) -> impl IntoElement {
+        let ribbons = self.ribbons.clone();
+        let scroll = self.scroll.clone();
+        let colors = (theme.git_added, theme.git_deleted, theme.git_modified);
+        canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                let offset = f32::from(scroll.0.borrow().base_handle.offset().y);
+                let top = f32::from(bounds.top());
+                let bottom = f32::from(bounds.bottom());
+                let (x0, x1) = (bounds.left() + px(1.), bounds.right() - px(1.));
+                let mid = bounds.left() + bounds.size.width / 2.;
+                window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                    for ribbon in &ribbons {
+                        let y0 = top + offset + ribbon.start as f32 * ROW_HEIGHT;
+                        let y_left = y0 + ribbon.left as f32 * ROW_HEIGHT;
+                        let y_right = y0 + ribbon.right as f32 * ROW_HEIGHT;
+                        if y_left.max(y_right) < top || y0 > bottom {
+                            continue; // off screen
+                        }
+                        let color = match (ribbon.left, ribbon.right) {
+                            (0, _) => colors.0,
+                            (_, 0) => colors.1,
+                            _ => colors.2,
+                        };
+                        let mut path = gpui::PathBuilder::fill();
+                        path.move_to(gpui::point(x0, px(y0)));
+                        path.line_to(gpui::point(x1, px(y0)));
+                        path.line_to(gpui::point(x1, px(y_right)));
+                        // An S-curve back from the right side's end to the left side's end.
+                        path.cubic_bezier_to(gpui::point(x0, px(y_left)), gpui::point(mid, px(y_right)), gpui::point(mid, px(y_left)));
+                        path.close();
+                        if let Ok(path) = path.build() {
+                            window.paint_path(path, gpui::Hsla::from(color).opacity(0.35));
+                        }
+                    }
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left(relative(0.5))
+        .ml(px(-RIBBON_WIDTH / 2.))
+        .w(px(RIBBON_WIDTH))
     }
 
     /// Change markers along the right edge, positioned like the rows they stand for.
@@ -1098,6 +1182,23 @@ mod tests {
             v.on_scroll_wheel(&event, window, cx);
         });
         assert_eq!(view.read_with(&cx, |v, _| v.h_scroll), 120.0);
+    }
+
+    #[gpui::test]
+    fn ribbons_join_each_change_block_across_the_sides(cx: &mut TestAppContext) {
+        // A 2-line → 1-line change, then a pure insertion.
+        let old = "a\nold one\nold two\nb\nc\n";
+        let new = "a\nnew\nb\nadded\nc\n";
+        let (view, mut cx) = diff_window(cx, old, new);
+        let ribbons = view.read_with(&cx, |v, _| v.ribbons.clone());
+        assert_eq!(
+            ribbons,
+            [Ribbon { start: 1, left: 2, right: 1 }, Ribbon { start: 4, left: 0, right: 1 }],
+            "2 old lines narrowing to 1 new line; an insertion fanning out from a point"
+        );
+        // Inline mode has no ribbons drawn, but the shapes still describe the blocks.
+        view.update(&mut cx, |v, cx| v.set_mode(DiffMode::Inline, cx));
+        assert_eq!(view.read_with(&cx, |v, _| v.mode), DiffMode::Inline);
     }
 
     #[gpui::test]

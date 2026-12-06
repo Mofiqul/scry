@@ -8,7 +8,7 @@ use gpui::{
 use std::sync::Arc;
 
 use futures::StreamExt as _;
-use scry_core::{Change, Editor, FileDiff, FileStatus, Head, RepoWatcher, Repository, Side, Status, WatchEvent};
+use scry_core::{Change, Editor, FileDiff, FileStatus, Head, RepoWatcher, Repository, Side, Status, TabState, WatchEvent};
 
 use crate::diff_view::{DiffContent, DiffData, DiffView, DiffViewEvent};
 use crate::settings::Settings;
@@ -368,6 +368,27 @@ impl Project {
             .ok();
         }));
         cx.notify();
+    }
+
+    /// This tab's layout, for the saved session.
+    pub fn tab_state(&self) -> TabState {
+        TabState {
+            path: self.repository.root().to_path_buf(),
+            inline: self.diff_mode == DiffMode::Inline,
+            show_files: self.show_files,
+            show_agent: self.show_agent,
+            files_width: self.files_width,
+            agent_width: self.agent_width,
+        }
+    }
+
+    /// Restores a saved layout.
+    pub fn apply_tab_state(&mut self, state: &TabState, cx: &mut Context<Self>) {
+        self.show_files = state.show_files;
+        self.show_agent = state.show_agent;
+        self.files_width = state.files_width.clamp(MIN_FILES, MAX_FILES);
+        self.agent_width = state.agent_width.clamp(MIN_AGENT, MAX_AGENT);
+        self.set_diff_mode(if state.inline { DiffMode::Inline } else { DiffMode::SideBySide }, cx);
     }
 
     /// ⌘`: into the agent terminal, or back to the file list if it's already there.

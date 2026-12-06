@@ -6,7 +6,7 @@ use gpui::{
     Context, Entity, FocusHandle, Focusable, IntoElement, PathPromptOptions, PromptLevel, Render, Window,
     div, prelude::*, px,
 };
-use scry_core::Repository;
+use scry_core::{Repository, Session, TabState, WindowState};
 
 use crate::actions::*;
 use crate::project::{DiffMode, Project};
@@ -24,6 +24,11 @@ pub struct Workspace {
     active: usize,
     tab_strip: Entity<TabStrip>,
     focus_handle: FocusHandle,
+    /// Where the session is saved (`None`: don't save, e.g. in tests).
+    session_path: Option<PathBuf>,
+    window_state: Option<WindowState>,
+    last_saved: String,
+    _save_task: Option<gpui::Task<()>>,
 }
 
 impl Workspace {
@@ -40,7 +45,92 @@ impl Workspace {
         // The tab strip redraws whenever the workspace changes (tabs added, closed, activated).
         cx.observe_self(|this, cx| this.tab_strip.update(cx, |_, cx| cx.notify())).detach();
 
-        Self { projects: Vec::new(), active: 0, tab_strip, focus_handle: cx.focus_handle() }
+        // Save the session as it changes (debounced), and once more on quit.
+        cx.observe_self(|this, cx| this.schedule_save(cx)).detach();
+        cx.observe_window_bounds(window, |this, window, cx| {
+            this.window_state = Some(window_state(window));
+            this.schedule_save(cx);
+        })
+        .detach();
+        cx.on_app_quit(|this, cx| {
+            let session = this.snapshot(cx);
+            this.write_session(&session);
+            async {}
+        })
+        .detach();
+
+        Self {
+            projects: Vec::new(),
+            active: 0,
+            tab_strip,
+            focus_handle: cx.focus_handle(),
+            session_path: Session::path(),
+            window_state: Some(window_state(window)),
+            last_saved: String::new(),
+            _save_task: None,
+        }
+    }
+
+    // MARK: Session (spec: open tabs are restored on relaunch)
+
+    /// Reopens the saved tabs (skipping folders that are gone) with their layouts.
+    pub fn restore(&mut self, session: &Session, window: &mut Window, cx: &mut Context<Self>) {
+        let (tabs, active) = session.existing_tabs();
+        for tab in &tabs {
+            self.open_path(&tab.path, window, cx);
+            if let Some(project) = self.projects.last().cloned() {
+                if project.read(cx).repository.root() == tab.path {
+                    project.update(cx, |p, cx| p.apply_tab_state(tab, cx));
+                }
+            }
+        }
+        if active < self.projects.len() {
+            self.activate(active, cx);
+        }
+    }
+
+    fn snapshot(&self, cx: &gpui::App) -> Session {
+        Session {
+            tabs: self.projects.iter().map(|p| p.read(cx).tab_state()).collect::<Vec<TabState>>(),
+            active: self.active,
+            window: self.window_state,
+        }
+    }
+
+    /// Writes the session half a second after the last change (pane drags change it constantly).
+    fn schedule_save(&mut self, cx: &mut Context<Self>) {
+        if self.session_path.is_none() || self.snapshot(cx).to_toml() == self.last_saved {
+            return;
+        }
+        self._save_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
+            this.update(cx, |this, cx| {
+                let session = this.snapshot(cx);
+                this.write_session(&session);
+            })
+            .ok();
+        }));
+    }
+
+    /// Saves right away (window closing / app quitting).
+    pub fn save_now(&mut self, cx: &mut Context<Self>) {
+        let session = self.snapshot(cx);
+        self.write_session(&session);
+    }
+
+    fn write_session(&mut self, session: &Session) {
+        let Some(path) = &self.session_path else { return };
+        let text = session.to_toml();
+        if text != self.last_saved && session.save_to(path).is_ok() {
+            self.last_saved = text;
+        }
+    }
+
+    /// Opens forwarded paths (from a second `scry` invocation) and brings the window forward.
+    pub fn open_forwarded(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
+        self.open_paths(paths, window, cx);
+        window.activate_window();
+        cx.activate(true);
     }
 
     fn active_project(&self) -> Option<&Entity<Project>> {
@@ -357,4 +447,18 @@ fn title_button(
         .hover(|s| s.bg(theme.button_hover_bg))
         .child(icon(glyph, 16.).text_color(if on { theme.foreground } else { theme.description }))
         .on_click(on_click)
+}
+
+fn window_state(window: &Window) -> WindowState {
+    let (bounds, maximized) = match window.window_bounds() {
+        gpui::WindowBounds::Windowed(b) => (b, false),
+        gpui::WindowBounds::Maximized(b) | gpui::WindowBounds::Fullscreen(b) => (b, true),
+    };
+    WindowState {
+        x: f32::from(bounds.origin.x),
+        y: f32::from(bounds.origin.y),
+        width: f32::from(bounds.size.width),
+        height: f32::from(bounds.size.height),
+        maximized,
+    }
 }

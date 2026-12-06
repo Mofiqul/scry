@@ -83,8 +83,15 @@ using your preferred editor with a single click.
   - PTY: `portable-pty` (MIT, from WezTerm), since libghostty-vt doesn't spawn processes
   - Our own GPUI terminal element drawing libghostty-vt's render state
   - Known gaps in libghostty-vt today: Kitty graphics and OSC 52 clipboard; not needed for v1
-- CLI: `clap`; `scry <path>...` opens tabs. Single instance: a second `scry` sends its paths over a
-  Unix socket (`~/.config/scry/scry.sock`) to the running app, which opens or focuses the tabs
+- CLI: `scry <path>...` opens tabs; `scry --new-instance` skips the hand-off (development).
+  Single instance: a second `scry` sends its paths over a Unix socket (`~/.config/scry/scry.sock`,
+  or a short name in the temp folder when that path is too long for a socket) to the running app,
+  which opens or focuses the tabs and comes to the front, then exits. A socket left by a crash is
+  replaced
+- Session: `~/.config/scry/session.toml` keeps the open tabs, the active tab, each tab's layout
+  (pane widths, which panes are shown, diff mode) and the window position. Saved half a second
+  after changes and when the window closes; written atomically. On launch the saved tabs reopen
+  (folders that are gone are skipped), then any paths from the command line are added
 - Config and session: TOML (`serde` + `toml`) in `~/.config/scry/` (`config.toml`, `session.toml`)
   - `config.toml` keys: `editor` (preset: code, cursor, zed, subl, idea, nvim, vim, hx, nano, open,
     or a template with `{file}` `{line}` `{column}`), `vim_mode`, `agent_command`. Unknown keys and

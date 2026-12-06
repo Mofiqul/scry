@@ -7,7 +7,9 @@ pub mod editor;
 pub mod filter;
 pub mod git;
 pub mod highlight;
+pub mod ipc;
 pub mod repository;
+pub mod session;
 pub mod status;
 pub mod vim;
 pub mod watcher;
@@ -19,5 +21,6 @@ pub use diff::{DisplayRow, FOLD_CONTEXT, FileDiff, Hunk, Row, RowKind, fold_unch
 pub use git::GitError;
 pub use highlight::{LineSpans, Token};
 pub use repository::{Head, Repository};
+pub use session::{Session, TabState, WindowState};
 pub use status::{BranchInfo, Change, Counts, FileStatus, Group, Status};
 pub use watcher::{RepoWatcher, WatchEvent};

@@ -9,16 +9,22 @@ use std::path::PathBuf;
 
 use futures::StreamExt as _;
 use ghostty_vt::key::{self, Action, Mods};
+use ghostty_vt::mouse;
 use ghostty_vt::render::{CellIterator, RenderState, RowIterator};
-use ghostty_vt::screen::CellWide;
+use ghostty_vt::screen::{CellWide, Screen};
+use ghostty_vt::selection::{FormatOptions, SelectLineOptions, SelectWordOptions, Selection};
 use ghostty_vt::style::{Palette, RgbColor, Underline};
-use ghostty_vt::terminal::{Event, Mode, ScrollViewport};
+use ghostty_vt::terminal::{Event, Mode, Point, PointCoordinate, ScrollViewport};
 use ghostty_vt::{Terminal, TerminalOptions};
 use gpui::{
-    Context, FocusHandle, FontStyle, FontWeight, HighlightStyle, Hsla, IntoElement, KeyDownEvent, Render, ScrollWheelEvent, SharedString, StrikethroughStyle, StyledText, Task, UnderlineStyle, Window,
+    Context, EventEmitter, FocusHandle, FontStyle, FontWeight, HighlightStyle, Hsla, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render, ScrollWheelEvent, SharedString, StrikethroughStyle, StyledText, Task, UnderlineStyle, Window,
     canvas, div, font, prelude::*, px,
 };
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+
+use std::cell::Cell;
+use std::rc::Rc;
 
 use crate::theme::{MONO_FONT, Theme};
 
@@ -41,9 +47,32 @@ impl Drop for Session {
     }
 }
 
+/// Something the project should react to.
+pub enum TerminalEvent {
+    /// A one-off command terminal (e.g. nvim opened as the editor) finished.
+    Exited,
+}
+
+impl EventEmitter<TerminalEvent> for TerminalView {}
+
 pub struct TerminalView {
     root: PathBuf,
+    /// Run when the shell starts: the agent (then a normal shell), or a one-off command.
     agent_command: Option<String>,
+    /// One-off command terminals close when the command exits instead of offering a restart.
+    close_on_exit: bool,
+    /// Take keyboard focus the first time it's drawn (editor terminals).
+    focus_on_start: bool,
+    /// Short name for the panel's session strip (e.g. the file being edited).
+    pub label: Option<String>,
+    /// Top-left of the text area in window coordinates (from the last layout), for mouse events.
+    content_origin: Rc<Cell<gpui::Point<Pixels>>>,
+    mouse_encoder: mouse::Encoder,
+    mouse_event: mouse::Event,
+    /// Where a selection drag started (viewport cell).
+    select_anchor: Option<(u16, u16)>,
+    /// A mouse button is held while the program tracks the mouse.
+    mouse_held: bool,
     session: Option<Session>,
     error: Option<String>,
     /// Window title set by the running program (OSC 0/2), shown in the panel header.
@@ -63,9 +92,35 @@ pub struct TerminalView {
 
 impl TerminalView {
     pub fn new(root: PathBuf, agent_command: Option<String>, cx: &mut Context<Self>) -> Self {
-        let mut view = Self {
+        let mut view = Self::new_idle(root, cx);
+        view.agent_command = agent_command;
+        view.start(true, cx);
+        view
+    }
+
+    /// A terminal that runs one command (like a terminal editor) and closes when it exits.
+    pub fn new_command(root: PathBuf, command: String, label: String, cx: &mut Context<Self>) -> Self {
+        let mut view = Self::new_idle(root, cx);
+        view.agent_command = Some(command);
+        view.close_on_exit = true;
+        view.focus_on_start = true;
+        view.label = Some(label);
+        view.start(true, cx);
+        view
+    }
+
+    fn new_idle(root: PathBuf, cx: &mut Context<Self>) -> Self {
+        Self {
             root,
-            agent_command,
+            agent_command: None,
+            close_on_exit: false,
+            focus_on_start: false,
+            label: None,
+            content_origin: Rc::new(Cell::new(gpui::Point::default())),
+            mouse_encoder: mouse::Encoder::new().expect("libghostty mouse encoder"),
+            mouse_event: mouse::Event::new().expect("libghostty mouse event"),
+            select_anchor: None,
+            mouse_held: false,
             session: None,
             error: None,
             title: None,
@@ -80,9 +135,7 @@ impl TerminalView {
             palette_dark: None,
             scroll_remainder: 0.0,
             _reader: None,
-        };
-        view.start(true, cx);
-        view
+        }
     }
 
     pub fn focus(&self, window: &mut Window) {
@@ -100,7 +153,7 @@ impl TerminalView {
         self.title = None;
         self.palette_dark = None;
         let agent = if run_agent { self.agent_command.clone().filter(|c| !c.trim().is_empty()) } else { None };
-        match spawn(&self.root, self.size, agent.as_deref()) {
+        match spawn(&self.root, self.size, agent.as_deref(), !self.close_on_exit) {
             Ok((session, mut output)) => {
                 self.session = Some(session);
                 self.error = None;
@@ -153,15 +206,20 @@ impl TerminalView {
         }
         if exited && !session.exited {
             session.exited = true;
-            session.terminal.vt_write(b"\r\n\x1b[2m[Process exited. Press Enter to restart.]\x1b[0m\r\n");
+            if self.close_on_exit {
+                cx.emit(TerminalEvent::Exited);
+            } else {
+                session.terminal.vt_write(b"\r\n\x1b[2m[Process exited. Press Enter to restart.]\x1b[0m\r\n");
+            }
         }
         cx.notify();
     }
 
     fn write(&mut self, bytes: &[u8]) {
         if let Some(session) = &mut self.session {
-            // Typing brings the view back to the live screen.
+            // Typing brings the view back to the live screen and drops any selection.
             session.terminal.scroll_viewport(ScrollViewport::Bottom);
+            let _ = session.terminal.set_selection(None);
             let _ = session.writer.write_all(bytes);
         }
     }
@@ -188,12 +246,30 @@ impl TerminalView {
             return;
         }
         if mods.platform {
-            // ⌘V pastes; other ⌘ shortcuts belong to the app (⌘W, ⌘`, ⌘1…).
-            if keystroke.key == "v" {
-                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                    self.paste(&text);
+            // ⌘V pastes, ⌘C copies the selection; other ⌘ shortcuts belong to the app.
+            match keystroke.key.as_str() {
+                "v" => {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        self.paste(&text);
+                    }
+                    cx.stop_propagation();
                 }
-                cx.stop_propagation();
+                "c" => {
+                    if let Some(text) = self.selected_text() {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                        cx.stop_propagation();
+                    }
+                }
+                "a" => {
+                    if let Some(session) = &self.session {
+                        if let Ok(Some(all)) = session.terminal.select_all() {
+                            let _ = session.terminal.set_selection(Some(&all));
+                        }
+                    }
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+                _ => {}
             }
             return;
         }
@@ -256,16 +332,159 @@ impl TerminalView {
     }
 
     fn on_scroll(&mut self, event: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(session) = &mut self.session else { return };
+        let Some(session) = &self.session else { return };
         let delta = f32::from(event.delta.pixel_delta(px(LINE_HEIGHT)).y);
         self.scroll_remainder += delta / LINE_HEIGHT;
         let lines = self.scroll_remainder.trunc();
-        if lines != 0.0 {
-            self.scroll_remainder -= lines;
+        if lines == 0.0 {
+            return;
+        }
+        self.scroll_remainder -= lines;
+        let up = lines > 0.0;
+        let count = lines.abs() as usize;
+        let tracking = session.terminal.is_mouse_tracking().unwrap_or(false) && !event.modifiers.shift;
+        let alternate = session.terminal.active_screen().ok() == Some(Screen::Alternate);
+        if tracking {
+            // The program handles the wheel (buttons 4 and 5).
+            let button = if up { mouse::Button::Four } else { mouse::Button::Five };
+            for _ in 0..count {
+                self.send_mouse(mouse::Action::Press, Some(button), event.position, &event.modifiers);
+            }
+        } else if alternate && session.terminal.mode(Mode::ALT_SCROLL).unwrap_or(true) {
+            // Full-screen programs without mouse support (less, man…): arrow keys, like xterm.
+            let application = session.terminal.mode(Mode::DECCKM).unwrap_or(false);
+            let key: &[u8] = match (up, application) {
+                (true, false) => b"\x1b[A",
+                (false, false) => b"\x1b[B",
+                (true, true) => b"\x1bOA",
+                (false, true) => b"\x1bOB",
+            };
+            let bytes = key.repeat(count);
+            if let Some(session) = &mut self.session {
+                let _ = session.writer.write_all(&bytes);
+            }
+        } else if let Some(session) = &mut self.session {
             // Wheel down (negative delta) moves toward the live screen.
             session.terminal.scroll_viewport(ScrollViewport::Delta(-(lines as isize)));
+        }
+        cx.notify();
+    }
+
+    // MARK: Mouse: selection, or passed to programs that track the mouse
+
+    /// The viewport cell under a window position.
+    fn cell_at(&self, position: gpui::Point<Pixels>) -> (u16, u16) {
+        let origin = self.content_origin.get();
+        let width = self.cell_width.unwrap_or(7.2);
+        let x = (f32::from(position.x - origin.x) / width).floor().max(0.0) as u16;
+        let y = (f32::from(position.y - origin.y) / LINE_HEIGHT).floor().max(0.0) as u16;
+        (x.min(self.size.0.saturating_sub(1)), y.min(self.size.1.saturating_sub(1)))
+    }
+
+    fn tracking_mouse(&self, modifiers: &gpui::Modifiers) -> bool {
+        // Shift forces Scry's own selection, like in most terminals.
+        !modifiers.shift && self.session.as_ref().is_some_and(|s| s.terminal.is_mouse_tracking().unwrap_or(false))
+    }
+
+    fn send_mouse(&mut self, action: mouse::Action, button: Option<mouse::Button>, position: gpui::Point<Pixels>, modifiers: &gpui::Modifiers) {
+        let Some(session) = &mut self.session else { return };
+        let width = self.cell_width.unwrap_or(7.2);
+        let origin = self.content_origin.get();
+        self.mouse_encoder.set_options_from_terminal(&session.terminal);
+        self.mouse_encoder
+            .set_size(mouse::EncoderSize {
+                screen_width: (self.size.0 as f32 * width) as u32,
+                screen_height: (self.size.1 as f32 * LINE_HEIGHT) as u32,
+                cell_width: width.round().max(1.0) as u32,
+                cell_height: LINE_HEIGHT as u32,
+                padding_top: 0,
+                padding_bottom: 0,
+                padding_right: 0,
+                padding_left: 0,
+            })
+            .set_any_button_pressed(self.mouse_held);
+        let mut mods = Mods::empty();
+        if modifiers.shift {
+            mods |= Mods::SHIFT;
+        }
+        if modifiers.control {
+            mods |= Mods::CTRL;
+        }
+        if modifiers.alt {
+            mods |= Mods::ALT;
+        }
+        self.mouse_event.set_action(action).set_button(button).set_mods(mods).set_position(mouse::Position {
+            x: f32::from(position.x - origin.x),
+            y: f32::from(position.y - origin.y),
+        });
+        let mut bytes = Vec::new();
+        if self.mouse_encoder.encode_to_vec(&self.mouse_event, &mut bytes).is_ok() && !bytes.is_empty() {
+            let _ = session.writer.write_all(&bytes);
+        }
+    }
+
+    fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus);
+        if self.tracking_mouse(&event.modifiers) {
+            self.mouse_held = true;
+            self.send_mouse(mouse::Action::Press, Some(mouse::Button::Left), event.position, &event.modifiers);
+            return;
+        }
+        let cell = self.cell_at(event.position);
+        let Some(session) = &self.session else { return };
+        let Ok(grid) = session.terminal.grid_ref(viewport(cell)) else { return };
+        match event.click_count {
+            2 => {
+                if let Ok(Some(word)) = session.terminal.select_word(SelectWordOptions::new(grid)) {
+                    let _ = session.terminal.set_selection(Some(&word));
+                }
+                self.select_anchor = None;
+            }
+            n if n >= 3 => {
+                if let Ok(Some(line)) = session.terminal.select_line(SelectLineOptions::new(grid)) {
+                    let _ = session.terminal.set_selection(Some(&line));
+                }
+                self.select_anchor = None;
+            }
+            _ => {
+                let _ = session.terminal.set_selection(None);
+                self.select_anchor = Some(cell);
+            }
+        }
+        cx.notify();
+    }
+
+    fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.mouse_held {
+            self.send_mouse(mouse::Action::Motion, Some(mouse::Button::Left), event.position, &event.modifiers);
+            return;
+        }
+        let (Some(anchor), Some(MouseButton::Left)) = (self.select_anchor, event.pressed_button) else { return };
+        let cell = self.cell_at(event.position);
+        let Some(session) = &self.session else { return };
+        if let (Ok(start), Ok(end)) = (session.terminal.grid_ref(viewport(anchor)), session.terminal.grid_ref(viewport(cell))) {
+            let _ = session.terminal.set_selection(Some(&Selection::new(start, end, event.modifiers.alt)));
             cx.notify();
         }
+    }
+
+    fn on_mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        if self.mouse_held {
+            self.mouse_held = false;
+            self.send_mouse(mouse::Action::Release, Some(mouse::Button::Left), event.position, &event.modifiers);
+        }
+        self.select_anchor = None;
+    }
+
+    /// The selected text, with soft-wrapped lines joined and trailing blanks trimmed.
+    fn selected_text(&self) -> Option<String> {
+        let session = self.session.as_ref()?;
+        let bytes = session
+            .terminal
+            .format_selection_alloc(FormatOptions::new().with_unwrap(true).with_trim(true))
+            .ok()??;
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        (!text.is_empty()).then_some(text)
     }
 
     /// VS Code's terminal colors for the current theme.
@@ -300,6 +519,7 @@ fn spawn(
     root: &PathBuf,
     (cols, rows): (u16, u16),
     agent: Option<&str>,
+    keep_shell: bool,
 ) -> Result<(Session, futures::channel::mpsc::UnboundedReceiver<Vec<u8>>), String> {
     let terminal = Terminal::new(TerminalOptions { cols, rows, ..Default::default() })
         .map_err(|e| format!("couldn't create the terminal: {e:?}"))?;
@@ -312,7 +532,8 @@ fn spawn(
     command.arg("-l");
     if let Some(agent) = agent {
         let quoted_shell = shlex::try_quote(&shell).map(|q| q.into_owned()).unwrap_or_else(|_| shell.clone());
-        command.args(["-i", "-c", &format!("{agent}; exec {quoted_shell} -l")]);
+        let script = if keep_shell { format!("{agent}; exec {quoted_shell} -l") } else { agent.to_string() };
+        command.args(["-i", "-c", &script]);
     }
     command.cwd(root);
     // Ghostty's own terminfo describes exactly what libghostty supports.
@@ -403,6 +624,9 @@ impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx).clone();
         self.apply_palette(&theme);
+        if std::mem::take(&mut self.focus_on_start) {
+            window.focus(&self.focus);
+        }
         let focused = self.focus.is_focused(window);
 
         // Cell width from the font, once.
@@ -421,7 +645,9 @@ impl Render for TerminalView {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_scroll_wheel(cx.listener(Self::on_scroll))
-            .on_click(cx.listener(|this, _, window, _| window.focus(&this.focus)))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .relative()
             .flex()
             .flex_col()
@@ -441,8 +667,10 @@ impl Render for TerminalView {
 
         // Fit the PTY to the panel: measure the available area each frame.
         let entity = cx.entity().downgrade();
+        let origin = self.content_origin.clone();
         let sizer = canvas(
             move |bounds, _window, cx| {
+                origin.set(bounds.origin);
                 let cols = (f32::from(bounds.size.width) / cell_width).floor().max(2.0) as u16;
                 let rows = (f32::from(bounds.size.height) / LINE_HEIGHT).floor().max(1.0) as u16;
                 entity
@@ -529,6 +757,9 @@ impl TerminalView {
                     }
                     if style.strikethrough {
                         highlight.strikethrough = Some(StrikethroughStyle { thickness: px(1.), color: fg });
+                    }
+                    if cell.is_selected().unwrap_or(false) {
+                        highlight.background_color = Some(theme.selection_bg.into());
                     }
                     if highlight != HighlightStyle::default() {
                         runs.push((start..end, highlight));
@@ -636,3 +867,7 @@ mod tests {
     }
 }
 
+
+fn viewport((x, y): (u16, u16)) -> Point {
+    Point::Viewport(PointCoordinate { x, y: y as u32 })
+}

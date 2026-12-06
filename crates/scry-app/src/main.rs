@@ -17,7 +17,7 @@ use gpui::{
     App, Application, Bounds, Focusable, Menu, MenuItem, SystemMenuType, TitlebarOptions, WindowBounds,
     WindowOptions, point, prelude::*, px, size,
 };
-use scry_core::Repository;
+use scry_core::{Repository, Session};
 
 use crate::actions::*;
 use crate::settings::Settings;
@@ -25,14 +25,29 @@ use crate::theme::Theme;
 use crate::workspace::{TITLE_BAR_HEIGHT, Workspace};
 
 fn main() {
-    // `scry <path>...`: each path opens as a tab. With none, use the current folder if it's a repo.
-    let mut paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).filter(|p| p.exists()).collect();
-    if paths.is_empty()
-        && let Ok(cwd) = std::env::current_dir()
-        && Repository::discover(&cwd).is_ok()
-    {
-        paths.push(cwd);
+    // `scry <path>...`: each path opens as a tab. `--new-instance` skips the single-instance
+    // hand-off (useful for development).
+    let mut new_instance = false;
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for arg in std::env::args_os().skip(1) {
+        if arg == "--new-instance" {
+            new_instance = true;
+        } else if let Ok(path) = PathBuf::from(&arg).canonicalize() {
+            paths.push(path);
+        }
     }
+
+    // Single instance: hand the paths to a running Scry and exit.
+    let mut listener = None;
+    if !new_instance && let Some(socket) = scry_core::ipc::socket_path() {
+        match scry_core::ipc::claim(&socket, &paths) {
+            Ok(scry_core::ipc::Instance::Forwarded) => return,
+            Ok(scry_core::ipc::Instance::Primary(l)) => listener = Some(l),
+            Err(_) => {} // can't use the socket: just run as a separate instance
+        }
+    }
+
+    let session = if new_instance { Session::default() } else { Session::load() };
 
     Application::new().with_assets(icons::Assets).run(move |cx: &mut App| {
         cx.set_global(Theme::dark_modern());
@@ -41,11 +56,10 @@ fn main() {
         cx.on_action(|_: &Quit, cx| cx.quit());
         set_menus(cx);
 
-        let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
         let window = cx
             .open_window(
                 WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_bounds: Some(restored_bounds(&session, cx)),
                     titlebar: Some(TitlebarOptions {
                         title: Some("Scry".into()),
                         appears_transparent: true,
@@ -65,7 +79,21 @@ fn main() {
         window
             .update(cx, |workspace, window, cx| {
                 window.focus(&workspace.focus_handle(cx));
+                // Don't lose the last half-second of layout changes to the save debounce.
+                let handle = cx.entity().downgrade();
+                window.on_window_should_close(cx, move |_, cx| {
+                    handle.update(cx, |workspace, cx| workspace.save_now(cx)).ok();
+                    true
+                });
+                // Last session's tabs, then the ones asked for on the command line.
+                workspace.restore(&session, window, cx);
                 workspace.open_paths(&paths, window, cx);
+                if workspace.is_empty()
+                    && let Ok(cwd) = std::env::current_dir()
+                    && Repository::discover(&cwd).is_ok()
+                {
+                    workspace.open_path(&cwd, window, cx);
+                }
                 if let Some(error) = cx.global::<Settings>().error.clone() {
                     let detail = format!("{error}\n\nUsing the default settings.");
                     let _ = window.prompt(gpui::PromptLevel::Warning, "Scry’s config file has a problem", Some(&detail), &["OK"], cx);
@@ -76,6 +104,21 @@ fn main() {
             })
             .ok();
 
+        // Later `scry <path>` invocations: open their paths here.
+        if let Some(listener) = listener {
+            let (tx, mut rx) = futures::channel::mpsc::unbounded::<Vec<PathBuf>>();
+            listener.serve(move |paths| {
+                let _ = tx.unbounded_send(paths);
+            });
+            cx.spawn(async move |cx| {
+                use futures::StreamExt as _;
+                while let Some(paths) = rx.next().await {
+                    let _ = window.update(cx, |workspace, window, cx| workspace.open_forwarded(&paths, window, cx));
+                }
+            })
+            .detach();
+        }
+
         // Single-window app for now: quit when it closes.
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
@@ -85,6 +128,19 @@ fn main() {
         .detach();
         cx.activate(true);
     });
+}
+
+/// The saved window position, if it's still on a connected display; else centred.
+fn restored_bounds(session: &Session, cx: &App) -> WindowBounds {
+    let default = WindowBounds::Windowed(Bounds::centered(None, size(px(1280.), px(800.)), cx));
+    let Some(w) = session.window.filter(|w| w.width >= 720. && w.height >= 420.) else { return default };
+    let bounds = Bounds::new(point(px(w.x), px(w.y)), size(px(w.width), px(w.height)));
+    let on_screen = cx.displays().iter().any(|display| display.bounds().intersects(&bounds));
+    match (on_screen, w.maximized) {
+        (false, _) => default,
+        (true, true) => WindowBounds::Maximized(bounds),
+        (true, false) => WindowBounds::Windowed(bounds),
+    }
 }
 
 fn set_menus(cx: &mut App) {

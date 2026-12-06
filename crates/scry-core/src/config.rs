@@ -9,8 +9,14 @@
 //! code_font = "JetBrains Mono"   # diff and terminal (default: Menlo)
 //! code_font_size = 13        # diff text, 8–32 (default 12)
 //! terminal_font_size = 13    # agent terminal, 8–32 (default 12)
+//!
+//! [lsp.rust]                 # language servers, per language (spec: section 2, LSP)
+//! command = "rust-analyzer"  # a name on PATH, a path, or a command line
+//! args = []
+//! enabled = true
 //! ```
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -21,11 +27,31 @@ pub struct Config {
     /// Editor preset name or command template; `None` means auto-detect.
     pub editor: Option<String>,
     pub vim_mode: bool,
+    /// File tabs wrap long lines at the editor's width.
+    pub soft_wrap: bool,
     pub agent_command: Option<String>,
     pub ui_font: Option<String>,
     pub code_font: Option<String>,
     pub code_font_size: Option<f32>,
     pub terminal_font_size: Option<f32>,
+    /// Language server overrides by language name (`rust`, `typescript`, `python`…).
+    pub lsp: HashMap<String, LspServerConfig>,
+}
+
+/// `[lsp.<language>]`
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LspServerConfig {
+    /// A program name (searched on PATH), a path, or a whole command line.
+    pub command: Option<String>,
+    pub args: Vec<String>,
+    pub enabled: bool,
+}
+
+impl Default for LspServerConfig {
+    fn default() -> Self {
+        Self { command: None, args: Vec::new(), enabled: true }
+    }
 }
 
 /// Font sizes outside this range are rejected (they'd make the panes unusable).
@@ -36,11 +62,13 @@ impl Default for Config {
         Self {
             editor: None,
             vim_mode: true,
+            soft_wrap: true,
             agent_command: None,
             ui_font: None,
             code_font: None,
             code_font_size: None,
             terminal_font_size: None,
+            lsp: HashMap::new(),
         }
     }
 }
@@ -133,6 +161,8 @@ mod tests {
     fn empty_file_gives_defaults() {
         assert_eq!(Config::parse("").unwrap(), Config::default());
         assert!(Config::default().vim_mode);
+        assert!(Config::default().soft_wrap, "wrapping is on by default");
+        assert!(!Config::parse("soft_wrap = false\n").unwrap().soft_wrap);
     }
 
     #[test]
@@ -152,6 +182,14 @@ mod tests {
         assert_eq!(config.terminal_font_size, Some(13.5));
         assert!(Config::parse("code_font_size = 2").unwrap_err().contains("out of range"));
         assert!(Config::parse("terminal_font_size = 99").is_err());
+    }
+
+    #[test]
+    fn reads_language_server_settings() {
+        let config = Config::parse("[lsp.rust]\ncommand = \"/opt/ra\"\nargs = [\"-v\"]\n[lsp.python]\nenabled = false\n").unwrap();
+        assert_eq!(config.lsp["rust"], LspServerConfig { command: Some("/opt/ra".into()), args: vec!["-v".into()], enabled: true });
+        assert!(!config.lsp["python"].enabled);
+        assert!(Config::parse("[lsp.rust]\ncomand = \"x\"").is_err(), "typos are reported");
     }
 
     #[test]

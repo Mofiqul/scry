@@ -104,15 +104,21 @@ using your preferred editor with a single click.
   - Layout: title bar holding the project tabs, then the active tab's three resizable pane cards
     (files | diff | agent) and status bar
   - Diff view: custom GPUI element drawing only visible rows (virtualized list)
-- Git: `git` CLI (`status --porcelain=v2 -z`, `show`, `rev-parse`)
+- Git: `git` CLI (`status --porcelain=v2 -z`, `show`, `rev-parse`). The binary is found once: a
+  git on PATH is used as-is, except Apple's `/usr/bin/git` shim, which is swapped for the Xcode git
+  it points to (`xcrun --find git`): faster per call, and the shim is occasionally killed when many
+  start at once
 - File watching: `notify` + `notify-debouncer-full` (~100 ms, no file-id cache) on the worktree
   and the git directory; gitignored paths filtered with one `git check-ignore --stdin` per batch;
   in the git directory only the index, HEAD, refs and merge/rebase state count
 - Diff: `imara-diff` (line, histogram), `similar` (word-level within changed line pairs)
 - Syntax highlighting: tree-sitter + `tree-sitter-highlight`, whole-file highlighting of both sides
   (computed in the background with the diff), the 2026 themes' token colors. Bundled grammars:
-  Rust, JavaScript/JSX, TypeScript/TSX, Python, Go, JSON, TOML, YAML, Bash, CSS, HTML, C. Other
-  files show uncolored; language injections (e.g. `<script>` in HTML) aren't highlighted yet.
+  Rust, JavaScript/JSX, TypeScript/TSX, Python, Go, JSON, TOML, YAML, Bash, CSS, HTML, C, Markdown
+  (`tree-sitter-md`, the same 0.5 GPUI Kit uses). Other files show uncolored. Markdown injects its
+  inline grammar (emphasis, code spans, links) and highlights fenced code blocks in their language
+  (both injections include child nodes, so the injected parser sees the whole text);
+  other injections (e.g. `<script>` in HTML) aren't highlighted yet.
   tree-sitter 0.26, the same version GPUI Kit's editor uses (tree-sitter links a native library,
   so the app can hold only one version)
 - Terminal: libghostty-vt (Ghostty's terminal core, MIT, stable 1.0 C ABI) via the `ghostty-vt`
@@ -136,7 +142,9 @@ using your preferred editor with a single click.
   - `config.toml` is watched: saving it applies the settings right away ("Reloaded config.toml" in
     the status bar); a broken save keeps the current settings and shows the error
   - `config.toml` keys: `editor` (preset: code, cursor, zed, subl, idea, nvim, vim, hx, nano, open,
-    or a template with `{file}` `{line}` `{column}`), `vim_mode`, `agent_command`, and fonts:
+    or a template with `{file}` `{line}` `{column}`), `vim_mode`, `soft_wrap` (file tabs wrap long
+    lines at the editor's width, like VS Code's `editor.wordWrap`; default `true`, applied to open
+    tabs when the config is saved), `agent_command`, and fonts:
     `ui_font` (sidebar, tabs, status bar; default the system font), `code_font` (diff, terminal,
     vim command line; default Menlo), `code_font_size` and `terminal_font_size` (8–32, default 12;
     diff rows and terminal lines scale with them). Unknown keys, wrong types and out-of-range sizes
@@ -146,8 +154,9 @@ using your preferred editor with a single click.
     then macOS `open`. Commands are split like a shell command but never run through a shell
   - Terminal editors (nvim, vim, hx, nano, …) open in a new tab in the agent panel (titled
     `file:line`), which closes when the editor exits and returns to a neighbouring tab
-- Open in editor: Enter / `o` / double-click in the file list, ⌘E, Enter / `o` in the diff, the
-  breadcrumb button (at the current change), or double-click a diff line (at that line)
+- Open in editor: Enter / `o` / double-click in the file list, ⌘E, Enter / `o` in the diff, or
+  double-click a diff line (at that line). The breadcrumb has no "open in editor" button any
+  more: files open in Scry's own editor tabs (section 2)
 - Packaging: `scripts/bundle.sh` builds `build/Scry.app` (release binary, Info.plist, `.icns` from
   `crates/scry-app/assets/icon/scry-1024.png`, ad-hoc signature; `--install` copies it to
   /Applications). The icon is drawn by `scripts/make-icon.swift`. `scripts/install-cli.sh` links a
@@ -237,7 +246,7 @@ Keys and layout behavior:
 - Tabs: ⌘T / ⌘O open a project in a new tab, ⌘W closes the tab, ⌘1…⌘9 select a tab (⌘9 = last),
   ⌃Tab / ⌃⇧Tab next/previous
 - Panes: ⌘B toggles the file list, ⌥⌘B toggles the agent panel (VS Code's sidebar shortcuts)
-- ⌘` moves focus to the terminal and back to the file list; clicking elsewhere also leaves it.
+- `⌘` moves focus to the terminal and back to the file list; clicking elsewhere also leaves it.
   Esc goes to the terminal (agents use it to interrupt); other ⌘ shortcuts still reach Scry
 - All three panes can be resized by dragging their dividers; sizes are saved per project
 - Narrow windows: the agent panel collapses first, then the file list
@@ -283,22 +292,135 @@ tree-sitter syntax highlighting; LSP support; full vim mode. In detail:
   - The Explorer reveals and selects the active tab's file
   - Until vim mode reaches file tabs (later phase), the status bar shows `Ln, Col` for them
 - **Syntax highlighting**: tree-sitter through gpui-kit for the same languages as the diff view
-  (Rust, JS/JSX, TS/TSX, Python, Go, JSON, TOML, YAML, Bash, CSS, HTML, C), using the theme's token
-  colors (Scry passes its colors to the editor as a highlight theme). The language comes from the
-  same path rules as the diff view; other files open as plain text
+  (Rust, JS/JSX, TS/TSX, Python, Go, JSON, TOML, YAML, Bash, CSS, HTML, C, Markdown), using the
+  theme's token colors (Scry passes its colors to the editor as a highlight theme). The language
+  comes from the same path rules as the diff view; other files open as plain text. Markdown
+  (`.md`, `.markdown`, `.mdx`), like VS Code: headings and their `#` marks bold in the constant
+  blue, list markers in the type orange, code spans and fences' contents colored (fences in their
+  own language), links in the string blue, `*emphasis*` italic, `**strong**` bold. Markdown tabs
+  use Scry's adapter around the kit's highlighter: the kit caps each injection layer at ~20 ms,
+  and Markdown's inline grammar is one layer over the whole file, so long files lost all inline
+  styling; the adapter tries the same 2 ms parse, then reparses fully off the UI thread (150 ms
+  after typing pauses) and swaps the result in. Markdown folds by heading section (to its last
+  non-blank line) and fenced code block (the closing fence stays visible)
+- **Markdown preview** (VS Code's): the editor draws every line at one size (so do VS Code's and
+  GPUI Kit's), so headings get their sizes in a rendered preview, GPUI Kit's Markdown view:
+  headings at VS Code's preview sizes (h1 2×, h2 1.5×, h3 1.25×, h4 1×, h5 0.875×, h6 0.85× of
+  14 px), lists, tables, quotes, inline code and fenced code (syntax colors from the theme),
+  links; 26 px side padding, scrolling on its own. In a Markdown tab, ⌘K V shows the preview to
+  the side (editor | preview, split in half) and ⌘⇧V shows the preview alone in place of the
+  editor; pressing the same keys again goes back to the editor. Like VS Code's editor actions,
+  the right end of the editor tab bar shows buttons for the active tab's file type: Markdown gets
+  two buttons: "Open Preview" (Codicon `preview`, ⌘⇧V: the preview in place of the editor) and
+  "Open Preview to the Side" (Codicon `open-preview`, ⌘K V). Each toggles its mode and is
+  highlighted while it's showing; while the preview is in place, the first shows `go-to-file`
+  and goes back to the editor. The side-by-side split is
+  resizable like VS Code's sash: drag the divider (a 1 px line with a 5 px grab area, the focus
+  color on hover and while dragging; each side keeps at least 15%), double-click it for half and
+  half. The preview follows the buffer
+  as you type (unsaved text too). Handled before vim, so `v` after ⌘K doesn't start Visual mode.
+  The editor area has one tab group, so the side preview lives inside the file's tab. Scroll
+  sync (editor → preview, like VS Code's `markdown.preview.scrollPreviewWithEditor`): the preview
+  is a list of the document's top-level blocks (headings, paragraphs, lists, code blocks, quotes,
+  tables…, split with tree-sitter-md), each rendered by the kit's Markdown view and knowing its
+  source lines; as the editor scrolls, the block holding the editor's top line goes to the top of
+  the preview, offset by how far into the block that line is. Link reference definitions are
+  given to every block so reference links still resolve. Scrolling the preview scrolls the
+  editor back the same way (VS Code's `markdown.preview.scrollEditorWithPreview`): the preview's
+  top block and how far into it give the editor's top line. Each frame compares both sides'
+  positions with the last frame and the one that moved leads, so wheel, trackpad, dragging the
+  preview's scrollbar (GPUI Kit's, on the right) and keyboard scrolling all count; the follower's
+  own movement, and the preview re-laying out after an edit, aren't echoed back. Editor
+  positions are file lines, converted through the editor's display map, so folded sections and
+  wrapped lines line up
+- **Git gutter** (VS Code's quick diff): file tabs compare the buffer, as typed, with the file's
+  version in the index (`git show :<path>`) and mark the changes in a thin strip beside the line
+  numbers: added lines green (#2ea043), modified lines blue (#0078d4 dark / #005fb8 light), and a
+  red (#f85149) marker between lines where lines were deleted; the same colors mark the
+  scrollbar's left lane. A hunk with both old and new lines counts as modified. Untracked files
+  and files outside the repository show no marks. The marks update as you type (debounced
+  ~100 ms) and the index version is re-read after each repository refresh (staging, commits,
+  checkouts) and on save
 - **Vim mode in file tabs** (when `vim_mode` is on), Scry's own engine driving the editor:
-  - Modes: Normal (block cursor), Insert, Visual, Visual Line; Esc returns to Normal
-  - Everything the diff view supports (motions, counts, search, marks) plus editing: `i a I A o O`,
-    `x X`, `d c y` with motions and text objects (`iw aw i" a( …`), `dd cc yy`, `D C`, `p P`,
-    `r`, `J`, `>> <<`, `u` / `⌃r`, `.` repeat, registers (`"a`, system clipboard `"+`)
-  - Ex commands: `:w`, `:q`, `:wq`, `:x`, `:e <file>`, `:N` (line), `:s/a/b/g` on a line or range
+  - Modes: Normal (block cursor: the character under it is selected), Insert, Visual, Visual
+    Line; Esc (also `⌃[`, `⌃c`) returns to Normal and steps back onto the last typed character
+  - Everything the diff view supports (motions, counts, search) plus `f t F T ; , %` and editing:
+    `i a I A o O s S`, `x X`, `d c y > <` with motions, counts and text objects (`iw aw`, quotes
+    `i" a" i' a'`, brackets `i( a( ib i[ i{ iB i<`), `dd cc yy >> <<`, `D C Y`, `p P` (charwise or
+    linewise), `r`, `J`, `~`, Visual `d x c y > < J ~ u U p`, `u` / `⌃r` (the editor's own undo
+    history; every vim command is one undo step), `.` repeat (including what was typed in Insert
+    mode)
+  - Registers: unnamed, `"a`–`"z` (`"A` appends), `"+`/`"*` the system clipboard. Yanks also go to
+    the system clipboard (like copying in VS Code); deletes don't
+  - `>`/`<` indent by 4 spaces; `cw` changes to the word's end; `dw` stops at the line's end
+  - Ex commands: `:w`, `:q` (closes the tab, asking about unsaved changes), `:wq` / `:x`, `:e <file>`
+    (opens it in a tab), `:e` (reloads), `:N` (line), `:tabnext` / `:tabprev` (editor tabs),
+    `:[range]s/a/b/[g]` with ranges `%`, `a,b` and `'<,'>` (literal text, not regular expressions)
+  - Keys reach vim before the editor's own bindings (a keystroke interceptor), so Esc and Enter
+    work in every mode; ⌘ shortcuts always go to the app. Outside Insert mode the editor is
+    read-only, so nothing types by accident
   - The status bar shows the mode badge and the pending command
 - **LSP**: language servers started per project and language when a file of that language opens:
   - Diagnostics: squiggles, overview-ruler marks, hover message; error / warning counts in the
     status bar
-  - Completion (as you type and ⌃Space), hover info (mouse or `K` in vim), go to definition
+  - Completion as you type (from the first letter of a word, and after the server's trigger
+    characters like `.`) and with ⌃Space. Like VS Code: items are filtered and ordered for what's
+    typed (exact-case prefix, any-case prefix, then fuzzy matches favouring word starts; the
+    server's own ranking breaks ties), and words from the file are offered after the server's
+    items (files without a language server get word completion only)
+  - The completion list looks like VS Code's suggest widget (Scry draws it; GPUI Kit's menu isn't
+    used): a Codicon kind icon in VS Code's symbol colors, the label in the code font with the
+    typed letters bold in the accent color, the signature dimmed after it, the module / type
+    right-aligned; compact rows, up to 12 visible, the selected row outlined. It opens below the
+    line (above when there's no room), lined up with the word. ↑ ↓ / ⌃n ⌃p move, PageUp / PageDown
+    jump, Enter / Tab insert (with the item's extra edits, e.g. an added `use`, in one undo step),
+    a click inserts, Esc closes (in vim the next Esc leaves Insert mode); moving the cursor out of
+    the word or leaving the editor closes it; it is a fixed 430 px wide (VS Code's default), the
+    description always shows (a long label is cut off first), and the selected row's highlight
+    spans the full width, inset from the rounded border. Beside it, VS Code's details panel
+    shows the selected item's signature / type (code font, syntax colors) and its documentation,
+    drawn like the hover card, up to 440 px wide; it follows the selection and is hidden when the
+    item has neither
+  - The hover card looks like VS Code's (Scry draws it): resting the mouse on a word for a moment,
+    or `K`, shows the server's markdown — code blocks (the path and signature) in the code font
+    with syntax colors, `---` as thin dividers, documentation in the UI font with inline code
+    tinted, links in the link color (web links open in the browser), lists and bold / italic —
+    with any diagnostics on that word first, and rust-analyzer's "Go to A | B" links last (Scry
+    asks for its `hoverActions` extension; a link in this file moves the cursor, others open a tab). It opens above the line (below near the top), at
+    most 600 × 360 px, scrolling when longer. Moving off the word and the card, typing, scrolling,
+    Esc or leaving the editor closes it
+  - Hover info (mouse or `K` in vim), go to definition
     (F12, ⌘-click, `gd` in vim) opening the target in a tab at the right line
-  - Servers found on PATH: rust-analyzer, typescript-language-server, pyright-langserver (or
-    pylsp), gopls, clangd; overridden or turned off per language in `config.toml`
-    (`[lsp.rust] command = "rust-analyzer"`, `enabled = false`). Nothing is ever downloaded; a
-    server that crashes is restarted once, then reported in the status bar
+  - Servers per language: Rust `rust-analyzer`; TypeScript / JavaScript (and TSX / JSX)
+    `typescript-language-server --stdio`; Python `pyright-langserver --stdio`, else `pylsp`; Go
+    `gopls`; C `clangd`. Found in this order:
+    1. `config.toml`: `[lsp.rust] command = "rust-analyzer"`, `args = [...]`, `enabled = false`
+       (any language Scry highlights can be given a server this way)
+    2. PATH (plus `~/.cargo/bin`, `~/go/bin`, Homebrew…, since apps opened from Finder get a
+       short PATH), but only a binary that actually runs its version command (`--version`,
+       `gopls version`), so a rustup proxy without the component is skipped
+    3. The native servers bundled inside installed VS Code / VS Code Insiders / Cursor extensions,
+       newest version first (e.g. rust-analyzer from `rust-lang.rust-analyzer-*/server/`). Whole
+       VS Code extensions can't run in Scry (they need Node.js and VS Code's API); their bundled
+       servers can
+    Nothing is ever downloaded. A server that isn't found, or crashes twice (it's restarted once),
+    is reported in the status bar
+  - Protocol details: one server per project and language, started lazily; full-text document
+    sync (debounced ~150 ms while typing, and sent right away before any request, so completion
+    after `.` sees the `.`), `didSave`, `didClose`; positions negotiated as UTF-32
+    (characters) when the server allows, else UTF-8 / UTF-16, converted either way
+  - Status bar: the active file's server (name, or "starting…" / "indexing…" / the failure) and
+    the project's ⊗ errors ⚠ warnings
+  - Keys: F12 / `gd` go to definition (⌘-click too), ⌃Space completion, `K` hover; definitions in
+    other files (even outside the repo, e.g. the standard library) open in a tab at the target
+  - Code actions (quick fixes, refactors): ⌘. opens the editor's menu of the server's actions for
+    the cursor or selection (with the diagnostics there); picking one applies its edit, or runs its
+    command on the server (which may send edits back with `workspace/applyEdit`)
+  - Neovim's LSP defaults in vim mode: `grn` rename, `gra` code actions (also on a Visual
+    selection), with `gd` and `K` as above
+  - Rename symbol: F2, `grn`, or `:rename [name]` in vim, opens a small box just below the symbol
+    with its name (from `prepareRename` when the server has it); Enter renames, Esc or a click
+    anywhere else cancels
+  - Edits from rename and code actions can span files: files not open yet open in tabs and every
+    change stays unsaved (one undo step per file), so they can be reviewed and saved; the status
+    bar says how many files changed. Creating / renaming / deleting files isn't supported yet

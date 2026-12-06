@@ -1,9 +1,14 @@
 //! Scry: a live Git diff viewer for you and your AI agents (see specs/scry.md).
 
 mod actions;
+mod completion;
 mod diff_view;
 mod editor_area;
 mod file_editor;
+mod hover;
+mod markdown_highlight;
+mod markdown_preview;
+mod lsp;
 mod explorer;
 mod file_list;
 mod icons;

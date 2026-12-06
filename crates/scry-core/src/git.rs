@@ -24,7 +24,7 @@ pub fn run(args: &[&str], dir: &Path) -> Result<String, GitError> {
 
 /// Runs `git <args>` in `dir` and returns raw stdout (for file contents, which may be binary).
 pub fn run_bytes(args: &[&str], dir: &Path) -> Result<Vec<u8>, GitError> {
-    let output = Command::new("git")
+    let output = Command::new(program())
         .args(args)
         .current_dir(dir)
         // Read-only refreshes must not take index.lock and race the user's own git commands.
@@ -53,7 +53,7 @@ pub fn check_ignore(paths: &[String], dir: &Path) -> Result<HashSet<String>, Git
     if paths.is_empty() {
         return Ok(HashSet::new());
     }
-    let mut child = Command::new("git")
+    let mut child = Command::new(program())
         .args(["check-ignore", "-z", "--stdin"])
         .current_dir(dir)
         .env("GIT_OPTIONAL_LOCKS", "0")
@@ -83,6 +83,32 @@ pub fn check_ignore(paths: &[String], dir: &Path) -> Result<HashSet<String>, Git
 }
 
 /// Apps launched from Finder get a minimal PATH; append the usual places git lives.
+/// The git binary to run. On macOS `/usr/bin/git` is Apple's shim, which looks up Xcode's git
+/// through `xcrun` on every call (slower, and occasionally killed when many start at once), so the
+/// real binary is found once. A git earlier on PATH (Homebrew…) is used as-is.
+fn program() -> &'static std::ffi::OsStr {
+    static PROGRAM: std::sync::OnceLock<OsString> = std::sync::OnceLock::new();
+    PROGRAM.get_or_init(|| {
+        let path = search_path();
+        let found = std::env::split_paths(&path).map(|dir| dir.join("git")).find(|p| p.is_file());
+        match found {
+            Some(shim) if cfg!(target_os = "macos") && shim == Path::new("/usr/bin/git") => Command::new("/usr/bin/xcrun")
+                .args(["--find", "git"])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .ok()
+                .filter(|out| out.status.success())
+                .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+                .filter(|real| Path::new(real).is_file())
+                .map(OsString::from)
+                .unwrap_or_else(|| shim.into_os_string()),
+            Some(git) => git.into_os_string(),
+            None => OsString::from("git"),
+        }
+    })
+}
+
 fn search_path() -> OsString {
     let mut path = std::env::var_os("PATH").unwrap_or_default();
     for extra in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {

@@ -15,7 +15,7 @@ use gpui::{
 use scry_core::vim::{Buffer, Command, Cursor, Effect, Key, Vim};
 use scry_core::{DisplayRow, FOLD_CONTEXT, FileDiff, LineSpans, Row, RowKind, Token, fold_unchanged};
 
-use crate::actions::{CloseTab, FocusFileList, FocusOtherPane, NextTab, PreviousTab, ShowInline, ShowSideBySide};
+use crate::actions::{CloseTab, FocusFileList, FocusOtherPane, NextEditorTab, PreviousEditorTab, ShowInline, ShowSideBySide};
 use crate::icons::{self, icon};
 use crate::project::DiffMode;
 use crate::settings::Settings;
@@ -548,6 +548,16 @@ impl DiffView {
             Effect::FocusOtherPane => window.dispatch_action(Box::new(FocusOtherPane), cx),
             Effect::FocusFileList => window.dispatch_action(Box::new(FocusFileList), cx),
             Effect::Message(text) => cx.emit(DiffViewEvent::Message(text, true)),
+            // Editing effects only come from editable engines (file tabs).
+            Effect::Edit { .. }
+            | Effect::Insert { .. }
+            | Effect::Undo(_)
+            | Effect::Redo(_)
+            | Effect::PasteClipboard { .. }
+            | Effect::GoToDefinition
+            | Effect::Hover
+            | Effect::Rename
+            | Effect::CodeActions => {}
         }
         cx.notify();
     }
@@ -568,13 +578,20 @@ impl DiffView {
             Command::Inline => window.dispatch_action(Box::new(ShowInline), cx),
             Command::SideBySide => window.dispatch_action(Box::new(ShowSideBySide), cx),
             Command::Quit => window.dispatch_action(Box::new(CloseTab), cx),
-            Command::NextTab => window.dispatch_action(Box::new(NextTab), cx),
-            Command::PreviousTab => window.dispatch_action(Box::new(PreviousTab), cx),
+            // Editor tabs, like ⌃Tab (and like these commands in file tabs).
+            Command::NextTab => window.dispatch_action(Box::new(NextEditorTab), cx),
+            Command::PreviousTab => window.dispatch_action(Box::new(PreviousEditorTab), cx),
             Command::GoToLine(line) => self.go_to_line(line, cx),
             Command::Edit => {
                 if let Some(line) = self.cursor_new_line() {
                     cx.emit(DiffViewEvent::OpenAt(line));
                 }
+            }
+            Command::Write | Command::WriteQuit | Command::Substitute { .. } => {
+                cx.emit(DiffViewEvent::Message("Diffs are read-only: open the file to edit it".into(), true))
+            }
+            Command::EditFile(_) | Command::Rename(_) => {
+                cx.emit(DiffViewEvent::Message("That works in file tabs: open the file to use it".into(), true))
             }
             Command::Unknown(name) if name.is_empty() => {}
             Command::Unknown(name) => cx.emit(DiffViewEvent::Message(format!("Not a command: {name}"), true)),
@@ -583,7 +600,7 @@ impl DiffView {
 }
 
 /// GPUI keystroke → vim key. Shortcuts with ⌘ are left to the app.
-fn decode(keystroke: &Keystroke) -> Option<Key> {
+pub(crate) fn decode(keystroke: &Keystroke) -> Option<Key> {
     let modifiers = &keystroke.modifiers;
     if modifiers.platform {
         return None;

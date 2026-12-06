@@ -48,6 +48,12 @@ actions!(diff_view, [NextChange, PreviousChange]);
 // Filter field (key context "FileFilter").
 actions!(file_filter, [ClearFilter, AcceptFilter]);
 
+// Rename symbol (spec: section 2, LSP): F2 in the editor, Enter / Esc in the rename box.
+actions!(rename, [RenameSymbol, ConfirmRename, CancelRename]);
+
+// ⌃Space: Scry's completion list (spec: section 2, LSP).
+actions!(completion, [TriggerSuggest]);
+
 // Commit message field (key context "CommitBox").
 actions!(commit_box, [CommitChanges, LeaveCommitBox]);
 
@@ -64,6 +70,13 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-tab", NextEditorTab, None),
         KeyBinding::new("ctrl-shift-tab", PreviousEditorTab, None),
         KeyBinding::new("cmd-s", SaveFile, None),
+        // Language server actions in the editor (GPUI Kit's editor has no keys for them).
+        KeyBinding::new("f12", gpui_kit::component::input::GoToDefinition, Some("Input")),
+        KeyBinding::new("ctrl-space", TriggerSuggest, Some("Input")),
+        KeyBinding::new("cmd-.", gpui_kit::component::input::ToggleCodeActions, Some("Input")),
+        KeyBinding::new("f2", RenameSymbol, Some("Input")),
+        KeyBinding::new("enter", ConfirmRename, Some("RenameBox")),
+        KeyBinding::new("escape", CancelRename, Some("RenameBox")),
         KeyBinding::new("cmd-shift-]", NextTab, None),
         KeyBinding::new("cmd-shift-[", PreviousTab, None),
         KeyBinding::new("cmd-1", ActivateTab1, None),

@@ -9,6 +9,8 @@ name = "scry"
 path = "src/main.rs"
 
 [dependencies]
+# The kit's tree-sitter (0.26), for Markdown folding and edits.
+tree-sitter = "0.26.13"
 scry-core.workspace = true
 gpui.workspace = true
 gpui-kit.workspace = true

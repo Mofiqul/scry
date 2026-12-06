@@ -43,6 +43,41 @@ pub struct Hunk {
     pub new: Range<usize>,
 }
 
+/// A git gutter mark (VS Code's quick diff): what happened to lines of the new text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineChangeKind {
+    Added,
+    /// A hunk with both old and new lines.
+    Modified,
+    /// Lines removed; the mark sits above `lines.start`.
+    Deleted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineChange {
+    pub kind: LineChangeKind,
+    /// 0-based lines of the new text (empty for `Deleted`).
+    pub lines: Range<usize>,
+}
+
+/// The git gutter's marks for `new` compared with `old` (line diff only, no word highlights).
+pub fn line_changes(old: &str, new: &str) -> Vec<LineChange> {
+    let input = InternedInput::new(old, new);
+    let mut diff = Diff::compute(Algorithm::Histogram, &input);
+    diff.postprocess_lines(&input);
+    diff.hunks()
+        .map(|h| {
+            let lines = h.after.start as usize..h.after.end as usize;
+            let kind = match (h.before.is_empty(), h.after.is_empty()) {
+                (true, _) => LineChangeKind::Added,
+                (false, true) => LineChangeKind::Deleted,
+                (false, false) => LineChangeKind::Modified,
+            };
+            LineChange { kind, lines }
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileDiff {
     /// Lines without their line endings.
@@ -241,6 +276,18 @@ fn push_merged(ranges: &mut Vec<Range<usize>>, range: Range<usize>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn git_gutter_marks() {
+        use LineChangeKind::*;
+        let old = "a\nb\nc\nd\n";
+        assert_eq!(line_changes(old, old), vec![]);
+        assert_eq!(line_changes(old, "a\nnew\nb\nc\nd\n"), vec![LineChange { kind: Added, lines: 1..2 }]);
+        assert_eq!(line_changes(old, "a\nB\nc\nd\n"), vec![LineChange { kind: Modified, lines: 1..2 }]);
+        assert_eq!(line_changes(old, "a\nd\n"), vec![LineChange { kind: Deleted, lines: 1..1 }]);
+        assert_eq!(line_changes(old, "a\nb\nc\n"), vec![LineChange { kind: Deleted, lines: 3..3 }], "at the end");
+        assert_eq!(line_changes("", "x\ny"), vec![LineChange { kind: Added, lines: 0..2 }]);
+    }
 
     fn kinds(rows: &[Row]) -> Vec<RowKind> {
         rows.iter().map(|r| r.kind).collect()

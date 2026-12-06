@@ -609,3 +609,8 @@ impl Render for TextInput {
             .child(TextElement { input: cx.entity() })
     }
 }
+
+#[cfg(test)]
+pub fn bind_keys_for_test(vcx: &mut gpui::VisualTestContext) {
+    vcx.update(|_, cx| bind_keys(cx));
+}

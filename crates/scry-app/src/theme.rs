@@ -297,19 +297,11 @@ fn hex(color: Rgba) -> String {
 }
 
 impl Theme {
-    /// Sets this theme as the global and makes GPUI Kit's components (the code editor) follow
-    /// it: light/dark mode, the configured fonts, Scry's colors and token colors.
-    pub fn install(self, cx: &mut App) {
-        use gpui_kit::component::{Theme as KitTheme, ThemeMode};
-        use gpui_kit::component::highlighter::HighlightTheme;
-
-        let fonts = cx.try_global::<crate::settings::Settings>().map(|s| s.fonts.clone()).unwrap_or_default();
-        KitTheme::change(if self.is_dark { ThemeMode::Dark } else { ThemeMode::Light }, None, cx);
-
-        // Editor colors and syntax in the Zed-compatible format the kit reads.
+    /// Editor colors and syntax in the Zed-compatible format GPUI Kit reads.
+    pub(crate) fn kit_highlight(&self) -> serde_json::Value {
         let token = |t: scry_core::Token| serde_json::json!({ "color": hex(self.token_color(t)) });
         use scry_core::Token::*;
-        let highlight = serde_json::json!({
+        serde_json::json!({
             "name": "Scry",
             "appearance": if self.is_dark { "dark" } else { "light" },
             "style": {
@@ -327,11 +319,30 @@ impl Theme {
                     "property": token(Property), "attribute": token(Attribute), "tag": token(Tag),
                     "label": token(Label), "variable": token(Variable), "operator": token(Operator),
                     "punctuation": token(Punctuation), "punctuation.bracket": token(Punctuation),
-                    "punctuation.delimiter": token(Punctuation)
+                    "punctuation.delimiter": token(Punctuation),
+                    // Markdown (tree-sitter-md through the kit).
+                    "title": { "color": hex(self.token_color(Constant)), "font_weight": 700 },
+                    "text.literal": token(String), "text.code.span": token(String),
+                    "link_text": token(Function), "link_uri": token(String),
+                    // Heading `#` marks (and `>`) styled like the heading, as VS Code does.
+                    "punctuation.special": { "color": hex(self.token_color(Constant)), "font_weight": 700 },
+                    "punctuation.list_marker": token(Type),
+                    "emphasis": { "font_style": "italic" }, "emphasis.strong": { "font_weight": 700 }
                 }
             }
-        });
-        let highlight: Option<HighlightTheme> = serde_json::from_value(highlight).ok();
+        })
+    }
+
+    /// Sets this theme as the global and makes GPUI Kit's components (the code editor) follow
+    /// it: light/dark mode, the configured fonts, Scry's colors and token colors.
+    pub fn install(self, cx: &mut App) {
+        use gpui_kit::component::{Theme as KitTheme, ThemeMode};
+        use gpui_kit::component::highlighter::HighlightTheme;
+
+        let fonts = cx.try_global::<crate::settings::Settings>().map(|s| s.fonts.clone()).unwrap_or_default();
+        KitTheme::change(if self.is_dark { ThemeMode::Dark } else { ThemeMode::Light }, None, cx);
+
+        let highlight: Option<HighlightTheme> = serde_json::from_value(self.kit_highlight()).ok();
 
         let kit = KitTheme::global_mut(cx);
         kit.font_family = fonts.ui.clone();
@@ -361,5 +372,19 @@ impl Theme {
         c.primary_hover = h(self.button_hover);
         c.primary_foreground = h(self.button_fg);
         cx.set_global(self);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The kit drops a theme it can't read (and with it every syntax color), so check both.
+    #[test]
+    fn kit_highlight_themes_parse() {
+        for theme in [Theme::dark_2026(), Theme::light_2026()] {
+            let parsed: Result<gpui_kit::component::highlighter::HighlightTheme, _> = serde_json::from_value(theme.kit_highlight());
+            assert!(parsed.is_ok(), "{:?}", parsed.err());
+        }
     }
 }

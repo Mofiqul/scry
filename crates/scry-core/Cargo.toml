@@ -5,9 +5,13 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+futures = "0.3"
 imara-diff = "0.2.0"
+# Same version as GPUI Kit's editor, so its LSP types can be passed straight through.
+lsp-types = "0.97"
 notify-debouncer-full = "0.8.0"
 serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1"
 shlex = "2.0.1"
 similar = "3.2.1"
 toml = "1.2.3"
@@ -21,6 +25,8 @@ tree-sitter-highlight = "0.26"
 tree-sitter-html = "0.23.2"
 tree-sitter-javascript = "0.25.0"
 tree-sitter-json = "0.24.8"
+# Same version as GPUI Kit's editor (one native tree-sitter-md in the app).
+tree-sitter-md = "0.5.1"
 tree-sitter-python = "0.25.0"
 tree-sitter-rust = "0.24.2"
 tree-sitter-toml-ng = "0.7.0"

@@ -21,6 +21,7 @@ gpui-kit = { version = "=0.12.0", default-features = false, features = [
     "tree-sitter", "tree-sitter-rust", "tree-sitter-javascript", "tree-sitter-typescript",
     "tree-sitter-tsx", "tree-sitter-python", "tree-sitter-go", "tree-sitter-toml",
     "tree-sitter-yaml", "tree-sitter-bash", "tree-sitter-css", "tree-sitter-html", "tree-sitter-c",
+    "tree-sitter-markdown", "tree-sitter-markdown-inline",
 ] }
 
 # Debug builds: optimize dependencies (GPUI's layout, text shaping and rendering run every frame and

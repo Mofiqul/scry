@@ -142,7 +142,7 @@ impl Workspace {
         window.refresh();
         // Panes are cached views: make each one redraw with the new fonts and settings.
         for project in self.projects.clone() {
-            project.update(cx, |p, cx| p.settings_changed(cx));
+            project.update(cx, |p, cx| p.settings_changed(window, cx));
         }
         let warning = cx.global::<crate::settings::Settings>().font_warning.clone();
         let (text, is_error) = match (error, warning) {

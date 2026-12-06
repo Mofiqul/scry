@@ -16,6 +16,7 @@ use crate::terminal::{TerminalEvent, TerminalView};
 use crate::editor_area::{TabLook, Tabs, active_after_removal, render_tab};
 use crate::explorer::{Explorer, ExplorerEvent};
 use crate::file_editor::{FileEditor, FileEditorEvent};
+use crate::lsp::{LspEvent, LspManager};
 use crate::file_list::{CommitMode, FileList, FileListEvent, status_color};
 use crate::icons::{self, icon};
 use crate::settings::Fonts;
@@ -111,6 +112,8 @@ pub struct Project {
     pub left_view: LeftView,
     /// Tabs in the middle card.
     pub editor_tabs: Tabs<EditorItem>,
+    /// Language servers for this project's file tabs.
+    pub lsp: Entity<LspManager>,
     /// The window, for work that needs it after a background refresh (reloading open files).
     window: gpui::AnyWindowHandle,
     /// The selected file row, if any.
@@ -154,9 +157,10 @@ impl Project {
             agent_width: 400.0,
             dragging: None,
             file_list: cx.new(FileList::new),
-            explorer: cx.new(|cx| Explorer::new(explorer_repository, cx)),
+            explorer: cx.new(|cx| Explorer::new(explorer_repository.clone(), cx)),
             left_view: LeftView::SourceControl,
             editor_tabs: Tabs::default(),
+            lsp: cx.new(|_| LspManager::new(explorer_repository.root().to_path_buf())),
             window: window.window_handle(),
             selected: None,
             diff_view: cx.new(DiffView::new),
@@ -198,6 +202,17 @@ impl Project {
             FileListEvent::Discard(changes) => this.run_git_action(changes.clone(), |repo, changes| repo.discard(changes, move_to_trash), cx),
             FileListEvent::Commit { message, stage_all, mode } => this.commit(message.clone(), *stage_all, *mode, cx),
             FileListEvent::Notice(text) => this.show_message(text.clone(), false, cx),
+        })
+        .detach();
+        cx.subscribe_in(&project.lsp, window, |this, _, event, window, cx| match event {
+            LspEvent::Diagnostics(uri) => this.apply_diagnostics(uri, cx),
+            LspEvent::StateChanged => cx.notify(),
+            LspEvent::ApplyEdit { edit, encoding, reply } => {
+                let applied = this.apply_workspace_edit(edit, *encoding, window, cx);
+                if let Some((key, id)) = reply {
+                    this.lsp.read(cx).respond(key, id.clone(), applied);
+                }
+            }
         })
         .detach();
         cx.subscribe_in(&project.explorer, window, |this, _, event, window, cx| match event {
@@ -296,12 +311,16 @@ impl Project {
         let root = self.repository.root().to_path_buf();
         let mut created = None;
         let index = self.editor_tabs.open(key, preview, || {
-            let editor = cx.new(|cx| FileEditor::new(&root, path.clone(), window, cx));
+            let lsp = Some(self.lsp.downgrade());
+            let editor = cx.new(|cx| FileEditor::new(&root, path.clone(), lsp, window, cx));
             created = Some(editor.clone());
             EditorItem::File(editor)
         });
         if let Some(editor) = created {
-            self.watch_file_editor(&editor, cx);
+            self.watch_file_editor(&editor, window, cx);
+            // Diagnostics the server already published for this file.
+            let uri = scry_core::lsp::file_uri(editor.read(cx).abs_path());
+            self.apply_diagnostics(&uri, cx);
         }
         self.after_tab_change(cx);
         if let EditorItem::File(editor) = &self.editor_tabs.tabs[index].item {
@@ -315,9 +334,38 @@ impl Project {
         }
     }
 
-    fn watch_file_editor(&mut self, editor: &Entity<FileEditor>, cx: &mut Context<Self>) {
-        cx.subscribe(editor, |this, editor, event, cx| match event {
-            FileEditorEvent::DirtyChanged => cx.notify(),
+    fn watch_file_editor(&mut self, editor: &Entity<FileEditor>, window: &mut Window, cx: &mut Context<Self>) {
+        cx.subscribe_in(editor, window, |this, editor, event, window, cx| match event {
+            FileEditorEvent::DirtyChanged | FileEditorEvent::PreviewChanged => cx.notify(),
+            FileEditorEvent::Message(text, error) => this.show_message(text.clone(), *error, cx),
+            FileEditorEvent::Close => {
+                if let Some(index) = this.tab_of(editor) {
+                    this.close_editor_tab(index, window, cx);
+                }
+            }
+            FileEditorEvent::Cycle(forward) => this.cycle_editor_tabs(*forward, window, cx),
+            // A definition in another file (inside the repo or not, e.g. the standard library).
+            FileEditorEvent::OpenLocation { path, line, character } => {
+                let root = this.repository.root().to_path_buf();
+                let relative = path.strip_prefix(&root).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| path.to_string_lossy().into_owned());
+                this.open_file_tab(relative.clone(), false, None, true, window, cx);
+                if let Some(index) = this.editor_tabs.position(&format!("file:{relative}"))
+                    && let EditorItem::File(editor) = &this.editor_tabs.tabs[index].item
+                {
+                    let (line, character) = (*line, *character);
+                    editor.clone().update(cx, |e, cx| e.go_to(line, character, window, cx));
+                }
+            }
+            FileEditorEvent::OpenFile(path) => {
+                let root = this.repository.root().to_path_buf();
+                let path = std::path::Path::new(path);
+                let relative = path.strip_prefix(&root).unwrap_or(path).to_string_lossy().into_owned();
+                if root.join(&relative).is_file() {
+                    this.open_file_tab(relative, false, None, true, window, cx);
+                } else {
+                    this.show_message(format!("Can't open {relative}"), true, cx);
+                }
+            }
             // Editing keeps a preview tab.
             FileEditorEvent::Edited => {
                 if let Some(index) = this.tab_of(&editor).filter(|&i| this.editor_tabs.tabs[i].preview) {
@@ -413,6 +461,10 @@ impl Project {
     }
 
     fn finish_close(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(EditorItem::File(editor)) = self.editor_tabs.tabs.get(index).map(|t| &t.item) {
+            let abs = editor.read(cx).abs_path().to_path_buf();
+            self.lsp.update(cx, |m, _| m.close(&abs));
+        }
         self.editor_tabs.close(index);
         self.after_tab_change(cx);
         self.focus_editor_area(window, cx);
@@ -851,7 +903,64 @@ impl Project {
 
     /// This tab's layout, for the saved session.
     /// The settings (fonts, vim mode…) changed: redraw every pane.
-    pub fn settings_changed(&mut self, cx: &mut Context<Self>) {
+    /// Edits from rename and code actions: each file opens in a tab (if it isn't already) and
+    /// gets its changes unsaved, as one undo step, for review (spec: section 2, LSP).
+    fn apply_workspace_edit(&mut self, edit: &serde_json::Value, encoding: scry_core::lsp::Encoding, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let (files, skipped) = crate::lsp::edits_by_file(edit);
+        let root = self.repository.root().to_path_buf();
+        let previous = self.editor_tabs.active_tab().map(|t| t.key.clone());
+        let mut changed = 0;
+        for (uri, edits) in &files {
+            let Some(path) = scry_core::lsp::uri_path(uri) else { continue };
+            if !path.is_file() {
+                continue;
+            }
+            let relative = path.strip_prefix(&root).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| path.to_string_lossy().into_owned());
+            self.open_file_tab(relative.clone(), false, None, false, window, cx);
+            if let Some(index) = self.editor_tabs.position(&format!("file:{relative}"))
+                && let EditorItem::File(editor) = &self.editor_tabs.tabs[index].item
+                && editor.clone().update(cx, |e, cx| e.apply_edits(edits, encoding, window, cx))
+            {
+                changed += 1;
+            }
+        }
+        // Back to the tab the change started from.
+        if let Some(index) = previous.and_then(|key| self.editor_tabs.position(&key)) {
+            self.activate_editor_tab(index, window, cx);
+        }
+        let mut message = match changed {
+            0 => "No changes".to_string(),
+            1 => "Changed 1 file (unsaved)".to_string(),
+            n => format!("Changed {n} files (unsaved)"),
+        };
+        if skipped > 0 {
+            message.push_str(&format!("; {skipped} file operations (create / rename / delete) not supported"));
+        }
+        self.show_message(message, skipped > 0, cx);
+        changed > 0 || files.is_empty()
+    }
+
+    /// New diagnostics for a file: into its tab, if open.
+    fn apply_diagnostics(&mut self, uri: &str, cx: &mut Context<Self>) {
+        let diagnostics = self.lsp.read(cx).diagnostics(uri).to_vec();
+        for tab in &self.editor_tabs.tabs {
+            if let EditorItem::File(editor) = &tab.item
+                && scry_core::lsp::file_uri(editor.read(cx).abs_path()) == uri
+            {
+                editor.update(cx, |e, cx| e.set_diagnostics(&diagnostics, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn settings_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Server settings may have changed: restart them (open files reconnect).
+        self.lsp.update(cx, |m, cx| m.restart_all(cx));
+        for tab in &self.editor_tabs.tabs {
+            if let EditorItem::File(editor) = &tab.item {
+                editor.update(cx, |e, cx| e.settings_changed(window, cx));
+            }
+        }
         self.file_list.update(cx, |_, cx| cx.notify());
         self.diff_view.update(cx, |_, cx| cx.notify());
         for terminal in self.terminals.clone() {
@@ -1118,12 +1227,6 @@ impl Project {
             .children(self.breadcrumb_parts(theme, cx))
             .child(div().flex_1())
             .when_some(position, |d, (current, total)| d.child(div().pr_1().child(format!("{current} of {total}"))))
-            .child(
-                div()
-                    .id("open-in-editor")
-                    .child(icon_button(theme, icons::GO_TO_FILE, true))
-                    .on_click(cx.listener(|this, _, _, cx| this.open_selected(cx))),
-            )
             .when(is_diff, |d| {
                 d.child(
                     div()
@@ -1139,7 +1242,9 @@ impl Project {
                 )
             });
         let content = match self.editor_tabs.active_tab().map(|t| &t.item) {
-            Some(EditorItem::File(editor)) => cached(editor.clone()).into_any_element(),
+            // Not cached: the editor's popups (completion, hover, code actions) are placed from the
+            // caret's position in the current frame, which a cached view would reuse stale.
+            Some(EditorItem::File(editor)) => div().flex().flex_col().flex_1().min_h_0().min_w_0().child(editor.clone()).into_any_element(),
             _ => cached(self.diff_view.clone()).into_any_element(),
         };
         card.child(tab_bar).child(breadcrumb).child(content)
@@ -1225,7 +1330,33 @@ impl Project {
             .bg(theme.tab_bar_bg)
             .child(tabs)
             .child(div().flex_1())
+            .children(self.editor_tab_actions(theme, cx))
             .into_any_element()
+    }
+
+    /// Buttons at the right end of the editor tab bar for the active tab's file type (like VS
+    /// Code's editor actions): Markdown gets "Open Preview to the Side" (⌘K V).
+    fn editor_tab_actions(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let Some(EditorItem::File(editor)) = self.editor_tabs.active_tab().map(|t| &t.item) else { return None };
+        if !editor.read(cx).is_markdown() {
+            return None;
+        }
+        use crate::file_editor::Preview;
+        let preview = editor.read(cx).preview();
+        // "Open Preview" (in place; while showing, "go to file" goes back) and "Open Preview to
+        // the Side". Each toggles its mode and is highlighted while showing.
+        let button = |id: &'static str, glyph: &'static str, mode: Preview| {
+            let editor = editor.clone();
+            div()
+                .id(id)
+                .rounded_md()
+                .when(preview == mode, |d| d.bg(theme.button_hover_bg))
+                .child(icon_button(theme, glyph, true))
+                .on_click(move |_, window, cx| editor.update(cx, |e, cx| e.toggle_preview(mode, window, cx)))
+        };
+        let in_place = button("open-preview", if preview == Preview::Only { icons::GO_TO_FILE } else { icons::PREVIEW }, Preview::Only);
+        let side = button("open-preview-to-side", icons::OPEN_PREVIEW, Preview::Side);
+        Some(div().flex().flex_none().items_center().gap_0p5().h_full().px_1().child(in_place).child(side).into_any_element())
     }
 
     /// `› folder › file` after the repo name.
@@ -1395,7 +1526,11 @@ impl Project {
     }
 
     fn render_status_bar(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        let vim = self.diff_view.read(cx).vim_status(cx);
+        // Vim's mode badge and command line come from the active tab.
+        let vim = match self.editor_tabs.active_tab().map(|t| &t.item) {
+            Some(EditorItem::File(editor)) => editor.read(cx).vim_status(cx),
+            _ => self.diff_view.read(cx).vim_status(cx),
+        };
         let command_line = vim.as_ref().and_then(|(_, line)| line.clone());
         let code_font = Fonts::get(cx).code.clone();
         let mut branch = self.head.as_ref().map(|h| h.display_name().to_string()).unwrap_or_else(|| "…".into());
@@ -1467,7 +1602,21 @@ impl Project {
                 Some(EditorItem::File(editor)) => {
                     let editor = editor.read(cx);
                     let cursor = editor.cursor(cx).map(|(line, column)| format!("Ln {line}, Col {column}")).unwrap_or_default();
-                    d.child(editor.path.clone()).child(cursor)
+                    let lsp = self.lsp.read(cx);
+                    let server = editor.language.and_then(|language| lsp.status(language));
+                    let (errors, warnings) = lsp.counts();
+                    d.when(errors + warnings > 0, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .gap_1()
+                                .child(div().text_color(if errors > 0 { theme.git_deleted } else { theme.description }).child(format!("⊗ {errors}")))
+                                .child(div().text_color(if warnings > 0 { theme.git_modified } else { theme.description }).child(format!("⚠ {warnings}"))),
+                        )
+                    })
+                    .child(editor.path.clone())
+                    .child(cursor)
+                    .when_some(server, |d, server| d.child(div().text_color(theme.description).child(server)))
                 }
                 _ => d.child(self.selected.as_ref().map(|c| c.path.clone()).unwrap_or_else(|| "No file".into())),
             })

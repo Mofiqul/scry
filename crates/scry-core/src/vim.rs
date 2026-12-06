@@ -5,8 +5,15 @@
 //! `v V`, `yy`, `]c [c`, `zo zc za zR zM`, `Enter`/`o` (open in editor), `:` commands,
 //! `Ctrl-w h/l/w` (switch side), `Tab` (other pane), `Esc` (file list).
 //! Visual: motions extend the selection, `o` swaps ends, `y` copies, `Esc` leaves.
+//!
+//! With [`Vim::editable`] (file tabs, spec: section 2) it also edits: Insert mode, operators with
+//! motions and text objects, registers, `.` repeat and `:w`-style commands — see `edit.rs`.
 
+use std::collections::HashMap;
 use std::ops::Range;
+
+mod edit;
+pub use edit::{Register, cursor_at, offset};
 
 /// A key press, already decoded from the UI toolkit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +55,8 @@ pub enum Mode {
     Visual { linewise: bool },
     Search { forward: bool },
     Command,
+    /// Typing goes to the editor; only Esc comes back (editable buffers).
+    Insert,
 }
 
 /// `:` commands.
@@ -61,7 +70,29 @@ pub enum Command {
     /// 1-based line number on the new side.
     GoToLine(usize),
     Edit,
+    /// `:w`
+    Write,
+    /// `:wq`, `:x`
+    WriteQuit,
+    /// `:e <file>`
+    EditFile(String),
+    /// `:rename [name]` (language server rename; no name opens the rename box).
+    Rename(Option<String>),
+    /// `:s/from/to/[g]` over `lines` (0-based, inclusive), literal text.
+    Substitute { lines: SubstituteRange, from: String, to: String, global: bool },
     Unknown(String),
+}
+
+/// Which lines `:s` works on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubstituteRange {
+    /// The cursor's line.
+    Current,
+    /// `%`
+    All,
+    /// `a,b` (1-based in the command, stored 1-based) or `'<,'>` (the last visual selection).
+    Lines(usize, usize),
+    Visual,
 }
 
 /// What the view should do after a key.
@@ -85,6 +116,23 @@ pub enum Effect {
     FocusFileList,
     /// Show a message (e.g. "Pattern not found").
     Message(String),
+    /// Replace the bytes in `range` (offsets in the whole text, `\n` between lines) with `text`,
+    /// then put the cursor at byte offset `cursor` of the new text. One undo step.
+    Edit { range: Range<usize>, text: String, cursor: usize },
+    /// Enter Insert mode with the cursor at `cursor` (after applying `edit`, if any).
+    Insert { edit: Option<(Range<usize>, String)>, cursor: usize },
+    Undo(usize),
+    Redo(usize),
+    /// `"+p` / `"+P`: the view reads the clipboard and calls [`Vim::paste_text`].
+    PasteClipboard { before: bool, count: usize },
+    /// `gd`: go to the definition under the cursor (language server).
+    GoToDefinition,
+    /// `K`: show hover information (language server).
+    Hover,
+    /// `grn` (Neovim's default): rename the symbol under the cursor.
+    Rename,
+    /// `gra` (Neovim's default): code actions for the cursor or the visual selection.
+    CodeActions,
 }
 
 #[derive(Debug, Clone)]
@@ -103,6 +151,11 @@ pub struct Vim {
     last_search: Option<(String, bool)>,
     /// Rows per page, kept up to date by the view (for Ctrl-d/u/f/b).
     pub page_rows: usize,
+    /// Last `f t F T` search, for `;` and `,`.
+    last_find: Option<(char, char)>,
+    /// Editing keys on (file tabs); off for the read-only diff view.
+    editable: bool,
+    edit: edit::EditState,
 }
 
 impl Default for Vim {
@@ -117,13 +170,26 @@ impl Default for Vim {
             input: String::new(),
             last_search: None,
             page_rows: 30,
+            last_find: None,
+            editable: false,
+            edit: edit::EditState::default(),
         }
     }
 }
 
 impl Vim {
+    /// An engine that edits (file tabs): Insert mode, operators, registers, `.`.
+    pub fn editable() -> Self {
+        Self { editable: true, ..Self::default() }
+    }
+
+    pub fn is_editable(&self) -> bool {
+        self.editable
+    }
+
     pub fn mode_label(&self) -> &'static str {
         match self.mode {
+            Mode::Insert => "INSERT",
             Mode::Normal => "NORMAL",
             Mode::Visual { linewise: false } => "VISUAL",
             Mode::Visual { linewise: true } => "VISUAL LINE",
@@ -183,6 +249,9 @@ impl Vim {
         match self.mode {
             Mode::Search { forward } => self.handle_input(key, buf, Some(forward)),
             Mode::Command => self.handle_input(key, buf, None),
+            // The view only sends Esc in Insert mode, through `leave_insert`.
+            Mode::Insert => Effect::None,
+            Mode::Normal | Mode::Visual { .. } if self.editable => self.handle_editing(key, buf),
             Mode::Normal | Mode::Visual { .. } => self.handle_normal(key, buf),
         }
     }
@@ -209,7 +278,13 @@ impl Vim {
                         self.last_search = Some((input, forward));
                         self.search_again(buf, true)
                     }
-                    None => Effect::Run(parse_command(&input)),
+                    None => {
+                        let command = parse_command(&input);
+                        if self.editable && let Some(effect) = self.run_edit_command(&command, buf) {
+                            return effect;
+                        }
+                        Effect::Run(command)
+                    }
                 }
             }
             Key::Char(c) => {
@@ -279,6 +354,15 @@ impl Vim {
                 }
                 Effect::Moved
             }
+            Key::Char(';') | Key::Char(',') => match self.last_find {
+                Some((kind, target)) => {
+                    // `,` searches the other way.
+                    let kind = if key == Key::Char(',') { reverse_find(kind) } else { kind };
+                    self.find_char(buf, kind, target, count, true)
+                }
+                None => Effect::None,
+            },
+            Key::Char('%') => self.match_bracket(buf),
             Key::Char('n') => self.repeat_search(buf, count, true),
             Key::Char('N') => self.repeat_search(buf, count, false),
             Key::Char('*') | Key::Char('#') => {
@@ -317,7 +401,7 @@ impl Vim {
             Key::Escape => Effect::FocusFileList,
             Key::Enter | Key::Char('o') => Effect::OpenInEditor,
             Key::Tab => Effect::FocusOtherPane,
-            Key::Char(c @ ('g' | 'z' | ']' | '[' | 'y')) => {
+            Key::Char(c @ ('g' | 'z' | ']' | '[' | 'y' | 'f' | 't' | 'F' | 'T')) => {
                 self.pending = Some(c);
                 self.count = count_given.then_some(count);
                 Effect::None
@@ -334,6 +418,14 @@ impl Vim {
         let count_given = self.count.is_some();
         let count = self.count.take().unwrap_or(1).max(1);
         match (first, key) {
+            ('g', Key::Char('d')) if self.editable => Effect::GoToDefinition,
+            // `gr` waits for a third key: `grn`, `gra` (Neovim's LSP defaults).
+            ('g', Key::Char('r')) if self.editable => {
+                self.pending = Some(GR);
+                Effect::None
+            }
+            (GR, Key::Char('n')) => Effect::Rename,
+            (GR, Key::Char('a')) => Effect::CodeActions,
             ('g', Key::Char('g')) => {
                 let last = buf.line_count() - 1;
                 self.go_to_row(buf, if count_given { (count - 1).min(last) } else { 0 })
@@ -344,6 +436,10 @@ impl Vim {
             ('z', Key::Char('R')) => Effect::OpenAllFolds,
             (']', Key::Char('c')) => Effect::NextChange(count),
             ('[', Key::Char('c')) => Effect::PreviousChange(count),
+            (kind @ ('f' | 't' | 'F' | 'T'), Key::Char(target)) => {
+                self.last_find = Some((kind, target));
+                self.find_char(buf, kind, target, count, false)
+            }
             ('y', Key::Char('y')) => {
                 let last = buf.line_count() - 1;
                 let end = (self.cursor.row + count - 1).min(last);
@@ -510,6 +606,90 @@ impl Vim {
         Cursor { row, col: 0 }
     }
 
+    /// `f t F T` (and `;` `,`): to `target` on the line. `t`/`T` stop just before it; repeating
+    /// one (`again`) skips a target right next to the cursor.
+    fn find_char(&mut self, buf: &impl Buffer, kind: char, target: char, count: usize, again: bool) -> Effect {
+        let line = text(buf, self.cursor.row);
+        let forward = matches!(kind, 'f' | 't');
+        let till = matches!(kind, 't' | 'T');
+        let mut col = self.cursor.col;
+        for i in 0..count {
+            let skip_adjacent = till && (again || i > 0);
+            let found = if forward {
+                let mut from = next_char(line, col);
+                if skip_adjacent {
+                    from = next_char(line, from);
+                }
+                line[from.min(line.len())..].find(target).map(|i| from + i)
+            } else {
+                let mut to = col;
+                if skip_adjacent {
+                    to = prev_char(line, to);
+                }
+                line[..to.min(line.len())].rfind(target)
+            };
+            let Some(at) = found else { return Effect::None };
+            col = match (till, forward) {
+                (false, _) => at,
+                (true, true) => prev_char(line, at),
+                (true, false) => next_char(line, at),
+            };
+        }
+        self.cursor.col = col;
+        self.want_col = self.char_col(buf);
+        Effect::Moved
+    }
+
+    /// `%`: the bracket matching the one under (or after) the cursor on this line.
+    fn match_bracket(&mut self, buf: &impl Buffer) -> Effect {
+        let all = edit::joined(buf);
+        let at = edit::offset(buf, self.cursor);
+        let line_end = at - self.cursor.col.min(text(buf, self.cursor.row).len()) + text(buf, self.cursor.row).len();
+        let Some((start, open)) = all[at..line_end].char_indices().find(|(_, c)| "()[]{}".contains(*c)).map(|(i, c)| (at + i, c))
+        else {
+            return Effect::None;
+        };
+        let (pair, forward) = match open {
+            '(' => (')', true),
+            '[' => (']', true),
+            '{' => ('}', true),
+            ')' => ('(', false),
+            ']' => ('[', false),
+            _ => ('{', false),
+        };
+        let mut depth = 0usize;
+        let mut found = None;
+        let mut visit = |i: usize, c: char| {
+            if c == open {
+                depth += 1;
+            } else if c == pair {
+                depth -= 1;
+                if depth == 0 {
+                    found = Some(i);
+                    return true;
+                }
+            }
+            false
+        };
+        if forward {
+            for (i, c) in all[start..].char_indices() {
+                if visit(start + i, c) {
+                    break;
+                }
+            }
+        } else {
+            for (i, c) in all[..start + open.len_utf8()].char_indices().rev() {
+                if visit(i, c) {
+                    break;
+                }
+            }
+        }
+        let Some(found) = found else { return Effect::None };
+        self.cursor = edit::cursor_at(&all, found);
+        self.want_col = self.char_col(buf);
+        Effect::Moved
+    }
+
     // MARK: Search
 
     fn repeat_search(&mut self, buf: &impl Buffer, count: usize, same_direction: bool) -> Effect {
@@ -573,7 +753,21 @@ pub fn parse_command(input: &str) -> Command {
     if let Ok(line) = input.parse::<usize>() {
         return Command::GoToLine(line.max(1));
     }
+    if let Some(substitute) = parse_substitute(input) {
+        return substitute;
+    }
+    if input == "rename" || input == "Rename" {
+        return Command::Rename(None);
+    }
+    if let Some(name) = input.strip_prefix("rename ").or_else(|| input.strip_prefix("Rename ")) {
+        return Command::Rename(Some(name.trim().to_string()));
+    }
+    if let Some(file) = input.strip_prefix("e ").or_else(|| input.strip_prefix("edit ")) {
+        return Command::EditFile(file.trim().to_string());
+    }
     match input {
+        "w" | "write" => Command::Write,
+        "wq" | "x" | "xit" | "exit" => Command::WriteQuit,
         "inline" | "in" => Command::Inline,
         "split" | "sp" | "vsplit" | "vs" | "sidebyside" | "sbs" => Command::SideBySide,
         "q" | "quit" | "close" | "clo" | "tabclose" | "tabc" => Command::Quit,
@@ -581,6 +775,44 @@ pub fn parse_command(input: &str) -> Command {
         "tabprev" | "tabp" | "tabprevious" | "tabN" | "bprevious" | "bp" => Command::PreviousTab,
         "e" | "edit" | "open" => Command::Edit,
         other => Command::Unknown(other.to_string()),
+    }
+}
+
+/// `[range]s/from/to/[g]`: ranges `%`, `a,b`, `'<,'>`; any delimiter after `s`.
+fn parse_substitute(input: &str) -> Option<Command> {
+    let (lines, rest) = if let Some(rest) = input.strip_prefix('%') {
+        (SubstituteRange::All, rest)
+    } else if let Some(rest) = input.strip_prefix("'<,'>") {
+        (SubstituteRange::Visual, rest)
+    } else {
+        let digits = input.find(|c: char| !(c.is_ascii_digit() || c == ',')).unwrap_or(0);
+        match input[..digits].split_once(',') {
+            Some((a, b)) => (SubstituteRange::Lines(a.parse().ok()?, b.parse().ok()?), &input[digits..]),
+            None if digits > 0 => {
+                let n = input[..digits].parse().ok()?;
+                (SubstituteRange::Lines(n, n), &input[digits..])
+            }
+            None => (SubstituteRange::Current, input),
+        }
+    };
+    let rest = rest.strip_prefix("substitute").or_else(|| rest.strip_prefix('s'))?;
+    let delimiter = rest.chars().next().filter(|c| !c.is_alphanumeric() && !c.is_whitespace())?;
+    let mut parts = rest[delimiter.len_utf8()..].splitn(3, delimiter);
+    let from = parts.next()?.to_string();
+    let to = parts.next().unwrap_or("").to_string();
+    let flags = parts.next().unwrap_or("");
+    (!from.is_empty()).then(|| Command::Substitute { lines, from, to, global: flags.contains('g') })
+}
+
+/// The pending state after `gr` (a character no key sequence uses).
+const GR: char = '\u{1}';
+
+fn reverse_find(kind: char) -> char {
+    match kind {
+        'f' => 'F',
+        'F' => 'f',
+        't' => 'T',
+        _ => 't',
     }
 }
 

@@ -62,6 +62,15 @@ fn blob(root: &Path, spec: &str) -> Side {
     }
 }
 
+/// The file's version in the index (the git gutter's base); `None` when it isn't tracked, isn't
+/// text, or is too large.
+pub fn index_text(root: &Path, path: &str) -> Option<String> {
+    match blob(root, &format!(":{path}")) {
+        Side::Text(text) => Some(text),
+        _ => None,
+    }
+}
+
 fn worktree(root: &Path, path: &str) -> Side {
     let full = root.join(path);
     match std::fs::metadata(&full) {

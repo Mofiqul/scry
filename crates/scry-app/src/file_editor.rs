@@ -3,9 +3,19 @@
 
 use std::path::{Path, PathBuf};
 
-use gpui::{Context, Entity, EventEmitter, Focusable, IntoElement, Render, Styled, Window, div, prelude::*, px};
-use gpui_kit::component::input::{Editor, EditorState, InputEvent, Position};
+use gpui::{
+    ClipboardItem, Context, Entity, EventEmitter, Focusable, IntoElement, KeystrokeEvent, Render, Styled, Subscription,
+    Window, div, prelude::*, px,
+};
+use gpui_kit::component::input::{Editor, EditorState, GoToDefinition, InputEvent, Position, Redo, Undo};
+use scry_core::vim::{self, Command, Cursor, Effect, Key, Mode, Vim};
 
+use crate::actions::{CancelRename, ConfirmRename, FocusOtherPane, RenameSymbol, TriggerSuggest};
+use crate::completion::CompletionMenu;
+use crate::text_input::TextInput;
+use crate::lsp::LspManager;
+use crate::diff_view::decode;
+use crate::settings::Settings;
 use crate::theme::Theme;
 
 /// Files bigger than this open as a message instead of an editor.
@@ -16,6 +26,52 @@ pub enum FileEditorEvent {
     DirtyChanged,
     /// The user edited the text (a preview tab becomes permanent).
     Edited,
+    /// A status-bar message (vim: yanks, `:w`, errors), and whether it's an error.
+    Message(String, bool),
+    /// `:q`, `:wq`: close this tab.
+    Close,
+    /// `:e <file>`: open another file (repo-relative or absolute).
+    OpenFile(String),
+    /// `:tabnext` / `:tabprev`.
+    Cycle(bool),
+    /// Go to definition landed in another file: open it at this 0-based line and character.
+    OpenLocation { path: PathBuf, line: usize, character: usize },
+    /// The Markdown preview opened or closed (the tab bar's preview button follows it).
+    PreviewChanged,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Preview {
+    Off,
+    Side,
+    Only,
+}
+
+struct HoverCard {
+    blocks: Vec<crate::hover::Block>,
+    /// Where the card's "Go to" links lead.
+    links: Vec<crate::lsp::HoverLink>,
+    anchor: gpui::Point<gpui::Pixels>,
+    above: bool,
+    word: std::ops::Range<usize>,
+}
+
+/// The editor's text as lines, for the vim engine.
+struct Lines(Vec<String>);
+
+impl vim::Buffer for Lines {
+    fn line_count(&self) -> usize {
+        self.0.len()
+    }
+    fn line(&self, row: usize) -> Option<&str> {
+        self.0.get(row).map(String::as_str)
+    }
+}
+
+fn snapshot(state: &Entity<EditorState>, cx: &gpui::App) -> (String, Lines) {
+    let text = state.read(cx).value().to_string();
+    let lines = Lines(text.split('\n').map(str::to_string).collect());
+    (text, lines)
 }
 
 /// Why a file can't be shown in the editor.
@@ -41,6 +97,57 @@ pub struct FileEditor {
     applying: bool,
     /// The disk version we already asked about (keeps the prompt from repeating).
     conflict: Option<String>,
+    /// Vim keys (spec: section 2, vim mode in file tabs), when `vim_mode` is on.
+    vim: Vim,
+    /// Where we last put the cursor, to notice when the mouse moved it.
+    applied_caret: Option<usize>,
+    _intercept: Option<Subscription>,
+    /// The highlighter's language (`rust`…), which also picks the language server.
+    pub language: Option<&'static str>,
+    lsp: Option<gpui::WeakEntity<LspManager>>,
+    /// Waits for a pause in typing before sending the text to the server.
+    _lsp_sync: Option<gpui::Task<()>>,
+    provider: Option<std::rc::Rc<crate::lsp::LspProvider>>,
+    /// The rename box: its input and where the symbol starts.
+    rename: Option<(Entity<TextInput>, usize)>,
+    _rename_task: Option<gpui::Task<()>>,
+    /// Scry's completion list (spec: section 2, LSP) and the provider behind it.
+    completion: Option<CompletionMenu>,
+    completer: Option<std::rc::Rc<crate::lsp::LspProvider>>,
+    _completion_task: Option<gpui::Task<()>>,
+    /// Scry's hover card: its blocks, where it's anchored (window coordinates), whether it opens
+    /// upwards, and the word it's for.
+    hover: Option<HoverCard>,
+    /// A hover waiting for the mouse to rest on a word.
+    _hover_task: Option<gpui::Task<()>>,
+    hover_pending: Option<std::ops::Range<usize>>,
+    /// Git gutter (spec: section 2): the repository root, the file's index version, and the marks.
+    root: std::path::PathBuf,
+    git_base: Option<String>,
+    gutter: Option<(gpui_kit::base::input::GutterDecorationCollection, gpui_kit::base::input::OverviewRulerDecorationCollection)>,
+    _gutter_task: Option<gpui::Task<()>>,
+    _git_base_task: Option<gpui::Task<()>>,
+    /// Markdown preview (spec: section 2): off, beside the editor (⌘K V), or alone (⌘⇧V).
+    preview: Preview,
+    /// The tab's own focus (the preview alone has no editor to hold it).
+    focus_handle: gpui::FocusHandle,
+    /// ⌘K was the last key: a `v` now opens the side preview.
+    after_cmd_k: bool,
+    md_preview: crate::markdown_preview::MarkdownPreview,
+    /// The editor's share of the side-by-side split, and the divider drag.
+    split: f32,
+    split_dragging: bool,
+    split_bounds: std::rc::Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>,
+    /// Scroll sync: both sides' top lines last frame, frames left in which a side's movement is
+    /// the follower settling (not to be echoed back), and whether the text just changed.
+    last_editor_line: Option<f32>,
+    last_preview_line: Option<f32>,
+    editor_settle: u8,
+    preview_settle: u8,
+    preview_text_changed: bool,
+    /// The text our own last replacement produced (vim, rename, completion): its change event,
+    /// which arrives after the replacement, isn't typing and doesn't open the completion list.
+    own_edit: Option<String>,
 }
 
 impl EventEmitter<FileEditorEvent> for FileEditor {}
@@ -74,13 +181,25 @@ pub fn write_atomically(path: &Path, text: &str) -> std::io::Result<()> {
 }
 
 impl FileEditor {
-    pub fn new(root: &Path, path: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(root: &Path, path: String, lsp: Option<gpui::WeakEntity<LspManager>>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let abs = root.join(&path);
         let language = scry_core::highlight::language_name(&path).unwrap_or("text");
-        let mut this = Self { path, abs, state: None, blocked: None, saved: String::new(), dirty: false, deleted: false, applying: false, conflict: None };
+        let path_for_language = path.clone();
+        let mut this = Self { path, abs, state: None, blocked: None, saved: String::new(), dirty: false, deleted: false, applying: false, conflict: None, vim: Vim::editable(), applied_caret: None, _intercept: None, language: scry_core::highlight::language_name(&path_for_language), lsp, _lsp_sync: None, provider: None, rename: None, _rename_task: None, completion: None, completer: None, _completion_task: None, own_edit: None, hover: None, _hover_task: None, hover_pending: None, root: root.to_path_buf(), git_base: None, gutter: None, _gutter_task: None, _git_base_task: None, preview: Preview::Off, focus_handle: cx.focus_handle(), after_cmd_k: false, md_preview: crate::markdown_preview::MarkdownPreview::new(), split: 0.5, split_dragging: false, split_bounds: Default::default(), last_editor_line: None, last_preview_line: None, editor_settle: 0, preview_settle: 0, preview_text_changed: false };
+        let vim_mode = cx.global::<Settings>().config.vim_mode;
         match read(&this.abs) {
             Ok(text) => {
-                let state = cx.new(|cx| EditorState::new(window, cx).soft_wrap(false).language(language).default_value(text.clone()));
+                // VS Code's gutter: line numbers, then the git change strip, then the fold icons.
+                let order = [gpui_kit::base::input::GutterColumn::FoldIcons, gpui_kit::base::input::GutterColumn::Decorations, gpui_kit::base::input::GutterColumn::LineNumbers];
+                let state = cx.new(|cx| {
+                    let wrap = cx.global::<Settings>().config.soft_wrap;
+                    let mut state = EditorState::new(window, cx).soft_wrap(wrap).language(language).gutter_order(order).default_value(text.clone());
+                    // Long Markdown files keep their inline styling (see markdown_highlight).
+                    if language == "markdown" {
+                        state.set_highlighter_factory(crate::markdown_highlight::factory(), cx);
+                    }
+                    state
+                });
                 cx.subscribe(&state, |this, state, event: &InputEvent, cx| {
                     if matches!(event, InputEvent::Change) && !this.applying {
                         let dirty = state.read(cx).value().as_ref() != this.saved;
@@ -89,12 +208,37 @@ impl FileEditor {
                             cx.emit(FileEditorEvent::DirtyChanged);
                         }
                         cx.emit(FileEditorEvent::Edited);
+                        this.sync_to_server(cx);
+                        this.schedule_gutter(cx);
+                        let own = this.own_edit.take().is_some_and(|own| own.as_str() == state.read(cx).value().as_ref());
+                        if !own {
+                            this.after_typing(cx);
+                        }
                         cx.notify();
                     }
                 })
                 .detach();
                 this.saved = text;
+                if vim_mode {
+                    // Normal mode: no typing, a block cursor on the first character.
+                    state.update(cx, |s, cx| {
+                        s.set_readonly(true, cx);
+                        let end = s.value().chars().next().map_or(0, char::len_utf8);
+                        s.set_selected_range_with_direction(0..end, true, cx);
+                    });
+                }
+                // Keys reach vim before the editor's own bindings (Esc, Enter, arrows…).
+                let weak = cx.entity().downgrade();
+                this._intercept = Some(cx.intercept_keystrokes(move |event, window, cx| {
+                    if let Some(this) = weak.upgrade() {
+                        this.update(cx, |this, cx| this.intercept(event, window, cx));
+                    }
+                }));
+                // The side preview follows the editor's scrolling.
+                cx.observe(&state, |this, _, cx| this.sync_preview(cx)).detach();
                 this.state = Some(state);
+                this.connect_lsp(cx);
+                this.refresh_git_base(cx);
             }
             Err(blocked) => this.blocked = Some(blocked),
         }
@@ -131,6 +275,792 @@ impl FileEditor {
         }
     }
 
+    // MARK: Language server
+
+    pub fn abs_path(&self) -> &Path {
+        &self.abs
+    }
+
+    /// The current text (empty for files that aren't shown).
+    #[cfg(test)]
+    pub fn text(&self, cx: &gpui::App) -> String {
+        self.state.as_ref().map(|s| s.read(cx).value().to_string()).unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub fn rename_open(&self) -> bool {
+        self.rename.is_some()
+    }
+
+    #[cfg(test)]
+    pub fn state_entity(&self) -> Option<Entity<EditorState>> {
+        self.state.clone()
+    }
+
+    #[cfg(test)]
+    pub fn provider(&self) -> Option<std::rc::Rc<crate::lsp::LspProvider>> {
+        self.provider.clone()
+    }
+
+    /// Opens the document on its server and plugs the providers into the editor.
+    fn connect_lsp(&mut self, cx: &mut Context<Self>) {
+        let (Some(manager), Some(state)) = (self.lsp.clone(), self.state.clone()) else { return };
+        let Some(entity) = manager.upgrade() else { return };
+        let provider = crate::lsp::providers(manager, scry_core::lsp::file_uri(&self.abs));
+        // Completion everywhere (Scry's own list): the server's items, or words from the file.
+        self.completer = Some(provider.clone());
+        let Some(language) = self.language else { return };
+        let text = self.saved.clone();
+        let abs = self.abs.clone();
+        entity.update(cx, |m, cx| m.open(&abs, language, text, cx));
+        self.provider = Some(provider.clone());
+        let weak = cx.entity().downgrade();
+        state.update(cx, |s, _| {
+            let lsp = s.lsp_mut();
+            lsp.definition_provider = Some(provider.clone());
+            lsp.code_action_providers.push(provider);
+            // Definitions in other files open in a tab (same-file ones the editor handles).
+            lsp.show_document = Some(std::rc::Rc::new(move |params, _window, cx| {
+                let Some(path) = scry_core::lsp::uri_path(params.uri.as_str()) else { return false };
+                let start = params.selection.map(|r| r.start).unwrap_or_default();
+                weak.update(cx, |this, cx| {
+                    if path == this.abs {
+                        return false;
+                    }
+                    cx.emit(FileEditorEvent::OpenLocation { path, line: start.line as usize, character: start.character as usize });
+                    true
+                })
+                .unwrap_or(false)
+            }));
+        });
+    }
+
+    // MARK: Rename and edits
+
+    /// F2 / `:rename [name]`: with a name, renames right away; without, asks the server what's
+    /// renamable here and opens the rename box with its name.
+    pub fn start_rename(&mut self, name: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(state), Some(provider)) = (self.state.clone(), self.provider.clone()) else {
+            cx.emit(FileEditorEvent::Message("No language server for this file".into(), true));
+            return;
+        };
+        let text = state.read(cx).value().to_string();
+        let offset = state.read(cx).cursor();
+        if let Some(name) = name {
+            self.run_rename(offset, name, cx);
+            return;
+        }
+        let task = provider.prepare_rename(&text, offset, cx);
+        self._rename_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            this.update_in(cx, |this, window, cx| match result {
+                Ok(Some((range, name))) => {
+                    // The box opens under the symbol: put the cursor at its start.
+                    this.move_cursor_to(range.start, window, cx);
+                    let input = cx.new(|cx| TextInput::new("New name", cx));
+                    input.update(cx, |i, cx| i.set_text(name, cx));
+                    input.update(cx, |i, cx| i.focus(window, cx));
+                    this.rename = Some((input, range.start));
+                    // The caret's position is measured while laying out; place the box again
+                    // once the moved caret has been laid out.
+                    cx.on_next_frame(window, |_, _, cx| cx.notify());
+                    cx.notify();
+                }
+                Ok(None) => cx.emit(FileEditorEvent::Message("Nothing to rename here".into(), true)),
+                Err(error) => cx.emit(FileEditorEvent::Message(format!("Can't rename: {error}"), true)),
+            })
+            .ok();
+        }));
+    }
+
+    fn run_rename(&mut self, offset: usize, name: String, cx: &mut Context<Self>) {
+        let (Some(state), Some(provider)) = (self.state.clone(), self.provider.clone()) else { return };
+        let text = state.read(cx).value().to_string();
+        let task = provider.rename(&text, offset, name, cx);
+        self._rename_task = Some(cx.spawn(async move |this, cx| {
+            if let Err(error) = task.await {
+                this.update(cx, |_, cx| cx.emit(FileEditorEvent::Message(format!("Can't rename: {error}"), true))).ok();
+            }
+        }));
+    }
+
+    /// Puts the cursor (vim's too) at a byte offset.
+    fn move_cursor_to(&mut self, offset: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.state.clone() else { return };
+        if cx.global::<Settings>().config.vim_mode && self.vim.mode != Mode::Insert {
+            let (text, buf) = snapshot(&state, cx);
+            self.vim.set_cursor(vim::cursor_at(&text, offset), &buf);
+            self.show_cursor(&buf, window, cx);
+        } else {
+            state.update(cx, |s, cx| s.set_selected_range(offset..offset, cx));
+        }
+    }
+
+    fn on_rename_symbol(&mut self, _: &RenameSymbol, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_rename(None, window, cx);
+    }
+
+    fn on_confirm_rename(&mut self, _: &ConfirmRename, window: &mut Window, cx: &mut Context<Self>) {
+        self.confirm_rename(window, cx);
+    }
+
+    fn confirm_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((input, offset)) = self.rename.take() else { return };
+        let name = input.read(cx).text().trim().to_string();
+        self.focus(window, cx);
+        cx.notify();
+        if !name.is_empty() {
+            self.run_rename(offset, name, cx);
+        }
+    }
+
+    fn on_cancel_rename(&mut self, _: &CancelRename, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_rename(true, window, cx);
+    }
+
+    /// Closes the rename box; back to the editor unless the user clicked somewhere else.
+    fn cancel_rename(&mut self, refocus: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.rename.take().is_none() {
+            return;
+        }
+        if refocus {
+            self.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Applies a server's text edits (positions in `encoding`) as one undo step. Returns whether
+    /// anything changed.
+    pub fn apply_edits(&mut self, edits: &[scry_core::lsp::lsp_types::TextEdit], encoding: scry_core::lsp::Encoding, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(state) = self.state.clone() else { return false };
+        if edits.is_empty() {
+            return false;
+        }
+        let text = state.read(cx).value().to_string();
+        let mut ranges: Vec<(usize, usize, &str)> = edits
+            .iter()
+            .map(|e| {
+                let start = scry_core::lsp::positions::offset_of(&text, e.range.start, encoding);
+                let end = scry_core::lsp::positions::offset_of(&text, e.range.end, encoding).max(start);
+                (start, end, e.new_text.as_str())
+            })
+            .collect();
+        ranges.sort_by_key(|r| (r.0, r.1));
+        // One replacement spanning every edit keeps it a single undo step.
+        let (first, last) = (ranges[0].0, ranges.iter().map(|r| r.1).max().unwrap_or(0));
+        let mut span = String::new();
+        let mut at = first;
+        for (start, end, new_text) in &ranges {
+            if *start < at {
+                continue; // overlapping edits aren't allowed by the protocol; skip
+            }
+            span.push_str(&text[at..*start]);
+            span.push_str(new_text);
+            at = *end;
+        }
+        span.push_str(&text[at..last]);
+        let caret = state.read(cx).cursor();
+        self.replace(first..last, span, window, cx);
+        // Keep the cursor near where it was.
+        let (new_text, buf) = snapshot(&state, cx);
+        let caret = caret.min(new_text.len());
+        if cx.global::<Settings>().config.vim_mode && self.vim.mode != Mode::Insert {
+            self.vim.set_cursor(vim::cursor_at(&new_text, caret), &buf);
+            self.show_cursor(&buf, window, cx);
+        } else {
+            state.update(cx, |s, cx| s.set_selected_range(caret..caret, cx));
+        }
+        true
+    }
+
+    /// Sends the text to the server after a short pause in typing (full sync).
+    fn sync_to_server(&mut self, cx: &mut Context<Self>) {
+        if self.language.is_none() || self.lsp.is_none() {
+            return;
+        }
+        self._lsp_sync = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(150)).await;
+            this.update(cx, |this, cx| this.send_text(cx)).ok();
+        }));
+    }
+
+    fn send_text(&mut self, cx: &mut Context<Self>) {
+        let (Some(state), Some(manager)) = (self.state.clone(), self.lsp.as_ref().and_then(|m| m.upgrade())) else { return };
+        let text = state.read(cx).value().to_string();
+        let abs = self.abs.clone();
+        manager.update(cx, |m, _| m.change(&abs, text));
+    }
+
+    /// Diagnostics from the server, shown as squiggles.
+    pub fn set_diagnostics(&mut self, diagnostics: &[scry_core::lsp::lsp_types::Diagnostic], cx: &mut Context<Self>) {
+        let Some(state) = self.state.clone() else { return };
+        state.update(cx, |s, cx| {
+            if let Some(set) = s.diagnostics_mut() {
+                set.clear();
+                set.extend(diagnostics.iter().cloned());
+            }
+            cx.notify();
+        });
+    }
+
+    /// Moves the cursor to a 0-based line and character (a definition in this file).
+    pub fn go_to(&mut self, line: usize, character: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(state) = self.state.clone() {
+            state.update(cx, |s, cx| s.set_cursor_position(Position::new(line as u32, character as u32), window, cx));
+            if cx.global::<Settings>().config.vim_mode && self.vim.mode != Mode::Insert {
+                let (text, buf) = snapshot(&state, cx);
+                let caret = state.read(cx).cursor();
+                self.vim.set_cursor(vim::cursor_at(&text, caret), &buf);
+                self.show_cursor(&buf, window, cx);
+            }
+        }
+    }
+
+    // MARK: Vim
+
+    /// The mode badge and the `:`/`/` line for the status bar (vim mode only).
+    pub fn vim_status(&self, cx: &gpui::App) -> Option<(&'static str, Option<String>)> {
+        (self.state.is_some() && cx.global::<Settings>().config.vim_mode).then(|| (self.vim.mode_label(), self.vim.command_line()))
+    }
+
+    /// `vim_mode` was switched in the config.
+    pub fn settings_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.state.clone() else { return };
+        let vim_mode = cx.global::<Settings>().config.vim_mode;
+        let wrap = cx.global::<Settings>().config.soft_wrap;
+        state.update(cx, |s, cx| s.set_soft_wrap(wrap, window, cx));
+        self.vim.mode = Mode::Normal;
+        state.update(cx, |s, cx| s.set_readonly(vim_mode, cx));
+        if vim_mode {
+            let (text, buf) = snapshot(&state, cx);
+            let caret = state.read(cx).cursor();
+            self.vim.set_cursor(vim::cursor_at(&text, caret), &buf);
+            self.show_cursor(&buf, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Every keystroke while this editor has focus, before the editor sees it.
+    fn intercept(&mut self, event: &KeystrokeEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // Markdown preview keys, before vim (so the `v` of ⌘K V isn't Visual mode).
+        if self.language == Some("markdown") && self.focus_handle.contains_focused(window, cx) {
+            let keystroke = &event.keystroke;
+            let m = &keystroke.modifiers;
+            let key = keystroke.key.to_ascii_lowercase();
+            if std::mem::take(&mut self.after_cmd_k) && key == "v" && !m.modified() {
+                cx.stop_propagation();
+                self.toggle_preview(Preview::Side, window, cx);
+                return;
+            }
+            if m.platform && !m.control && !m.alt {
+                if key == "k" && !m.shift {
+                    self.after_cmd_k = true;
+                    cx.stop_propagation();
+                    return;
+                }
+                if key == "v" && m.shift {
+                    cx.stop_propagation();
+                    self.toggle_preview(Preview::Only, window, cx);
+                    return;
+                }
+            }
+        }
+        // The completion list takes its keys first (the editor still gets typing).
+        if self.completion.as_ref().is_some_and(|m| !m.is_empty())
+            && self.state.as_ref().is_some_and(|s| s.read(cx).focus_handle(cx).is_focused(window))
+        {
+            let keystroke = &event.keystroke;
+            let ctrl = keystroke.modifiers.control && !keystroke.modifiers.platform;
+            let plain = !keystroke.modifiers.modified();
+            let handled = match (keystroke.key.as_str(), plain, ctrl) {
+                ("up", true, _) | ("p", _, true) => {
+                    self.completion.as_mut().unwrap().move_selection(-1);
+                    true
+                }
+                ("down", true, _) | ("n", _, true) => {
+                    self.completion.as_mut().unwrap().move_selection(1);
+                    true
+                }
+                ("pageup", true, _) => {
+                    self.completion.as_mut().unwrap().page(false);
+                    true
+                }
+                ("pagedown", true, _) => {
+                    self.completion.as_mut().unwrap().page(true);
+                    true
+                }
+                ("enter" | "tab", true, _) => {
+                    let selected = self.completion.as_ref().unwrap().selected;
+                    self.accept_completion(selected, window, cx);
+                    true
+                }
+                // The first Esc closes the list; the next one is vim's.
+                ("escape", true, _) => {
+                    self.completion = None;
+                    true
+                }
+                ("left" | "right" | "home" | "end", _, _) => {
+                    self.completion = None;
+                    false
+                }
+                _ => false,
+            };
+            if handled {
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+        }
+        // Esc closes the hover card first.
+        if self.hover.is_some() && event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
+            self.hover = None;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        // The rename box takes Enter and Esc first, whatever else would handle them.
+        if self.rename.is_some() && !event.keystroke.modifiers.modified() {
+            match event.keystroke.key.as_str() {
+                "escape" => {
+                    cx.stop_propagation();
+                    self.cancel_rename(true, window, cx);
+                    return;
+                }
+                "enter" => {
+                    cx.stop_propagation();
+                    self.confirm_rename(window, cx);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let Some(state) = self.state.clone() else { return };
+        if !cx.global::<Settings>().config.vim_mode || !state.read(cx).focus_handle(cx).is_focused(window) {
+            return;
+        }
+        // ⌘ shortcuts (save, close, copy…) stay the app's.
+        if event.keystroke.modifiers.platform {
+            return;
+        }
+        let Some(key) = decode(&event.keystroke) else { return };
+        let (text, buf) = snapshot(&state, cx);
+        if self.vim.mode == Mode::Insert {
+            if matches!(key, Key::Escape | Key::Ctrl('[') | Key::Ctrl('c')) {
+                cx.stop_propagation();
+                let caret = state.read(cx).cursor();
+                self.vim.leave_insert(&buf, caret);
+                state.update(cx, |s, cx| s.set_readonly(true, cx));
+                self.show_cursor(&buf, window, cx);
+                cx.notify();
+            }
+            return; // typing goes to the editor
+        }
+        cx.stop_propagation();
+        // A click may have moved the cursor since our last key.
+        if self.vim.mode == Mode::Normal {
+            let caret = state.read(cx).cursor();
+            if self.applied_caret != Some(caret) {
+                self.vim.set_cursor(vim::cursor_at(&text, caret), &buf);
+            }
+        }
+        let effect = self.vim.handle(key, &buf);
+        self.apply(effect, &buf, window, cx);
+        cx.notify();
+    }
+
+    fn apply(&mut self, effect: Effect, buf: &Lines, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.state.clone() else { return };
+        match effect {
+            Effect::None => {}
+            Effect::Moved => self.show_cursor(buf, window, cx),
+            Effect::Edit { range, text, cursor } => {
+                self.replace(range, text, window, cx);
+                let (text, buf) = snapshot(&state, cx);
+                self.vim.cursor = vim::cursor_at(&text, cursor);
+                self.vim.clamp(&buf);
+                self.show_cursor(&buf, window, cx);
+            }
+            Effect::Insert { edit, cursor } => {
+                if let Some((range, text)) = edit {
+                    self.replace(range, text, window, cx);
+                }
+                state.update(cx, |s, cx| {
+                    s.set_readonly(false, cx);
+                    s.set_selected_range(cursor..cursor, cx);
+                });
+            }
+            Effect::Undo(count) | Effect::Redo(count) => {
+                let undo = matches!(effect, Effect::Undo(_));
+                // The editor only undoes while editable; switch back once the actions ran.
+                state.update(cx, |s, cx| s.set_readonly(false, cx));
+                for _ in 0..count {
+                    if undo {
+                        window.dispatch_action(Box::new(Undo), cx);
+                    } else {
+                        window.dispatch_action(Box::new(Redo), cx);
+                    }
+                }
+                let weak = cx.entity().downgrade();
+                window.defer(cx, move |window, cx| {
+                    weak.update(cx, |this, cx| this.after_history(window, cx)).ok();
+                });
+            }
+            Effect::Yank { text, lines } => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                if lines > 1 {
+                    cx.emit(FileEditorEvent::Message(format!("{lines} lines yanked"), false));
+                }
+                self.show_cursor(buf, window, cx);
+            }
+            Effect::PasteClipboard { before, count } => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    let effect = self.vim.paste_text(&text, before, count, buf);
+                    self.apply(effect, buf, window, cx);
+                }
+            }
+            Effect::Run(command) => self.run_command(command, buf, window, cx),
+            Effect::Message(text) => cx.emit(FileEditorEvent::Message(text, true)),
+            Effect::FocusOtherPane => window.dispatch_action(Box::new(FocusOtherPane), cx),
+            Effect::GoToDefinition => window.dispatch_action(Box::new(GoToDefinition), cx),
+            Effect::Hover => self.hover_at_cursor(window, cx),
+            Effect::Rename => self.start_rename(None, window, cx),
+            Effect::CodeActions => window.dispatch_action(Box::new(gpui_kit::component::input::ToggleCodeActions), cx),
+            _ => {}
+        }
+    }
+
+    /// Replaces a byte range as one undo step.
+    fn replace(&mut self, range: std::ops::Range<usize>, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(state) = self.state.clone() {
+            state.update(cx, |s, cx| {
+                s.set_selected_range(range, cx);
+                s.replace(text, window, cx);
+            });
+            self.own_edit = Some(state.read(cx).value().to_string());
+        }
+    }
+
+    // MARK: Hover
+
+    /// The mouse moved over the editor: after it rests on a word, ask for its hover.
+    fn on_editor_mouse_move(&mut self, event: &gpui::MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(state), Some(provider)) = (self.state.clone(), self.provider.clone()) else { return };
+        let word = match state.read(cx).hit_test(event.position) {
+            Some(gpui_kit::base::input::InputHit { area: gpui_kit::base::input::InputHitArea::Text { offset, .. }, .. }) => {
+                let text = state.read(cx).value();
+                // Over a word (not past the end of a line).
+                text[offset.min(text.len())..].chars().next().filter(|c| c.is_alphanumeric() || *c == '_').and_then(|_| crate::lsp::word_at(&text, offset))
+            }
+            _ => None,
+        };
+        let Some(word) = word else {
+            self.hover_pending = None;
+            self._hover_task = None;
+            if self.hover.take().is_some() {
+                cx.notify();
+            }
+            return;
+        };
+        if self.hover.as_ref().is_some_and(|h| h.word == word) || self.hover_pending.as_ref() == Some(&word) {
+            return;
+        }
+        if self.hover.take().is_some() {
+            cx.notify();
+        }
+        // VS Code's card opens above the line, below it near the top of the window.
+        let line_height = state.read(cx).prepaint_caret_geometry().map_or(px(20.), |g| g.line_height());
+        let above = event.position.y > px(260.);
+        let anchor = if above {
+            gpui::point(event.position.x - px(12.), event.position.y - line_height / 2. - px(2.))
+        } else {
+            gpui::point(event.position.x - px(12.), event.position.y + line_height / 2. + px(2.))
+        };
+        self.hover_pending = Some(word.clone());
+        let _ = (provider, window);
+        self._hover_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(350)).await;
+            this.update(cx, |this, cx| this.request_hover(word, anchor, above, cx)).ok();
+        }));
+    }
+
+    /// A hover card's "Go to" link: this file moves the cursor, others open in a tab.
+    fn follow_hover_link(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(link) = self.hover.take().and_then(|h| h.links.get(index).cloned()) else { return };
+        let Some(path) = scry_core::lsp::uri_path(link.location.uri.as_str()) else { return };
+        let start = link.location.range.start;
+        if path == self.abs {
+            self.go_to(start.line as usize, start.character as usize, window, cx);
+            if let Some(state) = &self.state {
+                state.update(cx, |s, cx| s.focus(window, cx));
+            }
+        } else {
+            cx.emit(FileEditorEvent::OpenLocation { path, line: start.line as usize, character: start.character as usize });
+        }
+        cx.notify();
+    }
+
+    /// `K`: the hover card for the word at the cursor.
+    fn hover_at_cursor(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.state.clone() else { return };
+        let text = state.read(cx).value().to_string();
+        let caret = state.read(cx).cursor().min(text.len());
+        let Some(word) = crate::lsp::word_at(&text, caret) else { return };
+        let Some(geometry) = state.read(cx).prepaint_caret_geometry() else { return };
+        let caret_box = geometry.cursor_bounds();
+        let top = caret_box.origin.y + geometry.scroll_offset().y;
+        let above = top > px(260.);
+        let anchor = if above { gpui::point(caret_box.origin.x, top - px(2.)) } else { gpui::point(caret_box.origin.x, top + geometry.line_height() + px(2.)) };
+        self.request_hover(word, anchor, above, cx);
+    }
+
+    /// Asks the server about a word, then shows its hover (with any diagnostics there first).
+    fn request_hover(&mut self, word: std::ops::Range<usize>, anchor: gpui::Point<gpui::Pixels>, above: bool, cx: &mut Context<Self>) {
+        let (Some(state), Some(provider)) = (self.state.clone(), self.provider.clone()) else { return };
+        let text = state.read(cx).value().to_string();
+        let offset = word.start;
+        let diagnostics = self
+            .lsp
+            .as_ref()
+            .and_then(|m| m.upgrade())
+            .map(|m| m.read(cx).diagnostics_at(&scry_core::lsp::file_uri(&self.abs), &text, offset))
+            .unwrap_or_default();
+        let task = provider.hover_at(&gpui_kit::base::input::Rope::from(text.as_str()), offset, cx);
+        self._hover_task = Some(cx.spawn(async move |this, cx| {
+            let hover = task.await.ok().flatten();
+            this.update(cx, |this, cx| {
+                if this.hover_pending.as_ref().is_some_and(|pending| *pending != word) {
+                    return; // the mouse moved on
+                }
+                this.hover_pending = None;
+                let mut markdown = diagnostics
+                    .iter()
+                    .map(|d| {
+                        let source = d.source.as_deref().map(|s| format!(" ({s})")).unwrap_or_default();
+                        format!("{}{source}", d.message)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                let mut links = Vec::new();
+                if let Some((hover, hover_links)) = hover {
+                    if !markdown.is_empty() {
+                        markdown.push_str("\n\n---\n\n");
+                    }
+                    markdown.push_str(&crate::hover::markdown_of(&hover));
+                    links = hover_links;
+                }
+                let mut blocks = crate::hover::parse(&markdown);
+                if !links.is_empty() && !blocks.is_empty() {
+                    blocks.push(crate::hover::Block::Rule);
+                    blocks.push(crate::hover::Block::Actions(links.iter().map(|l| l.title.clone()).collect()));
+                }
+                this.hover = (!blocks.is_empty()).then(|| HoverCard { blocks, links, anchor, above, word });
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    // MARK: Completion
+
+    /// Typing changed the text: open, refilter or close the completion list.
+    fn after_typing(&mut self, cx: &mut Context<Self>) {
+        self.hover = None;
+        let (Some(state), Some(completer)) = (self.state.clone(), self.completer.clone()) else { return };
+        // Only while typing: Insert mode in vim (the editor is read-only otherwise).
+        if cx.global::<Settings>().config.vim_mode && self.vim.mode != Mode::Insert {
+            self.completion = None;
+            return;
+        }
+        let text = state.read(cx).value().to_string();
+        let caret = state.read(cx).cursor().min(text.len());
+        let query = crate::lsp::word_before(&text, caret).to_string();
+        let before = text[..caret].chars().last();
+        match before {
+            Some(c) if c.is_alphanumeric() || c == '_' => {
+                let start = caret - query.len();
+                match &mut self.completion {
+                    // Still the same word: refilter now, ask the server for fresh items too.
+                    Some(menu) if menu.start == start => menu.update(None, &query),
+                    _ => self.completion = Some(CompletionMenu::new(start, query.clone())),
+                }
+                self.request_completions(text, caret, false, cx);
+            }
+            Some(c) if completer.is_trigger_character(c, cx) => {
+                self.completion = Some(CompletionMenu::new(caret, String::new()));
+                self.request_completions(text, caret, true, cx);
+            }
+            _ => self.completion = None,
+        }
+    }
+
+    /// ⌃Space: the list for the word at the cursor (or an empty word).
+    fn on_trigger_suggest(&mut self, _: &TriggerSuggest, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.state.clone() else { return };
+        let text = state.read(cx).value().to_string();
+        let caret = state.read(cx).cursor().min(text.len());
+        let query = crate::lsp::word_before(&text, caret).to_string();
+        self.completion = Some(CompletionMenu::new(caret - query.len(), query));
+        self.request_completions(text, caret, false, cx);
+        cx.notify();
+    }
+
+    fn request_completions(&mut self, text: String, caret: usize, trigger_character: bool, cx: &mut Context<Self>) {
+        let Some(completer) = self.completer.clone() else { return };
+        let context: scry_core::lsp::lsp_types::CompletionContext = serde_json::from_value(if trigger_character {
+            serde_json::json!({ "triggerKind": 2, "triggerCharacter": text[..caret].chars().last().map(String::from) })
+        } else {
+            serde_json::json!({ "triggerKind": 1 })
+        })
+        .expect("valid completion context");
+        let task = completer.complete(&gpui_kit::base::input::Rope::from(text.as_str()), caret, context, cx);
+        self._completion_task = Some(cx.spawn(async move |this, cx| {
+            let Ok(response) = task.await else { return };
+            this.update(cx, |this, cx| {
+                let Some(state) = this.state.clone() else { return };
+                let Some(menu) = this.completion.as_mut() else { return };
+                let text = state.read(cx).value().to_string();
+                let caret = state.read(cx).cursor().min(text.len());
+                // Answered for a word the cursor has left: drop it.
+                if caret < menu.start || !text[menu.start..caret].chars().all(|c| c.is_alphanumeric() || c == '_') {
+                    this.completion = None;
+                    cx.notify();
+                    return;
+                }
+                let query = text[menu.start..caret].to_string();
+                let items = match response {
+                    scry_core::lsp::lsp_types::CompletionResponse::Array(items) => items,
+                    scry_core::lsp::lsp_types::CompletionResponse::List(list) => list.items,
+                };
+                menu.update(Some(items), &query);
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    /// Inserts a completion: the server's edit (or the label over the typed word) plus its extra
+    /// edits (e.g. an added `use`), as one undo step, with the cursor after the inserted text.
+    fn accept_completion(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self.completion.as_ref().and_then(|m| m.shown.get(index).cloned()) else { return };
+        let start = self.completion.as_ref().map_or(0, |m| m.start);
+        self.completion = None;
+        let Some(state) = self.state.clone() else { return };
+        let text = state.read(cx).value().to_string();
+        let caret = state.read(cx).cursor().min(text.len());
+        use scry_core::lsp::lsp_types::CompletionTextEdit;
+        let offset = |p| scry_core::lsp::positions::offset_of(&text, p, scry_core::lsp::Encoding::Utf32);
+        let (main_range, main_text) = match &item.text_edit {
+            Some(CompletionTextEdit::Edit(edit)) => (offset(edit.range.start)..offset(edit.range.end), edit.new_text.clone()),
+            Some(CompletionTextEdit::InsertAndReplace(edit)) => (offset(edit.replace.start)..offset(edit.replace.end), edit.new_text.clone()),
+            None => (start.min(caret)..caret, item.insert_text.clone().unwrap_or_else(|| item.label.clone())),
+        };
+        // A main edit ending before the cursor (typed further since the request) covers it too.
+        let main_range = main_range.start..main_range.end.max(caret);
+        let mut edits: Vec<(usize, usize, String, bool)> = vec![(main_range.start, main_range.end, main_text, true)];
+        for extra in item.additional_text_edits.iter().flatten() {
+            edits.push((offset(extra.range.start), offset(extra.range.end), extra.new_text.clone(), false));
+        }
+        edits.sort_by_key(|e| (e.0, e.1));
+        let (first, last) = (edits[0].0, edits.iter().map(|e| e.1).max().unwrap_or(caret));
+        let mut span = String::new();
+        let mut at = first;
+        let mut cursor = None;
+        for (from, to, new_text, main) in &edits {
+            if *from < at {
+                continue; // overlaps an earlier edit
+            }
+            span.push_str(&text[at..*from]);
+            span.push_str(new_text);
+            if *main {
+                cursor = Some(first + span.len());
+            }
+            at = *to;
+        }
+        span.push_str(&text[at..last]);
+        self.replace(first..last, span, window, cx);
+        if let Some(cursor) = cursor {
+            state.update(cx, |s, cx| s.set_selected_range(cursor..cursor, cx));
+        }
+        cx.notify();
+    }
+
+    /// After undo / redo: back to read-only, the cursor where the editor left it.
+    fn after_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.state.clone() else { return };
+        state.update(cx, |s, cx| s.set_readonly(true, cx));
+        let (text, buf) = snapshot(&state, cx);
+        let caret = state.read(cx).cursor();
+        self.vim.set_cursor(vim::cursor_at(&text, caret), &buf);
+        self.show_cursor(&buf, window, cx);
+        cx.notify();
+    }
+
+    /// Draws vim's cursor: the character under it selected (a block), or the visual selection.
+    fn show_cursor(&mut self, buf: &Lines, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.state.clone() else { return };
+        let at = vim::offset(buf, self.vim.cursor);
+        let char_end = |p: Cursor| {
+            let line = buf.0.get(p.row).map(String::as_str).unwrap_or("");
+            let col = p.col.min(line.len());
+            vim::offset(buf, p) + line[col..].chars().next().map_or(0, char::len_utf8)
+        };
+        let (range, reversed) = match self.vim.mode {
+            Mode::Visual { linewise } => {
+                let (a, c) = (self.vim.anchor, self.vim.cursor);
+                let backwards = (c.row, c.col) < (a.row, a.col);
+                let (start, end) = if backwards { (c, a) } else { (a, c) };
+                if linewise {
+                    let first = vim::offset(buf, Cursor { row: start.row, col: 0 });
+                    let last = vim::offset(buf, Cursor { row: end.row, col: buf.0[end.row].len() });
+                    (first..last, backwards)
+                } else {
+                    (vim::offset(buf, start)..char_end(end), backwards)
+                }
+            }
+            _ => (at..char_end(self.vim.cursor), true),
+        };
+        state.update(cx, |s, cx| s.set_selected_range_with_direction(range, reversed, cx));
+        self.applied_caret = Some(state.read(cx).cursor());
+    }
+
+    fn run_command(&mut self, command: Command, buf: &Lines, window: &mut Window, cx: &mut Context<Self>) {
+        match command {
+            Command::Write | Command::WriteQuit => match self.save(cx) {
+                Ok(()) => {
+                    cx.emit(FileEditorEvent::Message(format!("Saved {}", self.name()), false));
+                    if command == Command::WriteQuit {
+                        cx.emit(FileEditorEvent::Close);
+                    }
+                }
+                Err(error) => cx.emit(FileEditorEvent::Message(error, true)),
+            },
+            Command::Quit => cx.emit(FileEditorEvent::Close),
+            Command::GoToLine(line) => {
+                let row = (line - 1).min(buf.0.len().saturating_sub(1));
+                let col = buf.0[row].find(|c: char| !c.is_whitespace()).unwrap_or(0);
+                self.vim.set_cursor(Cursor { row, col }, buf);
+                self.show_cursor(buf, window, cx);
+            }
+            Command::NextTab => cx.emit(FileEditorEvent::Cycle(true)),
+            Command::PreviousTab => cx.emit(FileEditorEvent::Cycle(false)),
+            Command::EditFile(path) => cx.emit(FileEditorEvent::OpenFile(path)),
+            Command::Rename(name) => self.start_rename(name, window, cx),
+            // `:e` alone reloads the file, unless there are unsaved changes.
+            Command::Edit => {
+                if self.dirty {
+                    cx.emit(FileEditorEvent::Message("No write since last change (:w first)".into(), true));
+                } else {
+                    self.reload(window, cx);
+                }
+            }
+            Command::Inline | Command::SideBySide => {
+                cx.emit(FileEditorEvent::Message("Diff layouts apply to diff tabs".into(), true))
+            }
+            Command::Unknown(name) => cx.emit(FileEditorEvent::Message(format!("Not an editor command: {name}"), true)),
+            Command::Substitute { .. } => {}
+        }
+    }
+
     /// Writes the buffer to disk (spec: ⌘S, atomic).
     pub fn save(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
         let Some(state) = &self.state else { return Ok(()) };
@@ -143,6 +1073,13 @@ impl FileEditor {
             self.dirty = false;
             cx.emit(FileEditorEvent::DirtyChanged);
         }
+        // The server gets the saved text right away, then `didSave`.
+        self._lsp_sync = None;
+        self.send_text(cx);
+        if let Some(manager) = self.lsp.as_ref().and_then(|m| m.upgrade()) {
+            let abs = self.abs.clone();
+            manager.update(cx, |m, _| m.save(&abs));
+        }
         cx.notify();
         Ok(())
     }
@@ -150,6 +1087,8 @@ impl FileEditor {
     /// The file may have changed on disk (watcher refresh). Returns `true` when it changed while
     /// the tab has unsaved edits, so the caller can ask what to do.
     pub fn check_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // Staging, commits and checkouts change the gutter's base.
+        self.refresh_git_base(cx);
         if !self.abs.exists() {
             if !self.deleted {
                 self.deleted = true;
@@ -194,21 +1133,464 @@ impl FileEditor {
         });
         self.applying = false;
         self.saved = text;
+        self.send_text(cx);
+        self.update_gutter(cx);
         if self.dirty {
             self.dirty = false;
             cx.emit(FileEditorEvent::DirtyChanged);
         }
         cx.notify();
     }
+
+    // MARK: Markdown preview
+
+    /// Shows `mode`, or goes back to the editor when it's already showing.
+    pub fn toggle_preview(&mut self, mode: Preview, window: &mut Window, cx: &mut Context<Self>) {
+        self.preview = if self.preview == mode { Preview::Off } else { mode };
+        self.completion = None;
+        self.hover = None;
+        match self.preview {
+            Preview::Only => window.focus(&self.focus_handle, cx),
+            _ => self.focus(window, cx),
+        }
+        cx.emit(FileEditorEvent::PreviewChanged);
+        // Opened beside the editor: start where the editor is.
+        self.last_editor_line = None;
+        self.last_preview_line = None;
+        self.editor_settle = 0;
+        self.preview_settle = 0;
+        self.preview_text_changed = true;
+        let weak = cx.entity().downgrade();
+        window.on_next_frame(move |_, cx| {
+            weak.update(cx, |this, cx| this.sync_preview(cx)).ok();
+        });
+        cx.notify();
+    }
+
+    /// Whether this tab can show a Markdown preview.
+    pub fn is_markdown(&self) -> bool {
+        self.language == Some("markdown") && self.state.is_some()
+    }
+
+    pub fn preview(&self) -> Preview {
+        self.preview
+    }
+
+    /// The preview's style: VS Code's preview heading sizes, the theme's code colors.
+    fn preview_style(&self, cx: &Context<Self>) -> gpui_kit::component::text::TextViewStyle {
+        let kit = gpui_kit::component::Theme::global(cx);
+        gpui_kit::component::text::TextViewStyle {
+            heading_base_font_size: px(14.),
+            heading_font_size: Some(std::sync::Arc::new(|level, base| {
+                base * match level {
+                    1 => 2.0,
+                    2 => 1.5,
+                    3 => 1.25,
+                    4 => 1.0,
+                    5 => 0.875,
+                    _ => 0.85,
+                }
+            })),
+            highlight_theme: kit.highlight_theme.clone(),
+            is_dark: cx.global::<Theme>().is_dark,
+            ..Default::default()
+        }
+    }
+
+    /// The editor's top line in the file, fractional: its scroll offset in display rows, through
+    /// the display map (folds and wrapped lines), into a file line and how far into it.
+    fn editor_top_line(&self, cx: &gpui::App) -> Option<f32> {
+        let state = self.state.as_ref()?.read(cx);
+        let line_height = state.prepaint_caret_geometry()?.line_height();
+        if line_height <= px(0.) {
+            return None;
+        }
+        let display = (-state.scroll_offset().y / line_height).max(0.);
+        let map = state.display_map();
+        let row = (display.floor() as usize).min(map.display_row_count().saturating_sub(1));
+        let line = map.display_row_to_buffer_line(row);
+        let rows = map.buffer_line_to_display_row_range(line).filter(|r| !r.is_empty()).unwrap_or(row..row + 1);
+        let into = ((display - rows.start as f32) / rows.len() as f32).clamp(0., 1.);
+        Some(line as f32 + into)
+    }
+
+    /// The other way: the editor's scroll offset (display rows) that puts file line `line` at
+    /// the top. A folded-away line goes to its fold's row.
+    fn editor_scroll_for_line(&self, line: f32, cx: &gpui::App) -> Option<f32> {
+        let state = self.state.as_ref()?.read(cx);
+        let map = state.display_map();
+        let whole = line.max(0.).floor() as usize;
+        Some(match map.buffer_line_to_display_row_range(whole).filter(|r| !r.is_empty()) {
+            Some(rows) => rows.start as f32 + (line - whole as f32) * rows.len() as f32,
+            None => map.buffer_line_to_display_row(whole) as f32,
+        })
+    }
+
+    /// Side preview scroll sync, each frame: compare both sides with the last frame; the one
+    /// that moved leads and the other follows. The follower settling (and the preview
+    /// re-laying out after an edit) is absorbed for a couple of frames instead of echoed back.
+    fn sync_preview(&mut self, cx: &mut Context<Self>) {
+        if self.preview != Preview::Side {
+            return;
+        }
+        let Some(editor_line) = self.editor_top_line(cx) else { return };
+        let preview_line = self.md_preview.top_line();
+        let moved = |last: Option<f32>, now: Option<f32>| match (last, now) {
+            (Some(last), Some(now)) => (last - now).abs() > 0.01,
+            (None, _) => true,
+            _ => false,
+        };
+        let mut editor_moved = moved(self.last_editor_line, Some(editor_line));
+        let mut preview_moved = moved(self.last_preview_line, preview_line);
+        if self.editor_settle > 0 {
+            self.editor_settle -= 1;
+            editor_moved = false;
+        }
+        if self.preview_settle > 0 {
+            self.preview_settle -= 1;
+            preview_moved = false;
+        }
+        // Typing re-lays out the preview: the editor leads.
+        if std::mem::take(&mut self.preview_text_changed) {
+            editor_moved = true;
+            preview_moved = false;
+        }
+        if preview_moved && !editor_moved {
+            let target = preview_line.unwrap_or(0.);
+            if let (Some(rows), Some(state)) = (self.editor_scroll_for_line(target, cx), self.state.clone()) {
+                let line_height = state.read(cx).prepaint_caret_geometry().map_or(px(0.), |g| g.line_height());
+                let x = state.read(cx).scroll_offset().x;
+                state.update(cx, |s, cx| s.set_scroll_offset(gpui::point(x, -line_height * rows), cx));
+                self.md_preview.set_synced(target);
+                self.editor_settle = 2;
+            }
+        } else if editor_moved && self.md_preview.sync(editor_line) {
+            self.preview_settle = 2;
+            cx.notify();
+        }
+        self.last_editor_line = Some(editor_line);
+        self.last_preview_line = self.md_preview.top_line();
+    }
+
+    /// The editor, the preview beside it (split where the divider was dragged), or the preview
+    /// alone.
+    fn render_body(&mut self, state: &Entity<EditorState>, theme: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let editor = || Editor::new(state).bordered(false).size_full();
+        if self.language != Some("markdown") || self.preview == Preview::Off {
+            return editor().into_any_element();
+        }
+        if self.md_preview.update(state.read(cx).value().as_ref()) {
+            self.preview_text_changed = true;
+        }
+        let preview = self.md_preview.render(self.preview_style(cx), theme, cx);
+        if self.preview == Preview::Only {
+            return preview;
+        }
+        let bounds = self.split_bounds.clone();
+        let dragging = self.split_dragging;
+        let weak = cx.entity().downgrade();
+        div()
+            .id("markdown-split")
+            .relative()
+            .flex()
+            .size_full()
+            .min_h_0()
+            // Where the split is (to turn the pointer's x into a ratio), and, every frame once the
+            // editor has laid out its scroll position, the preview following it.
+            .child(
+                gpui::canvas(
+                    move |b, _, cx| {
+                        bounds.set(b);
+                        weak.update(cx, |this, cx| this.sync_preview(cx)).ok();
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
+            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
+                if !this.split_dragging {
+                    return;
+                }
+                if event.pressed_button != Some(gpui::MouseButton::Left) {
+                    this.split_dragging = false;
+                    return;
+                }
+                let b = this.split_bounds.get();
+                if b.size.width > px(0.) {
+                    this.split = ((event.position.x - b.origin.x) / b.size.width).clamp(0.15, 0.85);
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(gpui::MouseButton::Left, cx.listener(|this, _: &gpui::MouseUpEvent, _, cx| {
+                this.split_dragging = false;
+                cx.notify();
+            }))
+            .child(div().h_full().min_w_0().flex_none().w(gpui::relative(self.split)).child(editor()))
+            // VS Code's sash: a 1 px line, a wider grab area, the focus color while dragging.
+            .child(
+                div()
+                    .id("markdown-sash")
+                    .flex_none()
+                    .w(px(5.))
+                    .h_full()
+                    .flex()
+                    .justify_center()
+                    .cursor_col_resize()
+                    .group("sash")
+                    .child(div().w(px(1.)).h_full().bg(theme.border).when(dragging, |d| d.bg(theme.focus_border)).group_hover("sash", |s| s.bg(theme.focus_border)))
+                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
+                        this.split_dragging = true;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
+                    .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
+                        // Double-click: back to half and half.
+                        if event.click_count() == 2 {
+                            this.split = 0.5;
+                            cx.notify();
+                        }
+                    })),
+            )
+            .child(
+                div()
+                    .id("markdown-preview-side")
+                    .h_full()
+                    .min_w_0()
+                    .flex_1()
+                    .child(preview),
+            )
+            .into_any_element()
+    }
+
+    // MARK: Git gutter
+
+    /// Re-reads the file's index version in the background, then redraws the marks.
+    pub fn refresh_git_base(&mut self, cx: &mut Context<Self>) {
+        if self.state.is_none() {
+            return;
+        }
+        let (root, path) = (self.root.clone(), self.path.clone());
+        self._git_base_task = Some(cx.spawn(async move |this, cx| {
+            let base = cx.background_spawn(async move { scry_core::content::index_text(&root, &path) }).await;
+            this.update(cx, |this, cx| {
+                if this.git_base != base {
+                    this.git_base = base;
+                    this.update_gutter(cx);
+                }
+            })
+            .ok();
+        }));
+    }
+
+    /// Typing: redraw the marks once it pauses.
+    fn schedule_gutter(&mut self, cx: &mut Context<Self>) {
+        if self.git_base.is_none() && self.gutter.is_none() {
+            return;
+        }
+        self._gutter_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(100)).await;
+            this.update(cx, |this, cx| this.update_gutter(cx)).ok();
+        }));
+    }
+
+    /// The marks for the buffer against the index version (none without one): green added
+    /// lines, blue modified ones, a red marker where lines were deleted; the scrollbar's left lane
+    /// too.
+    fn update_gutter(&mut self, cx: &mut Context<Self>) {
+        let Some(state) = self.state.clone() else { return };
+        let text = state.read(cx).value().to_string();
+        let changes = self.git_base.as_deref().map(|base| scry_core::line_changes(base, &text)).unwrap_or_default();
+        if changes.is_empty() && self.gutter.is_none() {
+            return;
+        }
+        let dark = cx.global::<Theme>().is_dark;
+        let (added, modified, deleted): (gpui::Hsla, gpui::Hsla, gpui::Hsla) = (
+            gpui::rgb(0x2ea043).into(),
+            gpui::rgb(if dark { 0x0078d4 } else { 0x005fb8 }).into(),
+            gpui::rgb(0xf85149).into(),
+        );
+        let starts = gutter_line_starts(&text);
+        let at = |line: usize| starts.get(line).copied().unwrap_or(text.len());
+        let mut marks = Vec::new();
+        let mut ruler = Vec::new();
+        use gpui_kit::base::input::{GutterDecoration, OverviewRulerDecoration, OverviewRulerLane};
+        use scry_core::LineChangeKind;
+        for change in &changes {
+            let (range, color) = match change.kind {
+                LineChangeKind::Deleted => (at(change.lines.start)..at(change.lines.start), deleted),
+                LineChangeKind::Added => (at(change.lines.start)..at(change.lines.end), added),
+                LineChangeKind::Modified => (at(change.lines.start)..at(change.lines.end), modified),
+            };
+            marks.push(GutterDecoration::new(range.clone()).with_color(color));
+            ruler.push(OverviewRulerDecoration::new(range).with_lane(OverviewRulerLane::Left).with_color(color));
+        }
+        match &self.gutter {
+            Some((gutter, overview)) => {
+                gutter.set(marks, cx);
+                overview.set(ruler, cx);
+            }
+            None => {
+                let collections = state.update(cx, |s, cx| (s.create_gutter_decorations_collection(marks, cx), s.create_overview_ruler_decorations_collection(ruler, cx)));
+                self.gutter = Some(collections);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn gutter_marks(&self, cx: &gpui::App) -> Vec<std::ops::Range<usize>> {
+        self.gutter.as_ref().map(|(g, _)| g.get_ranges(cx)).unwrap_or_default()
+    }
+}
+
+/// Byte offset of each line's start (the git gutter's line numbers to ranges).
+fn gutter_line_starts(text: &str) -> Vec<usize> {
+    std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).collect()
+}
+
+impl FileEditor {
+    /// The completion list at the caret: below the line, or above it when there's no room, shifted
+    /// left so the labels line up with the word being typed (like VS Code).
+    fn render_completion(&self, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let menu = self.completion.as_ref().filter(|m| !m.is_empty())?;
+        let geometry = self.state.as_ref()?.read(cx).prepaint_caret_geometry()?;
+        let fonts = crate::settings::Fonts::get(cx).clone();
+        let height = px(menu.height((fonts.code_size * 1.65).round()));
+        let caret = geometry.cursor_bounds();
+        let char_width = fonts.code_size * 0.6;
+        let x = caret.origin.x - px(menu.query.chars().count() as f32 * char_width + 29.);
+        let top = caret.origin.y + geometry.scroll_offset().y;
+        let below = top + geometry.line_height() + px(2.);
+        let fits_below = below + height <= window.viewport_size().height - px(8.);
+        let (anchor, y) = if fits_below || top < height { (gpui::Anchor::TopLeft, below) } else { (gpui::Anchor::BottomLeft, top - px(2.)) };
+        let weak = cx.entity().downgrade();
+        let list = crate::completion::render(menu, theme, cx, move |index, window, cx| {
+            weak.update(cx, |this, cx| this.accept_completion(index, window, cx)).ok();
+        });
+        // VS Code's details panel beside the list: the selected item's signature and docs.
+        let details = menu
+            .shown
+            .get(menu.selected)
+            .and_then(|item| crate::completion::details_markdown(item, self.language.unwrap_or("text")))
+            .map(|markdown| crate::hover::parse(&markdown))
+            .filter(|blocks| !blocks.is_empty())
+            .map(|blocks| div().id("completion-details").max_w(px(440.)).occlude().child(crate::hover::render(&blocks, theme, cx, |_, _, _| {})));
+        let row = div()
+            .flex()
+            .gap_1()
+            .when(anchor == gpui::Anchor::TopLeft, |d| d.items_start())
+            .when(anchor != gpui::Anchor::TopLeft, |d| d.items_end())
+            .child(list)
+            .children(details);
+        Some(
+            gpui::deferred(gpui::anchored().anchor(anchor).position(gpui::point(x, y)).snap_to_window_with_margin(px(8.)).child(row))
+                .into_any_element(),
+        )
+    }
 }
 
 impl Render for FileEditor {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx).clone();
         // `size_full`: this view is cached, so it's laid out as its own root.
-        let root = div().flex().flex_col().size_full().min_h_0().bg(theme.editor);
+        let root = div()
+            .id("file-editor")
+            .relative()
+            .flex()
+            .flex_col()
+            .size_full()
+            .min_h_0()
+            .bg(theme.editor)
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::on_rename_symbol))
+            .on_action(cx.listener(Self::on_trigger_suggest))
+            .on_mouse_move(cx.listener(Self::on_editor_mouse_move))
+            .on_scroll(cx.listener(|this, _: &gpui::ScrollEvent, _, cx| {
+                if this.hover.take().is_some() {
+                    cx.notify();
+                }
+            }));
+        if self.hover.is_some() && self.state.as_ref().is_some_and(|s| !s.read(cx).focus_handle(cx).is_focused(window)) {
+            self.hover = None;
+        }
+        let hover_card = self.hover.as_ref().map(|hover| {
+            let card = div()
+                .id("hover-wrap")
+                // Leaving the card closes it (moving back over the word opens it again).
+                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                    if !*hovered {
+                        this.hover = None;
+                        cx.notify();
+                    }
+                }))
+                .child(crate::hover::render(&hover.blocks, &theme, cx, {
+                    let weak = cx.entity().downgrade();
+                    move |index, window, cx| {
+                        weak.update(cx, |this, cx| this.follow_hover_link(index, window, cx)).ok();
+                    }
+                }));
+            let corner = if hover.above { gpui::Anchor::BottomLeft } else { gpui::Anchor::TopLeft };
+            gpui::deferred(gpui::anchored().anchor(corner).position(hover.anchor).snap_to_window_with_margin(px(8.)).child(card)).into_any_element()
+        });
+        // Close the completion list when the editor loses focus or the cursor leaves the word.
+        if let (Some(menu), Some(state)) = (&self.completion, &self.state) {
+            let state = state.read(cx);
+            let text = state.value();
+            let caret = state.cursor().min(text.len());
+            let left_word = caret < menu.start || !text[menu.start..caret].chars().all(|c| c.is_alphanumeric() || c == '_');
+            if !state.focus_handle(cx).is_focused(window) || left_word {
+                self.completion = None;
+            }
+        }
+        let completion_list = self.render_completion(&theme, window, cx);
+        let body = self.state.clone().map(|state| self.render_body(&state, &theme, cx));
         match (&self.state, &self.blocked) {
-            (Some(state), _) => root.child(Editor::new(state).bordered(false).size_full()),
+            (Some(state), _) => root.children(body).children(completion_list).children(hover_card).when_some(self.rename.clone(), |d, (input, _)| {
+                // The rename box, just below the symbol like VS Code's rename widget: placed from
+                // where the editor drew the caret (window coordinates, as its completion menu does).
+                let anchor = state.read(cx).prepaint_caret_geometry().map(|g| {
+                    let caret = g.cursor_bounds();
+                    gpui::point(caret.origin.x - px(4.), caret.origin.y + g.scroll_offset().y + g.line_height() + px(4.))
+                });
+                let boxed = div()
+                        .id("rename-box")
+                        // A click anywhere else cancels, leaving focus where the click put it.
+                        .on_mouse_down_out(cx.listener(|this, _, window, cx| this.cancel_rename(false, window, cx)))
+                        .w(px(320.))
+                        .p_1p5()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme.focus_border)
+                        .bg(theme.side_bar)
+                        .shadow_md()
+                        .text_size(px(12.))
+                        .child(div().text_color(theme.description).child("Rename symbol: Enter to rename, Esc to cancel"))
+                        .child(
+                            div()
+                                .id("rename-input")
+                                .key_context("RenameBox")
+                                .on_action(cx.listener(Self::on_confirm_rename))
+                                .on_action(cx.listener(Self::on_cancel_rename))
+                                .flex()
+                                .items_center()
+                                .h(px(24.))
+                                .px_1p5()
+                                .rounded_sm()
+                                .bg(theme.input_bg)
+                                .border_1()
+                                .border_color(theme.input_border)
+                                .text_color(theme.foreground)
+                                .child(input),
+                        );
+                match anchor {
+                    Some(at) => d.child(gpui::deferred(gpui::anchored().position(at).snap_to_window_with_margin(px(8.)).child(boxed))),
+                    // Not laid out yet: the top of the editor.
+                    None => d.child(div().absolute().top(px(8.)).left(px(48.)).child(boxed)),
+                }
+            }),
             (None, Some(blocked)) => {
                 let text = match blocked {
                     Blocked::Binary => "Binary file: not shown in the editor".to_string(),
@@ -249,13 +1631,14 @@ mod tests {
         std::fs::write(dir.join("notes.txt"), "hello\n").unwrap();
         cx.update(|cx| {
             gpui_kit::init(cx);
+            cx.set_global(crate::settings::Settings::defaults());
             crate::theme::Theme::dark_2026().install(cx);
         });
         let window = cx.add_window(|_, _| gpui::Empty);
         let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
         let (rust, text) = vcx.update(|window, cx| {
-            let rust = cx.new(|cx| FileEditor::new(&dir, "src/main.rs".into(), window, cx));
-            let text = cx.new(|cx| FileEditor::new(&dir, "notes.txt".into(), window, cx));
+            let rust = cx.new(|cx| FileEditor::new(&dir, "src/main.rs".into(), None, window, cx));
+            let text = cx.new(|cx| FileEditor::new(&dir, "notes.txt".into(), None, window, cx));
             (rust, text)
         });
         vcx.update(|_, cx| {
@@ -264,6 +1647,391 @@ mod tests {
             assert_eq!(language(&text).as_ref(), "text");
             assert!(!rust.read(cx).is_dirty(), "loading isn't an edit");
         });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Opens `text` in a file tab with vim mode on, focuses it, and returns the tab and window.
+    fn vim_editor(cx: &mut gpui::TestAppContext, text: &str) -> (Entity<FileEditor>, gpui::VisualTestContext) {
+        let dir = std::env::temp_dir().join(format!("scry-vim-{}-{}", std::process::id(), text.len()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.rs"), text).unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(crate::settings::Settings::defaults());
+            crate::theme::Theme::dark_2026().install(cx);
+            crate::actions::bind_keys(cx);
+        });
+        let window = cx.add_window(|window, cx| FileEditor::new(&dir, "a.rs".into(), None, window, cx));
+        let editor = window.root(cx).unwrap();
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        vcx.update(|window, cx| editor.update(cx, |e, cx| e.focus(window, cx)));
+        vcx.run_until_parked();
+        (editor, vcx)
+    }
+
+    fn text_of(editor: &Entity<FileEditor>, vcx: &mut gpui::VisualTestContext) -> String {
+        vcx.update(|_, cx| editor.read(cx).state.as_ref().unwrap().read(cx).value().to_string())
+    }
+
+    #[gpui::test]
+    fn vim_keys_edit_the_real_editor(cx: &mut gpui::TestAppContext) {
+        let (editor, mut vcx) = vim_editor(cx, "one two three\nsecond");
+        assert_eq!(vcx.update(|_, cx| editor.read(cx).vim_status(cx)).map(|s| s.0), Some("NORMAL"));
+        // Normal-mode letters edit through vim, not typing.
+        vcx.simulate_keystrokes("d w");
+        assert_eq!(text_of(&editor, &mut vcx), "two three\nsecond");
+        // Insert mode types into the editor; Esc (which the editor binds too) comes back to vim.
+        vcx.simulate_keystrokes("A");
+        vcx.simulate_input("!");
+        vcx.simulate_keystrokes("escape");
+        assert_eq!(text_of(&editor, &mut vcx), "two three!\nsecond");
+        assert_eq!(vcx.update(|_, cx| editor.read(cx).vim_status(cx)).map(|s| s.0), Some("NORMAL"));
+        // dd, then undo through the editor's own history.
+        vcx.simulate_keystrokes("d d");
+        assert_eq!(text_of(&editor, &mut vcx), "second");
+        vcx.simulate_keystrokes("u");
+        vcx.run_until_parked();
+        assert_eq!(text_of(&editor, &mut vcx), "two three!\nsecond");
+        assert!(vcx.update(|_, cx| editor.read(cx).is_dirty()), "vim edits count as edits");
+    }
+
+    #[gpui::test]
+    fn ex_commands_save_and_close(cx: &mut gpui::TestAppContext) {
+        let (editor, mut vcx) = vim_editor(cx, "keep\ndrop");
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let sink = events.clone();
+        vcx.update(|_, cx| {
+            cx.subscribe(&editor, move |_, event: &FileEditorEvent, _| {
+                if let FileEditorEvent::Close = event {
+                    sink.borrow_mut().push("close");
+                }
+            })
+            .detach();
+        });
+        vcx.simulate_keystrokes("j d d shift-;->: w enter");
+        let path = vcx.update(|_, cx| editor.read(cx).abs.clone());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "keep", ":w wrote the file");
+        assert!(!vcx.update(|_, cx| editor.read(cx).is_dirty()));
+        vcx.simulate_keystrokes("shift-;->: q enter");
+        assert_eq!(*events.borrow(), ["close"], ":q asks to close the tab");
+    }
+
+    #[gpui::test]
+    fn grn_starts_a_rename(cx: &mut gpui::TestAppContext) {
+        let (editor, mut vcx) = vim_editor(cx, "let x = 1;");
+        let messages = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let sink = messages.clone();
+        vcx.update(|_, cx| {
+            cx.subscribe(&editor, move |_, event: &FileEditorEvent, _| {
+                if let FileEditorEvent::Message(text, _) = event {
+                    sink.borrow_mut().push(text.clone());
+                }
+            })
+            .detach();
+        });
+        vcx.simulate_keystrokes("w g r n");
+        // No server in this test: the rename path says so (and nothing was typed or changed).
+        assert_eq!(*messages.borrow(), ["No language server for this file"]);
+        assert_eq!(text_of(&editor, &mut vcx), "let x = 1;");
+    }
+
+    /// Opens the rename box directly (no server needed) and focuses it.
+    fn open_rename_box(editor: &Entity<FileEditor>, vcx: &mut gpui::VisualTestContext) {
+        vcx.update(|window, cx| {
+            editor.update(cx, |e, cx| {
+                let input = cx.new(|cx| TextInput::new("New name", cx));
+                input.update(cx, |i, cx| {
+                    i.set_text("x", cx);
+                    i.focus(window, cx);
+                });
+                e.rename = Some((input, 4));
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn escape_cancels_the_rename_box(cx: &mut gpui::TestAppContext) {
+        let (editor, mut vcx) = vim_editor(cx, "let x = 1;");
+        crate::text_input::bind_keys_for_test(&mut vcx);
+        open_rename_box(&editor, &mut vcx);
+        assert!(vcx.update(|_, cx| editor.read(cx).rename.is_some()));
+        vcx.simulate_keystrokes("escape");
+        assert!(vcx.update(|_, cx| editor.read(cx).rename.is_none()), "Esc closed the rename box");
+        assert_eq!(text_of(&editor, &mut vcx), "let x = 1;");
+
+        // A click somewhere else cancels it too.
+        open_rename_box(&editor, &mut vcx);
+        vcx.simulate_click(gpui::point(gpui::px(600.), gpui::px(400.)), gpui::Modifiers::none());
+        assert!(vcx.update(|_, cx| editor.read(cx).rename.is_none()), "a click outside closed the rename box");
+    }
+
+    /// The completion list end to end, with words from the file (no language server needed).
+    #[gpui::test]
+    fn completion_list_opens_moves_closes_and_inserts(cx: &mut gpui::TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("scry-complete-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("notes.txt"), "tab_index tab_count other").unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(crate::settings::Settings::defaults());
+            crate::theme::Theme::dark_2026().install(cx);
+            crate::actions::bind_keys(cx);
+        });
+        let manager = cx.new(|_| crate::lsp::LspManager::new(dir.clone()));
+        let weak = manager.downgrade();
+        let root = dir.clone();
+        let window = cx.add_window(move |window, cx| FileEditor::new(&root, "notes.txt".into(), Some(weak), window, cx));
+        let editor = window.root(cx).unwrap();
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        vcx.update(|window, cx| editor.update(cx, |e, cx| e.focus(window, cx)));
+        let shown = |vcx: &mut gpui::VisualTestContext| {
+            vcx.run_until_parked();
+            vcx.update(|_, cx| editor.read(cx).completion.as_ref().map(|m| (m.shown.iter().map(|i| i.label.clone()).collect::<Vec<_>>(), m.selected)))
+        };
+
+        vcx.simulate_keystrokes("o");
+        vcx.simulate_input("ta");
+        assert_eq!(shown(&mut vcx), Some((vec!["tab_count".to_string(), "tab_index".to_string()], 0)));
+        vcx.simulate_keystrokes("down");
+        assert_eq!(shown(&mut vcx).unwrap().1, 1, "down moves the selection (not the cursor)");
+        vcx.simulate_keystrokes("up");
+        assert_eq!(shown(&mut vcx).unwrap().1, 0);
+        // Esc closes the list but stays in Insert mode; the next Esc is vim's.
+        vcx.simulate_keystrokes("escape");
+        assert_eq!(shown(&mut vcx), None);
+        assert_eq!(vcx.update(|_, cx| editor.read(cx).vim.mode), Mode::Insert);
+        vcx.simulate_input("b_i");
+        assert_eq!(shown(&mut vcx).map(|s| s.0), Some(vec!["tab_index".to_string()]), "fuzzy: b_i");
+        vcx.simulate_keystrokes("enter");
+        assert_eq!(text_of(&editor, &mut vcx), "tab_index tab_count other\ntab_index");
+        assert_eq!(shown(&mut vcx), None);
+        vcx.simulate_keystrokes("escape");
+        assert_eq!(vcx.update(|_, cx| editor.read(cx).vim.mode), Mode::Normal);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The git gutter against the index: a modified line, then a deletion, then staging clears it.
+    #[gpui::test]
+    fn git_gutter_marks_changes_against_the_index(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let dir = std::env::temp_dir().join(format!("scry-gutter-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| scry_core::git::run(args, &dir).unwrap();
+        git(&["init", "--quiet"]);
+        std::fs::write(dir.join("a.txt"), "a\nb\nc\nd\n").unwrap();
+        git(&["add", "a.txt"]);
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(crate::settings::Settings::defaults());
+            crate::theme::Theme::dark_2026().install(cx);
+        });
+        let root = dir.clone();
+        let window = cx.add_window(move |window, cx| FileEditor::new(&root, "a.txt".into(), None, window, cx));
+        let editor = window.root(cx).unwrap();
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let settle = |vcx: &mut gpui::VisualTestContext| {
+            for _ in 0..20 {
+                vcx.executor().advance_clock(std::time::Duration::from_millis(150));
+                vcx.run_until_parked();
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        settle(&mut vcx);
+        assert_eq!(vcx.update(|_, cx| editor.read(cx).git_base.clone()).as_deref(), Some("a\nb\nc\nd\n"));
+        assert_eq!(vcx.update(|_, cx| editor.read(cx).gutter_marks(cx)), Vec::<std::ops::Range<usize>>::new());
+
+        let replace = |vcx: &mut gpui::VisualTestContext, range: std::ops::Range<usize>, text: &str| {
+            let text = text.to_string();
+            vcx.update(|window, cx| {
+                let state = editor.read(cx).state.clone().unwrap();
+                state.update(cx, |s, cx| {
+                    s.set_selected_range(range, cx);
+                    s.replace(text, window, cx);
+                });
+            });
+        };
+        replace(&mut vcx, 2..3, "B"); // line 1 modified
+        settle(&mut vcx);
+        assert_eq!(vcx.update(|_, cx| editor.read(cx).gutter_marks(cx)), vec![2..4]);
+        replace(&mut vcx, 6..8, ""); // "d\n" deleted at the end
+        settle(&mut vcx);
+        assert_eq!(text_of(&editor, &mut vcx), "a\nB\nc\n");
+        assert_eq!(vcx.update(|_, cx| editor.read(cx).gutter_marks(cx)), vec![2..4, 6..6], "deletion marker below the last line");
+
+        // Save and stage: the index matches, the marks go.
+        vcx.update(|_, cx| editor.update(cx, |e, cx| e.save(cx))).unwrap();
+        git(&["add", "a.txt"]);
+        vcx.update(|window, cx| editor.update(cx, |e, cx| e.check_disk(window, cx)));
+        settle(&mut vcx);
+        assert_eq!(vcx.update(|_, cx| editor.read(cx).gutter_marks(cx)), Vec::<std::ops::Range<usize>>::new());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ⌘K V and ⌘⇧V toggle the Markdown preview, before vim sees the `v`.
+    #[gpui::test]
+    fn markdown_preview_keys(cx: &mut gpui::TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("scry-preview-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("README.md"), "# Title\n\nSome `code`.\n").unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(crate::settings::Settings::defaults());
+            crate::theme::Theme::dark_2026().install(cx);
+            crate::actions::bind_keys(cx);
+        });
+        let root = dir.clone();
+        let window = cx.add_window(move |window, cx| FileEditor::new(&root, "README.md".into(), None, window, cx));
+        let editor = window.root(cx).unwrap();
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        vcx.update(|window, cx| editor.update(cx, |e, cx| e.focus(window, cx)));
+        let state = |vcx: &mut gpui::VisualTestContext| vcx.update(|_, cx| (editor.read(cx).preview, editor.read(cx).vim.mode));
+        assert!(vcx.update(|_, cx| editor.read(cx).is_markdown()));
+
+        vcx.simulate_keystrokes("cmd-k v");
+        assert_eq!(state(&mut vcx), (Preview::Side, Mode::Normal), "side preview; `v` wasn't Visual mode");
+        vcx.simulate_keystrokes("cmd-k v");
+        assert_eq!(state(&mut vcx).0, Preview::Off, "again: back to the editor");
+        vcx.simulate_keystrokes("cmd-shift-v");
+        assert_eq!(state(&mut vcx).0, Preview::Only);
+        // The preview alone still takes the keys (the tab holds focus).
+        vcx.simulate_keystrokes("cmd-shift-v");
+        assert_eq!(state(&mut vcx).0, Preview::Off);
+        // A plain `v` is still Visual mode.
+        vcx.simulate_keystrokes("v");
+        assert!(matches!(state(&mut vcx).1, Mode::Visual { .. }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The side preview follows the editor's scrolling, block by block.
+    #[gpui::test]
+    fn side_preview_follows_editor_scrolling(cx: &mut gpui::TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("scry-preview-sync-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut doc = String::new();
+        for i in 0..60 {
+            doc.push_str(&format!("## Section {i}\n\nParagraph {i} with `code`.\n\n"));
+        }
+        std::fs::write(dir.join("long.md"), &doc).unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(crate::settings::Settings::defaults());
+            crate::theme::Theme::dark_2026().install(cx);
+            crate::actions::bind_keys(cx);
+        });
+        let root = dir.clone();
+        let window = cx.add_window(move |window, cx| FileEditor::new(&root, "long.md".into(), None, window, cx));
+        let editor = window.root(cx).unwrap();
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        vcx.update(|window, cx| editor.update(cx, |e, cx| e.focus(window, cx)));
+        vcx.simulate_keystrokes("cmd-k v");
+        vcx.run_until_parked();
+        assert_eq!(vcx.update(|_, cx| editor.read(cx).md_preview.block_count()), 120, "a heading and a paragraph per section");
+
+        // Scroll the editor so line 40 (`## Section 10`) is at the top.
+        let line_height = vcx.update(|_, cx| editor.read(cx).state.as_ref().unwrap().read(cx).prepaint_caret_geometry().unwrap().line_height());
+        vcx.update(|_, cx| {
+            let state = editor.read(cx).state.clone().unwrap();
+            state.update(cx, |s, cx| s.set_scroll_offset(gpui::point(px(0.), -line_height * 40.), cx));
+        });
+        for _ in 0..4 {
+            vcx.run_until_parked();
+            vcx.update(|window, _| window.refresh());
+        }
+        let top = vcx.update(|_, cx| editor.read(cx).md_preview.list.logical_scroll_top());
+        assert_eq!(top.item_ix, 20, "the `## Section 10` block is at the top of the preview");
+
+        // A wheel over the preview scrolls the editor with it, and the preview stays put.
+        let bounds = vcx.update(|_, cx| editor.read(cx).split_bounds.get());
+        let over_preview = gpui::point(bounds.origin.x + bounds.size.width * 0.75, bounds.origin.y + bounds.size.height * 0.5);
+        vcx.simulate_event(gpui::ScrollEvent {
+            position: over_preview,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-600.))),
+            ..Default::default()
+        });
+        for _ in 0..4 {
+            vcx.run_until_parked();
+            vcx.update(|window, _| window.refresh());
+        }
+        let preview_line = vcx.update(|_, cx| editor.read(cx).md_preview.top_line()).unwrap();
+        let editor_line = vcx.update(|_, cx| editor.read(cx).editor_top_line(cx)).unwrap();
+        assert!(preview_line > 41.0, "the preview scrolled down: {preview_line}");
+        assert!((editor_line - preview_line).abs() < 0.6, "the editor followed: editor {editor_line}, preview {preview_line}");
+        for _ in 0..3 {
+            vcx.run_until_parked();
+            vcx.update(|window, _| window.refresh());
+        }
+        let settled = vcx.update(|_, cx| editor.read(cx).md_preview.top_line()).unwrap();
+        assert!((settled - preview_line).abs() < 0.01, "no echo back to the preview: {preview_line} → {settled}");
+
+        // Any other way the preview moves (its scrollbar sets the list's position) leads too.
+        let settle = |vcx: &mut gpui::VisualTestContext| {
+            for _ in 0..4 {
+                vcx.run_until_parked();
+                vcx.update(|window, _| window.refresh());
+            }
+        };
+        vcx.update(|_, cx| editor.read(cx).md_preview.list.scroll_to(gpui::ListOffset { item_ix: 60, offset_in_item: px(0.) }));
+        settle(&mut vcx);
+        let editor_line = vcx.update(|_, cx| editor.read(cx).editor_top_line(cx)).unwrap();
+        assert!((editor_line - 120.0).abs() < 0.6, "block 60 is `## Section 30` on line 120: editor at {editor_line}");
+
+        // At the end both sides stop short (neither scrolls past its last line), each at its own
+        // limit; the preview isn't pulled back to the editor's.
+        vcx.update(|_, cx| editor.read(cx).md_preview.list.scroll_to(gpui::ListOffset { item_ix: 110, offset_in_item: px(0.) }));
+        settle(&mut vcx);
+        let preview_end = vcx.update(|_, cx| editor.read(cx).md_preview.list.logical_scroll_top());
+        settle(&mut vcx);
+        settle(&mut vcx);
+        assert_eq!(vcx.update(|_, cx| editor.read(cx).md_preview.list.logical_scroll_top()), preview_end, "the preview stays at its end");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With sections folded, the preview still follows by file line (through the display map).
+    #[gpui::test]
+    fn side_preview_sync_counts_folded_lines(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let dir = std::env::temp_dir().join(format!("scry-preview-fold-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut doc = String::new();
+        for i in 0..60 {
+            doc.push_str(&format!("## Section {i}\n\nParagraph {i}.\n\n"));
+        }
+        std::fs::write(dir.join("long.md"), &doc).unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(crate::settings::Settings::defaults());
+            crate::theme::Theme::dark_2026().install(cx);
+            crate::actions::bind_keys(cx);
+        });
+        let root = dir.clone();
+        let window = cx.add_window(move |window, cx| FileEditor::new(&root, "long.md".into(), None, window, cx));
+        let editor = window.root(cx).unwrap();
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        vcx.update(|window, cx| editor.update(cx, |e, cx| e.focus(window, cx)));
+        vcx.simulate_keystrokes("cmd-k v");
+        let frames = |vcx: &mut gpui::VisualTestContext| {
+            for _ in 0..6 {
+                vcx.executor().advance_clock(std::time::Duration::from_millis(200));
+                vcx.run_until_parked();
+                vcx.update(|window, _| window.refresh());
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        frames(&mut vcx);
+        // Fold sections 0–9: each then shows two rows (heading, blank line).
+        let state = vcx.update(|_, cx| editor.read(cx).state.clone().unwrap());
+        let folded = vcx.update(|_, cx| state.update(cx, |s, cx| (0..10).filter(|i| s.set_folded(i * 4, true, cx)).count()));
+        assert_eq!(folded, 10, "section folds from the Markdown adapter");
+        frames(&mut vcx);
+        // Display row 20 is file line 40, `## Section 10`.
+        let line_height = vcx.update(|_, cx| state.read(cx).prepaint_caret_geometry().unwrap().line_height());
+        vcx.update(|_, cx| state.update(cx, |s, cx| s.set_scroll_offset(gpui::point(px(0.), -line_height * 20.), cx)));
+        frames(&mut vcx);
+        assert_eq!(vcx.update(|_, cx| editor.read(cx).editor_top_line(cx)), Some(40.0));
+        assert_eq!(vcx.update(|_, cx| editor.read(cx).md_preview.list.logical_scroll_top().item_ix), 20, "`## Section 10` at the preview's top");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -21,21 +21,21 @@ using your preferred editor with a single click.
   - `scry <path>` while running adds a tab to the open window (single instance)
   - Background tabs show when their repo has new changes
   - Open tabs are restored on relaunch
-- AI agent panel: an embedded terminal on the right of each project tab
+- AI agent panel: a tabbed terminal on the right of each project tab
   - Starts in the repo root; run any agent in it (claude, codex, aider, ...)
-  - Each project tab has its own terminal session, kept alive when you switch tabs
+  - Each project tab has its own terminals, kept alive when you switch tabs
   - Optional startup command (`agent_command = "claude"`): the shell runs it with your interactive
     setup (`$SHELL -l -i -c '<cmd>; exec $SHELL -l'`) and stays open as a normal shell afterwards
-  - The panel header shows the running program's title; restart and clear buttons; when the shell
-    exits, Enter restarts it
+  - The panel's top row is a tab bar: one tab per terminal, titled by the running program (falling
+    back to `Agent` / `Terminal N`); a `+` at the right opens a new login shell in the repo root.
+    Tabs close with their `×` (the last one reopens a fresh agent shell); restart and clear act on
+    the active tab. When the shell exits, Enter restarts it
   - Full terminal support: colors, mouse, scrollback, copy/paste, resize
     - Drag to select (⌥ for a rectangle), double-click a word, triple-click a line, ⌘A all; ⌘C
       copies with soft-wrapped lines joined; ⌘V pastes (bracketed when the program asks)
     - Programs that track the mouse (vim, htop, agents) get clicks and the wheel in their own
       protocol; hold Shift to select instead. Full-screen programs without mouse support get
       arrow keys from the wheel; otherwise the wheel scrolls the scrollback
-  - Sessions: the panel's icon strip lists the agent's shell plus one entry per terminal editor;
-    click to switch
 - Vim mode: vim-style keys across the file list and the diff view (the diff stays read-only)
   - Motions: `hjkl`, `w b e`, `0 ^ $`, `gg G`, `{ }`, `Ctrl-d/u/f/b`, counts (`5j`)
   - Search: `/ ?`, `n N`, `* #`
@@ -112,8 +112,8 @@ using your preferred editor with a single click.
     its default with a note in the status bar
   - No `editor` set: `$VISUAL`, `$EDITOR`, then the first installed of VS Code, Cursor, Zed, Sublime,
     then macOS `open`. Commands are split like a shell command but never run through a shell
-  - Terminal editors (nvim, vim, hx, nano, …) open in a new session in the agent panel (labelled
-    `file:line`), which closes when the editor exits and returns to the agent
+  - Terminal editors (nvim, vim, hx, nano, …) open in a new tab in the agent panel (titled
+    `file:line`), which closes when the editor exits and returns to a neighbouring tab
 - Open in editor: Enter / `o` / double-click in the file list, ⌘E, Enter / `o` in the diff, the
   breadcrumb button (at the current change), or double-click a diff line (at that line)
 - Packaging: `scripts/bundle.sh` builds `build/Scry.app` (release binary, Info.plist, `.icns` from
@@ -128,10 +128,10 @@ using your preferred editor with a single click.
 +--------------------------------------------------------------------------------------------+
 | ● ● ●  ▪ scry  main ×   ▪ api  feat/x ●   +                            [◧] [◫▤] [◨]     |  title bar + tabs
 |  ╭───────────────╮ ╭─────────────────────────────────────────╮ ╭──────────────────────────╮ |
-|  │ [⎇]           │ │ scry › app.rs                   [‹] [›] │ │ [>_]                     │ |  card top rows
-|  │ Source Control⋯│ │                                         │ │ Agent            [↻] [⌫] │ |
-|  │ ▾ Staged    1 │ │  12  let a = 1       │  12  let a = 1     │ │ $ claude                 │ |
-|  │   app.rs    M │ │  13 -let b = 2       │  13 +let b = 3     │ │ > fix the bug            │ |
+|  │ [⎇]           │ │ scry › app.rs                   [‹] [›] │ │ Agent ×  claude × +  ↻ ⌫ │ |  card top rows
+|  │ Source Control⋯│ │                                         │ │ $ claude                 │ |
+|  │ ▾ Staged    1 │ │  12  let a = 1       │  12  let a = 1     │ │ > fix the bug            │ |
+|  │   app.rs    M │ │  13 -let b = 2       │  13 +let b = 3     │ │                          │ |
 |  │ ▾ Changes   3 │ │                                         │ │                          │ |
 |  │ [⌕ Filter   ] │ │                                         │ │                          │ |
 |  ╰───────────────╯ ╰─────────────────────────────────────────╯ ╰──────────────────────────╯ |
@@ -182,9 +182,12 @@ Each part of the mockup maps to the VS Code element it should feel like:
   - VS Code diff colors: line backgrounds plus stronger word-level highlights; overview ruler with
     change markers; "⋯ N unchanged lines" for long unchanged stretches
   - Breadcrumb above the diff (`file › folder`) with ‹ › buttons for previous/next change
-- **AI agent panel = VS Code's secondary side bar** holding a terminal: icon strip (one icon per
-  terminal session), then an "Agent" title row with restart and clear buttons; terminal colors from
-  the theme's terminal palette
+- **AI agent panel = VS Code's secondary side bar** holding a tabbed terminal: a tab bar on top
+  shaped like the project tabs (30 px bar, a shade darker than the panel; the active tab in the editor colour
+  with rounded top corners and concave flares at the bottom, flowing into the terminal below; `×`
+  on the active tab and on hover; tabs share the width and truncate titles), then `+` to open a new
+  shell, with restart and clear at the right; the terminal uses the editor background and the
+  theme's terminal palette
 - **Status bar**: VS Code's status bar without a border, on the window background (small
   Codicons, compact labels)
 

@@ -21,6 +21,8 @@ pub struct Theme {
     pub tab_inactive_fg: Rgba,
     pub tab_active_border_top: Rgba,
     pub tab_hover_bg: Rgba,
+    /// Background of the terminal panel's tab bar (a shade darker than the panel).
+    pub tab_bar_bg: Rgba,
 
     pub side_bar: Rgba,
     pub side_bar_title: Rgba,
@@ -106,6 +108,7 @@ impl Theme {
             tab_inactive_fg: rgb(0x8c8c8c),
             tab_active_border_top: rgb(0x3994bc),
             tab_hover_bg: rgb(0x121314),
+            tab_bar_bg: rgb(0x161718),
 
             side_bar: rgb(0x191a1b),
             side_bar_title: rgb(0xbfbfbf),
@@ -175,6 +178,7 @@ impl Theme {
             tab_inactive_fg: rgb(0x606060),
             tab_active_border_top: rgb(0x000000),
             tab_hover_bg: rgb(0xffffff),
+            tab_bar_bg: rgb(0xf0f0f3),
 
             side_bar: rgb(0xfafafd),
             side_bar_title: rgb(0x202020),

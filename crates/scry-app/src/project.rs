@@ -16,6 +16,7 @@ use crate::terminal::{TerminalEvent, TerminalView};
 use crate::file_list::{FileList, FileListEvent, status_color};
 use crate::icons::{self, icon};
 use crate::settings::Fonts;
+use crate::tab_strip;
 use crate::theme::Theme;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,6 +57,8 @@ const MAX_AGENT: f32 = 900.0;
 const MIN_DIFF: f32 = 360.0;
 const STATUS_BAR_HEIGHT: f32 = 24.0;
 const ICON_STRIP_HEIGHT: f32 = 32.0;
+/// Height of the terminal panel's tab bar.
+const TERMINAL_TAB_HEIGHT: f32 = 30.0;
 const TITLE_ROW_HEIGHT: f32 = 30.0;
 
 /// The file watcher's state, shown in the status bar.
@@ -98,9 +101,11 @@ pub struct Project {
     pending_flash: Vec<String>,
     _watcher: Option<RepoWatcher>,
     _watch_task: Option<Task<()>>,
-    /// Terminal sessions in the agent panel: the agent's shell first, then any terminal editors.
+    /// Terminal tabs in the agent panel: the agent's shell first, then + shells and editors.
     pub terminals: Vec<Entity<TerminalView>>,
     pub active_terminal: usize,
+    /// Next number for a `+`-created shell's default title ("Terminal 1", "Terminal 2", …).
+    next_terminal: usize,
     /// A short message in the status bar (e.g. "Opened in code"), and whether it's an error.
     message: Option<(String, bool)>,
     _message_task: Option<Task<()>>,
@@ -137,6 +142,7 @@ impl Project {
             _message_task: None,
             terminals: Vec::new(),
             active_terminal: 0,
+            next_terminal: 1,
         };
         let agent_command = cx.global::<Settings>().config.agent_command.clone();
         let agent = cx.new(|cx| TerminalView::new(terminal_root, agent_command, cx));
@@ -384,22 +390,68 @@ impl Project {
 
     /// Adds a terminal session to the agent panel and makes it the visible one.
     fn add_terminal(&mut self, terminal: Entity<TerminalView>, cx: &mut Context<Self>) {
-        // Only the title matters to the project; terminal output redraws just the terminal view.
+        self.watch_terminal(terminal.clone(), cx);
+        self.terminals.push(terminal);
+        self.active_terminal = self.terminals.len() - 1;
+        cx.notify();
+    }
+
+    /// Redraws the tab bar when the title changes, and drops terminal-editor tabs when they exit.
+    /// Only the title matters to the project; terminal output redraws just the terminal view.
+    fn watch_terminal(&mut self, terminal: Entity<TerminalView>, cx: &mut Context<Self>) {
         cx.subscribe(&terminal, |this, terminal, event, cx| match event {
             TerminalEvent::TitleChanged => cx.notify(),
-            // An editor session ended: remove it and go back to the agent.
+            // An editor session ended: close its tab, wherever it is (tab 0 isn't always the agent).
             TerminalEvent::Exited => {
-                if let Some(index) = this.terminals.iter().position(|t| *t == terminal).filter(|&i| i > 0) {
-                    this.terminals.remove(index);
-                    this.active_terminal = 0;
-                    cx.notify();
+                if let Some(index) = this.terminals.iter().position(|t| *t == terminal) {
+                    this.close_terminal(index, cx);
                 }
             }
         })
         .detach();
-        self.terminals.push(terminal);
-        self.active_terminal = self.terminals.len() - 1;
+    }
+
+    /// Opens a new plain login shell in the panel (spec: + button).
+    pub fn new_terminal(&mut self, cx: &mut Context<Self>) {
+        let title = format!("Terminal {}", self.next_terminal);
+        self.next_terminal += 1;
+        let terminal = cx.new(|cx| TerminalView::new_shell(self.repository.root().to_path_buf(), title, cx));
+        self.add_terminal(terminal, cx);
+    }
+
+    /// Closes a terminal tab, killing its process. The last tab is replaced by a fresh agent shell
+    /// rather than leaving the pane empty.
+    pub fn close_terminal(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.terminals.len() {
+            return;
+        }
+        if self.terminals.len() == 1 {
+            let agent_command = cx.global::<Settings>().config.agent_command.clone();
+            let terminal = cx.new(|cx| TerminalView::new(self.repository.root().to_path_buf(), agent_command, cx));
+            self.terminals[0] = terminal.clone();
+            self.active_terminal = 0;
+            terminal.update(cx, |t, cx| t.focus_next_render(cx));
+            self.watch_terminal(terminal, cx);
+            cx.notify();
+            return;
+        }
+        let was_active = index == self.active_terminal;
+        self.terminals.remove(index);
+        self.active_terminal = active_after_removal(self.active_terminal, index);
+        if was_active {
+            // The focused terminal is gone: keep typing in the one that takes its place.
+            self.active_terminal_view().clone().update(cx, |t, cx| t.focus_next_render(cx));
+        }
         cx.notify();
+    }
+
+    /// Selects the tab showing `terminal` (if it's still open) and focuses it.
+    fn select_terminal(&mut self, terminal: &Entity<TerminalView>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(index) = self.terminals.iter().position(|t| t == terminal) {
+            self.active_terminal = index;
+            terminal.read(cx).focus(window);
+            cx.notify();
+        }
     }
 
     fn active_terminal_view(&self) -> &Entity<TerminalView> {
@@ -677,8 +729,6 @@ impl Project {
 
     fn render_agent(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let terminal = self.active_terminal_view().clone();
-        // The running program's title (OSC 0/2), e.g. "claude", else "Agent".
-        let title = terminal.read(cx).title.clone().unwrap_or_else(|| "Agent".into());
         let restart = div()
             .id("restart-terminal")
             .child(icon_button(theme, icons::REFRESH, true))
@@ -693,49 +743,133 @@ impl Project {
                 let terminal = this.active_terminal_view().clone();
                 terminal.update(cx, |t, cx| t.clear(cx));
             }));
+        let add = div()
+            .id("new-terminal")
+            .child(icon_button(theme, icons::ADD, true))
+            .on_click(cx.listener(|this, _, _, cx| this.new_terminal(cx)));
 
-        // One entry per session: the agent's shell, then terminal editors (labelled with the file).
-        let sessions: Vec<AnyElement> = self
-            .terminals
-            .iter()
-            .enumerate()
-            .map(|(index, view)| {
-                let active = index == self.active_terminal;
-                let label = view.read(cx).label.clone();
-                div()
-                    .id(("terminal-session", index))
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .h(px(26.))
-                    .px_1()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .when(active, |d| d.bg(theme.button_hover_bg))
-                    .hover(|d| d.bg(theme.button_hover_bg))
-                    .child(
-                        icon(if index == 0 { icons::TERMINAL } else { icons::FILE }, 16.)
-                            .text_color(if active { theme.foreground } else { theme.description }),
-                    )
-                    .when_some(label, |d, label| {
-                        d.child(div().text_size(px(11.)).text_color(if active { theme.foreground } else { theme.description }).child(label))
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.active_terminal = index;
-                        let terminal = this.active_terminal_view().clone();
-                        terminal.read(cx).focus(window);
-                        cx.notify();
-                    }))
-                    .into_any_element()
-            })
-            .collect();
+        // Tabs shaped like the project tabs in the title bar: the active one in the terminal's
+        // (editor) colour with rounded top corners and flares curving out at the bottom, so it
+        // flows into the terminal below.
+        let mut tabs = div()
+            .id("terminal-tabs")
+            .flex()
+            .flex_row()
+            .items_end()
+            .h_full()
+            .min_w_0()
+            .flex_shrink()
+            // Room for the outer tabs' flares.
+            .px(px(tab_strip::RADIUS))
+            .overflow_x_scroll();
+        // Each tab gets at most an equal share of the bar (titles truncate), so short titles
+        // keep their natural width and all tabs stay visible; past 80 px each, the bar scrolls.
+        let actions_width = 80. + 2. * tab_strip::RADIUS;
+        let share = (self.agent_width - actions_width) / self.terminals.len().max(1) as f32;
+        let max_width = share.clamp(80., 220.);
+        for (index, view) in self.terminals.iter().enumerate() {
+            tabs = tabs.child(self.render_terminal_tab(index, view, theme, max_width, cx));
+        }
+        let actions = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h_full()
+            .pl_1()
+            .pr_1()
+            .gap_0p5()
+            .child(add)
+            .child(restart)
+            .child(clear);
+
+        let tab_bar = div()
+            .relative()
+            .flex()
+            .flex_none()
+            .h(px(TERMINAL_TAB_HEIGHT))
+            .bg(theme.tab_bar_bg)
+            .child(tabs)
+            .child(div().flex_1())
+            .child(actions);
 
         card(theme)
             .w(px(self.agent_width))
             .flex_none()
-            .child(icon_strip(theme, sessions))
-            .child(title_row(theme, title, vec![restart.into_any_element(), clear.into_any_element()]))
+            .child(tab_bar)
             .child(cached(terminal))
+    }
+
+    /// One terminal tab, VS Code style: icon, title, and a close button (shown on the active tab,
+    /// and on hover for the others; its space is always kept so titles don't shift).
+    fn render_terminal_tab(
+        &self,
+        index: usize,
+        view: &Entity<TerminalView>,
+        theme: &Theme,
+        max_width: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let active = index == self.active_terminal;
+        let (title, editor) = {
+            let view = view.read(cx);
+            (view.display_title(), view.label.is_some())
+        };
+        let group = format!("terminal-tab-{index}");
+        let fg = if active { theme.tab_active_fg } else { theme.tab_inactive_fg };
+
+        let close = div()
+            .id(("close-terminal", index))
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(px(18.))
+            .rounded_sm()
+            .hover(|s| s.bg(theme.button_hover_bg))
+            .child(icon(icons::CLOSE, 14.).text_color(fg))
+            .when(!active, |d| d.invisible().group_hover(group.clone(), |s| s.visible()))
+            .on_click({
+                // Look the tab up when clicked: tabs may have shifted since this frame was drawn.
+                let view = view.clone();
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    if let Some(index) = this.terminals.iter().position(|t| *t == view) {
+                        this.close_terminal(index, cx);
+                    }
+                })
+            });
+
+        div()
+            .id(("terminal-tab", index))
+            .group(group)
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(6.))
+            .h(px(TERMINAL_TAB_HEIGHT - 4.))
+            .rounded_t(px(tab_strip::RADIUS))
+            .min_w(px(80.))
+            .max_w(px(max_width))
+            .pl(px(10.))
+            .pr(px(4.))
+            .cursor_pointer()
+            .text_size(px(13.))
+            .text_color(fg)
+            .relative()
+            .when(active, |d| {
+                d.bg(theme.tab_active_bg)
+                    .child(tab_strip::flare(tab_strip::Side::Left, theme.tab_active_bg, theme.tab_bar_bg))
+                    .child(tab_strip::flare(tab_strip::Side::Right, theme.tab_active_bg, theme.tab_bar_bg))
+            })
+            .when(!active, |d| d.hover(|s| s.bg(theme.button_hover_bg).text_color(theme.tab_active_fg)))
+            .child(icon(if editor { icons::FILE } else { icons::TERMINAL }, 14.).text_color(fg))
+            .child(div().flex_1().min_w_0().truncate().child(title))
+            .child(close)
+            .on_click({
+                let view = view.clone();
+                cx.listener(move |this, _, window, cx| this.select_terminal(&view, window, cx))
+            })
+            .into_any_element()
     }
 
     fn render_status_bar(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
@@ -880,7 +1014,7 @@ fn strip_icon(theme: &Theme, glyph: &'static str, active: bool) -> AnyElement {
         .into_any_element()
 }
 
-/// "Source Control ⋯" / "Agent ↻ ⌫": bold title on the left, actions on the right.
+/// "Source Control ⋯": bold title on the left, actions on the right.
 fn title_row(theme: &Theme, title: impl Into<gpui::SharedString>, actions: Vec<AnyElement>) -> Div {
     div()
         .flex()
@@ -925,4 +1059,24 @@ fn gap_handle(id: &'static str, on_down: impl Fn(&MouseDownEvent, &mut Window, &
 /// otherwise), so terminal output or a status refresh doesn't redraw the diff, and vice versa.
 fn cached<V: Render>(view: Entity<V>) -> gpui::AnyView {
     gpui::AnyView::from(view).cached(gpui::StyleRefinement::default().flex().flex_col().flex_1().min_h_0().min_w_0())
+}
+
+/// Which tab is active after removing tab `removed`: tabs after it shift left; removing the active
+/// tab selects the one before it (or the new first tab).
+fn active_after_removal(active: usize, removed: usize) -> usize {
+    if active > removed { active - 1 } else if active == removed { removed.saturating_sub(1) } else { active }
+}
+
+#[cfg(test)]
+mod terminal_tab_tests {
+    use super::active_after_removal;
+
+    #[test]
+    fn active_tab_index_after_closing_a_tab() {
+        assert_eq!(active_after_removal(3, 1), 2, "a tab before the active one: shift left");
+        assert_eq!(active_after_removal(1, 3), 1, "a tab after it: unchanged");
+        assert_eq!(active_after_removal(2, 2), 1, "the active middle tab: the one before it");
+        assert_eq!(active_after_removal(0, 0), 0, "the active first tab: the new first tab");
+        assert_eq!(active_after_removal(4, 4), 3, "the active last tab: the new last tab");
+    }
 }

@@ -13,7 +13,7 @@ use crate::workspace::Workspace;
 /// Tab height; tabs sit on the bottom edge of the title bar.
 const TAB_HEIGHT: f32 = 30.0;
 /// Corner radius of the active tab's top corners and bottom flares.
-const RADIUS: f32 = 8.0;
+pub const RADIUS: f32 = 8.0;
 
 pub struct TabStrip {
     workspace: WeakEntity<Workspace>,
@@ -163,14 +163,15 @@ impl TabStrip {
 }
 
 #[derive(Clone, Copy)]
-enum Side {
+pub enum Side {
     Left,
     Right,
 }
 
 /// A concave corner just outside the active tab's bottom edge: a square of the tab color with a
-/// quarter circle of the title-bar color cut out of it, so the tab curves out into the bar.
-fn flare(side: Side, tab_bg: Rgba, bar_bg: Rgba) -> impl IntoElement {
+/// quarter circle of the bar's color cut out of it, so the tab curves out into the bar. Also used
+/// by the terminal tabs (`project.rs`).
+pub fn flare(side: Side, tab_bg: Rgba, bar_bg: Rgba) -> impl IntoElement {
     let cutout = div().size_full().bg(bar_bg);
     let cutout = match side {
         Side::Left => cutout.rounded_br(px(RADIUS)),

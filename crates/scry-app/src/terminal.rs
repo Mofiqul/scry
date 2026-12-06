@@ -64,8 +64,10 @@ pub struct TerminalView {
     close_on_exit: bool,
     /// Take keyboard focus the first time it's drawn (editor terminals).
     focus_on_start: bool,
-    /// Short name for the panel's session strip (e.g. the file being edited).
+    /// Short name for the tab (e.g. the file being edited).
     pub label: Option<String>,
+    /// Shown in the tab when neither a label nor the running program's title is set.
+    default_title: String,
     /// Top-left of the text area in window coordinates (from the last layout), for mouse events.
     content_origin: Rc<Cell<gpui::Point<Pixels>>>,
     mouse_encoder: mouse::Encoder,
@@ -98,6 +100,16 @@ impl TerminalView {
     pub fn new(root: PathBuf, agent_command: Option<String>, cx: &mut Context<Self>) -> Self {
         let mut view = Self::new_idle(root, cx);
         view.agent_command = agent_command;
+        view.default_title = "Agent".into();
+        view.start(true, cx);
+        view
+    }
+
+    /// A plain login shell, opened from the panel's + button (run anything in it).
+    pub fn new_shell(root: PathBuf, title: String, cx: &mut Context<Self>) -> Self {
+        let mut view = Self::new_idle(root, cx);
+        view.default_title = title;
+        view.focus_on_start = true;
         view.start(true, cx);
         view
     }
@@ -108,6 +120,7 @@ impl TerminalView {
         view.agent_command = Some(command);
         view.close_on_exit = true;
         view.focus_on_start = true;
+        view.default_title = label.clone();
         view.label = Some(label);
         view.start(true, cx);
         view
@@ -120,6 +133,7 @@ impl TerminalView {
             close_on_exit: false,
             focus_on_start: false,
             label: None,
+            default_title: String::new(),
             content_origin: Rc::new(Cell::new(gpui::Point::default())),
             mouse_encoder: mouse::Encoder::new().expect("libghostty mouse encoder"),
             mouse_event: mouse::Event::new().expect("libghostty mouse event"),
@@ -150,6 +164,18 @@ impl TerminalView {
 
     pub fn is_focused(&self, window: &Window) -> bool {
         self.focus.is_focused(window)
+    }
+
+    /// Takes keyboard focus the next time it's drawn (used when it replaces a closed tab, where
+    /// no window is at hand).
+    pub fn focus_next_render(&mut self, cx: &mut Context<Self>) {
+        self.focus_on_start = true;
+        cx.notify();
+    }
+
+    /// The tab title: an editor's file label, else the running program's title, else the default.
+    pub fn display_title(&self) -> String {
+        title_of(self.label.as_deref(), self.title.as_deref(), &self.default_title)
     }
 
     /// Starts (or restarts) the shell. `run_agent` types `agent_command` into it.
@@ -533,7 +559,7 @@ impl TerminalView {
             }
             let _ = session.terminal.set_default_color_palette(Some(Palette(palette.0)));
         }
-        let _ = session.terminal.set_default_bg_color(Some(to_rgb(theme.card_bg)));
+        let _ = session.terminal.set_default_bg_color(Some(to_rgb(theme.editor)));
         let _ = session.terminal.set_default_fg_color(Some(to_rgb(theme.foreground)));
         let _ = session.terminal.set_default_cursor_color(Some(to_rgb(theme.cursor)));
     }
@@ -644,6 +670,11 @@ fn key_code(name: &str) -> Option<key::Key> {
     })
 }
 
+/// The tab title: an editor's file label, else the running program's title, else the default.
+fn title_of(label: Option<&str>, title: Option<&str>, default: &str) -> String {
+    label.or(title).unwrap_or(default).to_string()
+}
+
 fn hsla(c: RgbColor) -> Hsla {
     gpui::rgb(((c.r as u32) << 16) | ((c.g as u32) << 8) | c.b as u32).into()
 }
@@ -693,7 +724,7 @@ impl Render for TerminalView {
             .min_h_0()
             .overflow_hidden()
             .p(px(PADDING))
-            .bg(theme.card_bg)
+            .bg(theme.editor)
             .font_family(fonts.code.clone())
             .text_size(px(fonts.terminal_size))
             .line_height(px(line_height))
@@ -740,7 +771,7 @@ impl TerminalView {
         let Ok(snapshot) = self.render_state.update(&session.terminal) else { return Vec::new() };
         let colors = snapshot.colors().ok();
         let cursor = snapshot.cursor().ok();
-        let default_bg = colors.as_ref().map(|c| hsla(c.background)).unwrap_or(theme.card_bg.into());
+        let default_bg = colors.as_ref().map(|c| hsla(c.background)).unwrap_or(theme.editor.into());
         let default_fg = colors.as_ref().map(|c| hsla(c.foreground)).unwrap_or(theme.foreground.into());
         let cursor_color: Hsla = colors.as_ref().and_then(|c| c.cursor).map(hsla).unwrap_or(theme.cursor.into());
 
@@ -881,6 +912,13 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         panic!("`{needle}` never appeared on the terminal screen:\n{screen}");
+    }
+
+    #[test]
+    fn tab_titles_prefer_label_then_program_title_then_default() {
+        assert_eq!(title_of(Some("main.rs:12"), Some("nvim"), "Agent"), "main.rs:12");
+        assert_eq!(title_of(None, Some("claude"), "Agent"), "claude");
+        assert_eq!(title_of(None, None, "Terminal 1"), "Terminal 1");
     }
 
     #[gpui::test]

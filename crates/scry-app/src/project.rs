@@ -69,6 +69,8 @@ pub enum EditorItem {
     File(Entity<FileEditor>),
     /// Diff tabs share the project's one diff view; activating one loads its change.
     Diff(Change),
+    /// A file's change in a commit (from the Graph): read-only, shown in the same diff view.
+    Commit { commit: String, change: Change },
 }
 
 /// What the left pane shows (spec: section 2, left pane tabs).
@@ -201,6 +203,10 @@ impl Project {
             FileListEvent::Discard(changes) => this.run_git_action(changes.clone(), |repo, changes| repo.discard(changes, move_to_trash), cx),
             FileListEvent::Commit { message, stage_all, mode } => this.commit(message.clone(), *stage_all, *mode, cx),
             FileListEvent::Notice(text) => this.show_message(text.clone(), false, cx),
+            FileListEvent::GenerateMessage => this.generate_commit_message(cx),
+            FileListEvent::LoadCommitFiles(id) => this.load_commit_files(id.clone(), cx),
+            FileListEvent::OpenCommitFile { commit, change } => this.open_commit_tab(commit.clone(), change.clone(), cx),
+            FileListEvent::RefreshGraph => this.refresh(cx),
         })
         .detach();
         cx.subscribe_in(&project.lsp, window, |this, _, event, window, cx| match event {
@@ -293,6 +299,63 @@ impl Project {
     /// Reloads the branch, `git status` and the selected file's diff on a background thread.
     /// Requests that arrive while a refresh runs are merged into one follow-up refresh.
     // MARK: Editor tabs (spec: section 2, editor area)
+
+    // MARK: Graph and Generate Commit Message (spec: Source Control)
+
+    /// A file's change in a commit, in a preview tab.
+    fn open_commit_tab(&mut self, commit: String, change: Change, cx: &mut Context<Self>) {
+        let key = format!("commit:{commit}:{}", change.path);
+        self.editor_tabs.open(key, true, || EditorItem::Commit { commit, change });
+        self.after_tab_change(cx);
+    }
+
+    /// An expanded Graph commit: list its files in the background.
+    fn load_commit_files(&mut self, id: String, cx: &mut Context<Self>) {
+        let root = self.repository.root().to_path_buf();
+        cx.spawn(async move |this, cx| {
+            let lookup = id.clone();
+            let files = cx.background_executor().spawn(async move { scry_core::graph::commit_files(&root, &lookup) }).await;
+            this.update(cx, |this, cx| match files {
+                Ok(files) => this.file_list.update(cx, |list, cx| list.set_commit_files(id, files, cx)),
+                Err(error) => {
+                    this.file_list.update(cx, |list, cx| list.set_commit_files(id, Vec::new(), cx));
+                    this.show_message(format!("Couldn't list the commit's files: {error}"), true, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// ✨: run the commit message command on the changes and put its reply in the message field.
+    fn generate_commit_message(&mut self, cx: &mut Context<Self>) {
+        let root = self.repository.root().to_path_buf();
+        let setting = cx.global::<Settings>().config.commit_message_command.clone();
+        self.file_list.update(cx, |list, cx| list.set_generating(true, cx));
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    use scry_core::commit_message as cm;
+                    let changes = cm::changes(&root).ok_or("No changes to describe")?;
+                    let path = std::env::var("PATH").ok();
+                    let (program, args) = cm::command(setting.as_deref(), path.as_deref()).ok_or(
+                        "No commit message command: set commit_message_command in config.toml (or install Claude Code)",
+                    )?;
+                    cm::generate(&root, &program, &args, &changes)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.file_list.update(cx, |list, cx| list.set_generating(false, cx));
+                match result {
+                    Ok(message) => this.file_list.update(cx, |list, cx| list.set_commit_message(message, cx)),
+                    Err(error) => this.show_message(format!("Generate Commit Message: {error}"), true, cx),
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
 
     /// Opens a change's diff in a tab (a preview tab unless `preview` is false).
     fn open_diff_tab(&mut self, change: Change, preview: bool, cx: &mut Context<Self>) {
@@ -395,6 +458,16 @@ impl Project {
                 self.selected = None;
                 self._diff_task = None;
                 Some(editor.read(cx).path.clone())
+            }
+            // A commit's diff never changes: loaded once, not followed by refreshes.
+            Some(EditorItem::Commit { commit, change }) => {
+                let (commit, change) = (commit.clone(), change.clone());
+                self.selected = None;
+                self.diff_view.update(cx, |view, cx| view.set_content(DiffContent::Loading, cx));
+                let root = self.repository.root().to_path_buf();
+                let path = change.path.clone();
+                self.load_diff_from(change, false, move |change| scry_core::content::load_commit(&root, &commit, change), cx);
+                Some(path)
             }
             None => {
                 self.select(None, cx);
@@ -510,7 +583,7 @@ impl Project {
             .iter()
             .filter_map(|t| match &t.item {
                 EditorItem::File(e) => Some(e.clone()),
-                EditorItem::Diff(_) => None,
+                EditorItem::Diff(_) | EditorItem::Commit { .. } => None,
             })
             .collect();
         for editor in editors {
@@ -621,15 +694,17 @@ impl Project {
         // The file tree is only listed while the Explorer is on screen.
         let want_files = self.left_view == LeftView::Explorer;
         cx.spawn(async move |this, cx| {
-            let (head, status, files) = cx
+            let (head, status, files, graph) = cx
                 .background_executor()
                 .spawn(async move {
                     let files = want_files.then(|| repository.files().map_err(|e| e.to_string()));
-                    (repository.head().ok(), repository.status(), files)
+                    let graph = scry_core::graph::log(repository.root()).unwrap_or_default();
+                    (repository.head().ok(), repository.status(), files, graph)
                 })
                 .await;
             this.update(cx, |this, cx| {
                 this.head = head;
+                this.file_list.update(cx, |list, cx| list.set_graph(graph, cx));
                 if let Some(files) = files {
                     this.explorer.update(cx, |explorer, cx| explorer.set_files(files, cx));
                 }
@@ -699,11 +774,22 @@ impl Project {
     /// Diffs `change` in the background. A live `update` keeps the diff view's scroll position.
     fn load_diff(&mut self, change: Change, update: bool, cx: &mut Context<Self>) {
         let repository = self.repository.clone();
+        self.load_diff_from(change, update, move |change| repository.contents(change), cx);
+    }
+
+    /// Diffs `change` with the two sides `contents` reads (the working tree and index, or a commit).
+    fn load_diff_from(
+        &mut self,
+        change: Change,
+        update: bool,
+        contents: impl FnOnce(&Change) -> scry_core::Contents + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
         self._diff_task = Some(cx.spawn(async move |this, cx| {
             let content = cx
                 .background_executor()
                 .spawn(async move {
-                    let contents = repository.contents(&change);
+                    let contents = contents(&change);
                     match (&contents.old, &contents.new) {
                         (Side::TooLarge(n), _) | (_, Side::TooLarge(n)) => DiffContent::TooLarge(*n),
                         (Side::Binary, _) | (_, Side::Binary) => DiffContent::Binary,
@@ -981,7 +1067,7 @@ impl Project {
             files: self.open_file_paths(cx),
             active_file: self.editor_tabs.active_tab().and_then(|t| match &t.item {
                 EditorItem::File(editor) => self.open_file_paths(cx).iter().position(|p| *p == editor.read(cx).path),
-                EditorItem::Diff(_) => None,
+                EditorItem::Diff(_) | EditorItem::Commit { .. } => None,
             }),
         }
     }
@@ -994,7 +1080,7 @@ impl Project {
             .filter(|t| !t.preview)
             .filter_map(|t| match &t.item {
                 EditorItem::File(editor) => Some(editor.read(cx).path.clone()),
-                EditorItem::Diff(_) => None,
+                EditorItem::Diff(_) | EditorItem::Commit { .. } => None,
             })
             .collect()
     }
@@ -1240,7 +1326,7 @@ impl Project {
             return card.child(cached(self.diff_view.clone())); // "No file selected"
         }
         let tab_bar = self.render_editor_tab_bar(theme, cx);
-        let is_diff = matches!(self.editor_tabs.active_tab().map(|t| &t.item), Some(EditorItem::Diff(_)));
+        let is_diff = matches!(self.editor_tabs.active_tab().map(|t| &t.item), Some(EditorItem::Diff(_) | EditorItem::Commit { .. }));
         let position = if is_diff { self.diff_view.read(cx).change_position() } else { None };
         let breadcrumb = div()
             .flex()
@@ -1311,6 +1397,15 @@ impl Project {
                         _ => "Working Tree",
                     }),
                     glyph: icons::DIFF_SINGLE,
+                    glyph_color: None,
+                    title_color: Some(status_color(theme, change.status).into()),
+                    preview: tab.preview,
+                    dirty: false,
+                    deleted: false,
+                },
+                EditorItem::Commit { commit, change } => TabLook {
+                    title: format!("{} ({})", change.path.rsplit('/').next().unwrap_or(&change.path), &commit[..commit.len().min(7)]),
+                    glyph: icons::GIT_COMMIT,
                     glyph_color: None,
                     title_color: Some(status_color(theme, change.status).into()),
                     preview: tab.preview,
@@ -1391,6 +1486,11 @@ impl Project {
         let chevron = || icon(icons::CHEVRON_RIGHT, 12.).text_color(theme.description).into_any_element();
         if let Some(EditorItem::File(editor)) = self.editor_tabs.active_tab().map(|t| &t.item) {
             return editor.read(cx).path.split('/').flat_map(|segment| [chevron(), div().child(segment.to_string()).into_any_element()]).collect();
+        }
+        if let Some(EditorItem::Commit { commit, change }) = self.editor_tabs.active_tab().map(|t| &t.item) {
+            let mut parts: Vec<AnyElement> = change.path.split('/').flat_map(|segment| [chevron(), div().child(segment.to_string()).into_any_element()]).collect();
+            parts.push(div().pl_1().text_color(theme.description).child(format!("@ {}", &commit[..commit.len().min(7)])).into_any_element());
+            return parts;
         }
         let Some(change) = &self.selected else {
             return vec![chevron(), div().child("No file selected").into_any_element()];

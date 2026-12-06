@@ -30,6 +30,8 @@ pub struct Config {
     /// File tabs wrap long lines at the editor's width.
     pub soft_wrap: bool,
     pub agent_command: Option<String>,
+    /// Generate Commit Message: the AI command (default `claude -p` when on PATH).
+    pub commit_message_command: Option<String>,
     pub ui_font: Option<String>,
     pub code_font: Option<String>,
     pub code_font_size: Option<f32>,
@@ -64,6 +66,7 @@ impl Default for Config {
             vim_mode: true,
             soft_wrap: true,
             agent_command: None,
+            commit_message_command: None,
             ui_font: None,
             code_font: None,
             code_font_size: None,

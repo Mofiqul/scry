@@ -98,6 +98,17 @@ pub fn load(root: &Path, change: &Change) -> Contents {
     }
 }
 
+/// A file's change in a commit (the Graph): its version in the commit's first parent and in the
+/// commit.
+pub fn load_commit(root: &Path, commit: &str, change: &Change) -> Contents {
+    let path = change.path.as_str();
+    let old_path = change.orig_path.as_deref().unwrap_or(path);
+    Contents {
+        old: if change.status == FileStatus::Added { Side::Missing } else { blob(root, &format!("{commit}^:{old_path}")) },
+        new: if change.status == FileStatus::Deleted { Side::Missing } else { blob(root, &format!("{commit}:{path}")) },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

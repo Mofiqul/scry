@@ -48,6 +48,20 @@ pub enum FileListEvent {
     Commit { message: String, stage_all: bool, mode: CommitMode },
     /// A hint for the status bar (e.g. "Enter a commit message").
     Notice(String),
+    /// The ✨ button: write a commit message for the changes.
+    GenerateMessage,
+    /// The Graph: a commit was expanded (load its files), a commit's file was clicked (open its
+    /// diff at that commit), or the refresh button was clicked.
+    LoadCommitFiles(String),
+    OpenCommitFile { commit: String, change: Change },
+    RefreshGraph,
+}
+
+/// A row of the Graph: a commit, or one of an expanded commit's files.
+enum GraphItem {
+    Commit(usize),
+    File(usize, Change),
+    Loading(usize),
 }
 
 #[derive(Clone)]
@@ -144,6 +158,15 @@ pub struct FileList {
     /// Paths flashing because they just changed, with a generation number (restarts the fade).
     flashing: HashMap<String, u64>,
     flash_generation: u64,
+    /// The Graph (spec: Graph): the history, its lanes, whether the section is open, expanded
+    /// commits' files (`None` while loading).
+    graph: Vec<scry_core::graph::Commit>,
+    graph_rows: Vec<scry_core::graph::Row>,
+    graph_open: bool,
+    commit_files: HashMap<String, Option<Vec<Change>>>,
+    graph_scroll: UniformListScrollHandle,
+    /// The ✨ command is running.
+    generating: bool,
 }
 
 impl EventEmitter<FileListEvent> for FileList {}
@@ -176,6 +199,176 @@ impl FileList {
             scroll: UniformListScrollHandle::new(),
             flashing: HashMap::new(),
             flash_generation: 0,
+            graph: Vec::new(),
+            graph_rows: Vec::new(),
+            graph_open: true,
+            commit_files: HashMap::new(),
+            graph_scroll: UniformListScrollHandle::new(),
+            generating: false,
+        }
+    }
+
+    // MARK: Graph and Generate Commit Message
+
+    /// New history from a refresh (kept as is when unchanged).
+    pub fn set_graph(&mut self, commits: Vec<scry_core::graph::Commit>, cx: &mut Context<Self>) {
+        if commits == self.graph {
+            return;
+        }
+        self.graph_rows = scry_core::graph::layout(&commits);
+        let ids: HashSet<&str> = commits.iter().map(|c| c.id.as_str()).collect();
+        self.commit_files.retain(|id, _| ids.contains(id.as_str()));
+        self.graph = commits;
+        cx.notify();
+    }
+
+    pub fn set_commit_files(&mut self, id: String, files: Vec<Change>, cx: &mut Context<Self>) {
+        if let Some(entry) = self.commit_files.get_mut(&id) {
+            *entry = Some(files);
+            cx.notify();
+        }
+    }
+
+    fn toggle_commit(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.commit_files.remove(&id).is_none() {
+            self.commit_files.insert(id.clone(), None);
+            cx.emit(FileListEvent::LoadCommitFiles(id));
+        }
+        cx.notify();
+    }
+
+    pub fn set_generating(&mut self, generating: bool, cx: &mut Context<Self>) {
+        self.generating = generating;
+        cx.notify();
+    }
+
+    pub fn set_commit_message(&mut self, message: String, cx: &mut Context<Self>) {
+        self.commit_input.update(cx, |input, cx| input.set_text(message, cx));
+    }
+
+    fn graph_items(&self) -> Vec<GraphItem> {
+        let mut items = Vec::with_capacity(self.graph.len());
+        for (ix, commit) in self.graph.iter().enumerate() {
+            items.push(GraphItem::Commit(ix));
+            match self.commit_files.get(&commit.id) {
+                Some(Some(files)) => items.extend(files.iter().cloned().map(|f| GraphItem::File(ix, f))),
+                Some(None) => items.push(GraphItem::Loading(ix)),
+                None => {}
+            }
+        }
+        items
+    }
+
+    /// "Graph" header (click to collapse) with a refresh button, then the history.
+    fn render_graph(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let header = div()
+            .id("graph-header")
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .h(px(22.))
+            .pl_1()
+            .pr_1p5()
+            .border_t_1()
+            .border_color(theme.card_border)
+            .cursor_pointer()
+            .text_size(px(11.))
+            .font_weight(FontWeight::BOLD)
+            .text_color(theme.side_bar_title)
+            .child(icon(if self.graph_open { icons::CHEVRON_DOWN } else { icons::CHEVRON_RIGHT }, 16.).text_color(theme.foreground))
+            .child(div().flex_1().child("GRAPH"))
+            .child(
+                div()
+                    .id("graph-refresh")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(20.))
+                    .rounded_md()
+                    .hover(|s| s.bg(theme.button_hover_bg))
+                    .child(icon(icons::REFRESH, 16.).text_color(theme.description))
+                    .on_click(cx.listener(|_, _, _, cx| {
+                        cx.stop_propagation();
+                        cx.emit(FileListEvent::RefreshGraph);
+                    })),
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.graph_open = !this.graph_open;
+                cx.notify();
+            }));
+        let mut section = div().flex().flex_col().min_h_0().child(header);
+        if !self.graph_open {
+            return section.flex_none().into_any_element();
+        }
+        section = section.flex_1();
+        if self.graph.is_empty() {
+            return section.child(placeholder(theme, "No commits yet".into())).into_any_element();
+        }
+        let items = self.graph_items();
+        let width = crate::graph_view::graph_width(self.graph_rows.iter().map(|r| r.width).max().unwrap_or(1));
+        let list = uniform_list(
+            "graph-rows",
+            items.len(),
+            cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                let theme = Theme::get(cx).clone();
+                let items = this.graph_items();
+                range.filter_map(|i| items.get(i).map(|item| this.render_graph_item(item, width, &theme, cx))).collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(&self.graph_scroll)
+        .flex_1();
+        section.child(list).into_any_element()
+    }
+
+    fn render_graph_item(&self, item: &GraphItem, width: f32, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let row = |id: gpui::ElementId| {
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .h(px(crate::graph_view::ROW_HEIGHT))
+                .pl_2()
+                .pr_2()
+                .text_size(px(13.))
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.list_hover_bg))
+        };
+        match item {
+            GraphItem::Commit(ix) => {
+                let commit = &self.graph[*ix];
+                let id = commit.id.clone();
+                let expanded = self.commit_files.contains_key(&commit.id);
+                row(("graph-commit", *ix).into())
+                    .child(crate::graph_view::lanes(&self.graph_rows[*ix], commit.is_head(), width, theme))
+                    .child(div().flex_1().min_w_0().truncate().text_color(theme.foreground).when(expanded, |d| d.font_weight(FontWeight::MEDIUM)).child(commit.subject.clone()))
+                    .children(crate::graph_view::badges(commit, theme))
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_commit(id.clone(), cx)))
+                    .into_any_element()
+            }
+            GraphItem::File(ix, change) => {
+                let commit = self.graph[*ix].id.clone();
+                let (dir, name) = match change.path.rsplit_once('/') {
+                    Some((dir, name)) => (dir.to_string(), name.to_string()),
+                    None => (String::new(), change.path.clone()),
+                };
+                let open = change.clone();
+                let key = gpui::ElementId::Name(format!("graph-file-{ix}-{}", change.path).into());
+                row(key)
+                    .pl(px(8. + width + 6.))
+                    .child(icon(icons::for_file(&change.path), 16.).text_color(theme.foreground))
+                    .child(div().flex_none().text_color(theme.foreground).when(change.status == FileStatus::Deleted, |d| d.line_through()).child(name))
+                    .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(theme.description).child(dir))
+                    .child(div().flex_none().w(px(14.)).text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(status_color(theme, change.status)).child(change.status.letter().to_string()))
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(FileListEvent::OpenCommitFile { commit: commit.clone(), change: open.clone() })))
+                    .into_any_element()
+            }
+            GraphItem::Loading(ix) => row(("graph-loading", *ix).into())
+                .pl(px(8. + width + 6.))
+                .text_color(theme.description)
+                .child("Loading…")
+                .into_any_element(),
         }
     }
 
@@ -692,6 +885,7 @@ impl Render for FileList {
                     .min_h_0()
                     .child(body),
             )
+            .child(self.render_graph(&theme, cx))
             .child(self.render_filter(&theme, filter_focused, cx))
     }
 }
@@ -776,9 +970,10 @@ impl FileList {
                 let flash = self.flashing.get(&change.path).copied().filter(|_| !is_selected);
                 let flash_color: gpui::Hsla = theme.focus_border.into();
                 let row = row.pl(px(22. + depth as f32 * INDENT))
-                    // VS Code's Modern icons take the label's color.
-                    .child(icon(icons::for_file(&change.path), 16.).text_color(color))
-                    .child(div().flex_none().text_color(color).when(deleted, |d| d.line_through()).child(name))
+                    // Like VS Code's Source Control view: icon and name in the normal text color,
+                    // only the status letter colored.
+                    .child(icon(icons::for_file(&change.path), 16.).text_color(theme.foreground))
+                    .child(div().flex_none().text_color(theme.foreground).when(deleted, |d| d.line_through()).child(name))
                     // The tree already shows the folder.
                     .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(theme.description).child(if self.tree { String::new() } else { dir }))
                     .child(self.row_actions(index, Some(change.clone()), is_selected, theme, cx))
@@ -891,7 +1086,37 @@ impl FileList {
                     .border_1()
                     .border_color(if focused { theme.focus_border } else { theme.input_border })
                     .cursor_text()
-                    .child(self.commit_input.clone()),
+                    .child(div().flex_1().min_w_0().child(self.commit_input.clone()))
+                    // VS Code's ✨ Generate Commit Message.
+                    .child(
+                        div()
+                            .id("generate-commit-message")
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .size(px(20.))
+                            .rounded_sm()
+                            .when(!self.generating, |d| d.cursor_pointer().hover(|s| s.bg(theme.button_hover_bg)))
+                            .child(if self.generating {
+                                icon(icons::LOADING, 16.)
+                                    .text_color(theme.description)
+                                    .with_animation(
+                                        "generating",
+                                        gpui::Animation::new(Duration::from_secs(1)).repeat(),
+                                        |svg, t| svg.with_transformation(gpui::Transformation::rotate(gpui::percentage(t))),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                icon(icons::SPARKLE, 16.).text_color(theme.description).into_any_element()
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                if !this.generating {
+                                    cx.emit(FileListEvent::GenerateMessage);
+                                }
+                            })),
+                    ),
             )
             .child(
                 // Split button: Commit, plus a chevron opening the commit menu.
@@ -1109,6 +1334,40 @@ mod tests {
         list.update(cx, |l, cx| l.set_status(sample(), cx));
         events.borrow_mut().clear(); // drop the automatic first-file selection
         (list, events)
+    }
+
+    /// The Graph: a click expands a commit (asking for its files), files appear under it, a
+    /// second click collapses it.
+    #[gpui::test]
+    fn graph_commits_expand_to_their_files(cx: &mut TestAppContext) {
+        use scry_core::graph::Commit;
+        let (list, _) = setup(cx);
+        let loads = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = loads.clone();
+        cx.update(|cx| {
+            cx.subscribe(&list, move |_, event: &FileListEvent, _| {
+                if let FileListEvent::LoadCommitFiles(id) = event {
+                    seen.borrow_mut().push(id.clone());
+                }
+            })
+            .detach()
+        });
+        let commit = |id: &str, parents: &[&str]| Commit { id: id.into(), parents: parents.iter().map(|p| p.to_string()).collect(), refs: vec![], author: String::new(), time: 0, subject: format!("commit {id}") };
+        list.update(cx, |l, cx| l.set_graph(vec![commit("b", &["a"]), commit("a", &[])], cx));
+        let kinds = |l: &FileList| l.graph_items().iter().map(|i| match i {
+            GraphItem::Commit(ix) => l.graph[*ix].id.clone(),
+            GraphItem::File(_, change) => format!("  {}", change.path),
+            GraphItem::Loading(_) => "  …".to_string(),
+        }).collect::<Vec<_>>();
+        list.read_with(cx, |l, _| assert_eq!(kinds(l), ["b", "a"]));
+        list.update(cx, |l, cx| l.toggle_commit("b".into(), cx));
+        assert_eq!(*loads.borrow(), ["b"]);
+        list.read_with(cx, |l, _| assert_eq!(kinds(l), ["b", "  …", "a"]));
+        let file = Change { path: "src/x.rs".into(), orig_path: None, status: FileStatus::Modified, group: Group::Staged };
+        list.update(cx, |l, cx| l.set_commit_files("b".into(), vec![file], cx));
+        list.read_with(cx, |l, _| assert_eq!(kinds(l), ["b", "  src/x.rs", "a"]));
+        list.update(cx, |l, cx| l.toggle_commit("b".into(), cx));
+        list.read_with(cx, |l, _| assert_eq!(kinds(l), ["b", "a"]));
     }
 
     #[gpui::test]

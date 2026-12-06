@@ -144,7 +144,8 @@ using your preferred editor with a single click.
   - `config.toml` keys: `editor` (preset: code, cursor, zed, subl, idea, nvim, vim, hx, nano, open,
     or a template with `{file}` `{line}` `{column}`), `vim_mode`, `soft_wrap` (file tabs wrap long
     lines at the editor's width, like VS Code's `editor.wordWrap`; default `true`, applied to open
-    tabs when the config is saved), `agent_command`, and fonts:
+    tabs when the config is saved), `agent_command`, `commit_message_command` (Generate Commit
+    Message's AI command; default `claude -p` when on PATH), and fonts:
     `ui_font` (sidebar, tabs, status bar; default the system font), `code_font` (diff, terminal,
     vim command line; default Menlo), `code_font_size` and `terminal_font_size` (8–32, default 12;
     diff rows and terminal lines scale with them). Unknown keys, wrong types and out-of-range sizes
@@ -210,18 +211,39 @@ Each part of the mockup maps to the VS Code element it should feel like:
   Code, by file name, then extension longest first (`d.ts` before `ts`), then the extensions and
   file names of the languages the theme maps (from VS Code's built-in language contributions),
   else the plain file icon; folders use the theme's folder / open-folder icons. Icons take the
-  label's color, git status colors included (as VS Code draws this theme). Used in the Explorer,
-  the Source Control list and editor tabs
+  label's color, git status colors included in the Explorer (as VS Code draws this theme); the
+  Source Control list keeps names and icons in the text color. Used in the Explorer, the Source
+  Control list and editor tabs
 - **File list = VS Code's Source Control view**:
   - "Source Control" title row with a `⋯` menu; collapsible groups (Staged Changes / Changes /
     Merge Changes) with count badges
-  - Rows: file-type icon (see File icons, in the status color), file name, dimmed folder path,
-    and the status letter on the right
+  - Rows: file-type icon (see File icons) and file name in the normal text color (as VS Code's
+    Source Control view draws them), dimmed folder path, and the status letter on the right in
+    the status color (deleted files struck through)
     (M, A, D, R, U, C) in the 2026 themes' git decoration colors (dark): modified `#E5BA7D`,
     added/untracked/renamed `#73C991`, deleted and conflict `#F48771`
   - List / tree view toggle (title-bar button, saved per tab); the tree compacts single-child
     folders (`app/src`), lists folders before files, and folders collapse with click, h/l, Enter; filter field at the bottom (a full text input: cursor, selection,
     ⌥/⌘ word and line movement, copy/cut/paste, input-method composition)
+  - **Generate Commit Message** (VS Code's ✨ in the commit box, Codicon `sparkle`, at the right
+    of the message field): writes a one-line message (the field is single-line; the first line of
+    the reply is used) for the staged changes (all changes, untracked files
+    listed, when nothing is staged) with an AI command and puts it in the field. The command is
+    `commit_message_command` in `config.toml` (split like a shell command, never run through a
+    shell), default `claude -p` when `claude` is on PATH; it gets the instructions and the diff
+    (capped at 200 KB) on stdin and prints the message. The diff is sent only when the button is
+    clicked. While it runs the icon spins (a `loading` Codicon) and the button is disabled;
+    failures (no command, non-zero exit, empty output) show in the status bar
+  - **Graph** (VS Code's Source Control Graph view), a collapsible section under the changes,
+    sharing the pane's height with them (its header stays when collapsed): "Graph" title with a
+    refresh button. History of HEAD and its upstream (`git log --topo-order`, newest 200
+    commits), one 22 px row per commit: the graph (lanes 12 px apart in VS Code's
+    `scmGraph.foreground1–5` colors — `#FFB000 #DC267F #994F00 #40B0A6 #B66DFF` — straight lines,
+    curves into and out of merges, a dot per commit, a ring for HEAD), the subject, and ref
+    badges for the current branch (filled, branch icon), remote branches (cloud icon) and tags
+    (tag icon). Reloaded with every repository refresh. Clicking a commit expands it to the files
+    it changed (against its first parent; icon, name, dimmed folder, status letter); clicking a
+    file opens a read-only diff tab of that file at that commit, titled `name (abc1234)`
 - **Diff view = VS Code's diff editor**:
   - Side-by-side: two panes with line numbers, synced scrolling, filler rows for alignment, and
     curved ribbons in the gap between the panes joining each change block's lines on the left to

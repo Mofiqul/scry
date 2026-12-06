@@ -1,5 +1,6 @@
 //! Scry's core: everything that doesn't touch the UI. Unit-tested with `cargo test`.
 
+pub mod commit_message;
 pub mod config;
 pub mod content;
 pub mod diff;
@@ -7,6 +8,7 @@ pub mod editor;
 pub mod files;
 pub mod filter;
 pub mod git;
+pub mod graph;
 pub mod highlight;
 pub mod ipc;
 pub mod lsp;

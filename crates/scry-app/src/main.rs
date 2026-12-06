@@ -12,6 +12,7 @@ mod markdown_preview;
 mod lsp;
 mod explorer;
 mod file_list;
+mod graph_view;
 mod icons;
 mod project;
 mod settings;

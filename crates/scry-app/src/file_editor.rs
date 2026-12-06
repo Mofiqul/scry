@@ -76,10 +76,11 @@ pub fn write_atomically(path: &Path, text: &str) -> std::io::Result<()> {
 impl FileEditor {
     pub fn new(root: &Path, path: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let abs = root.join(&path);
+        let language = scry_core::highlight::language_name(&path).unwrap_or("text");
         let mut this = Self { path, abs, state: None, blocked: None, saved: String::new(), dirty: false, deleted: false, applying: false, conflict: None };
         match read(&this.abs) {
             Ok(text) => {
-                let state = cx.new(|cx| EditorState::new(window, cx).soft_wrap(false).default_value(text.clone()));
+                let state = cx.new(|cx| EditorState::new(window, cx).soft_wrap(false).language(language).default_value(text.clone()));
                 cx.subscribe(&state, |this, state, event: &InputEvent, cx| {
                     if matches!(event, InputEvent::Change) && !this.applying {
                         let dirty = state.read(cx).value().as_ref() != this.saved;
@@ -237,6 +238,32 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "new");
         assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o755);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temp file left behind");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn source_files_open_with_their_language(cx: &mut gpui::TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("scry-lang-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(dir.join("notes.txt"), "hello\n").unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::Theme::dark_2026().install(cx);
+        });
+        let window = cx.add_window(|_, _| gpui::Empty);
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let (rust, text) = vcx.update(|window, cx| {
+            let rust = cx.new(|cx| FileEditor::new(&dir, "src/main.rs".into(), window, cx));
+            let text = cx.new(|cx| FileEditor::new(&dir, "notes.txt".into(), window, cx));
+            (rust, text)
+        });
+        vcx.update(|_, cx| {
+            let language = |e: &gpui::Entity<FileEditor>| e.read(cx).state.as_ref().unwrap().read(cx).language_name();
+            assert_eq!(language(&rust).as_ref(), "rust");
+            assert_eq!(language(&text).as_ref(), "text");
+            assert!(!rust.read(cx).is_dirty(), "loading isn't an edit");
+        });
         let _ = std::fs::remove_dir_all(&dir);
     }
 

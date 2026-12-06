@@ -112,7 +112,9 @@ using your preferred editor with a single click.
 - Syntax highlighting: tree-sitter + `tree-sitter-highlight`, whole-file highlighting of both sides
   (computed in the background with the diff), the 2026 themes' token colors. Bundled grammars:
   Rust, JavaScript/JSX, TypeScript/TSX, Python, Go, JSON, TOML, YAML, Bash, CSS, HTML, C. Other
-  files show uncolored; language injections (e.g. `<script>` in HTML) aren't highlighted yet
+  files show uncolored; language injections (e.g. `<script>` in HTML) aren't highlighted yet.
+  tree-sitter 0.26, the same version GPUI Kit's editor uses (tree-sitter links a native library,
+  so the app can hold only one version)
 - Terminal: libghostty-vt (Ghostty's terminal core, MIT, stable 1.0 C ABI) via the `ghostty-vt`
   crate, which links Ghostty's official prebuilt libghostty-vt 1.0.1 (downloaded at build time from
   release.files.ghostty.org and checked against pinned SHA-256s; no Zig needed on macOS).
@@ -282,7 +284,8 @@ tree-sitter syntax highlighting; LSP support; full vim mode. In detail:
   - Until vim mode reaches file tabs (later phase), the status bar shows `Ln, Col` for them
 - **Syntax highlighting**: tree-sitter through gpui-kit for the same languages as the diff view
   (Rust, JS/JSX, TS/TSX, Python, Go, JSON, TOML, YAML, Bash, CSS, HTML, C), using the theme's token
-  colors
+  colors (Scry passes its colors to the editor as a highlight theme). The language comes from the
+  same path rules as the diff view; other files open as plain text
 - **Vim mode in file tabs** (when `vim_mode` is on), Scry's own engine driving the editor:
   - Modes: Normal (block cursor), Insert, Visual, Visual Line; Esc returns to Normal
   - Everything the diff view supports (motions, counts, search, marks) plus editing: `i a I A o O`,

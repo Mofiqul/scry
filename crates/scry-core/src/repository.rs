@@ -137,6 +137,8 @@ pub(crate) mod tests {
     pub fn temp_repo() -> TempDir {
         let dir = TempDir::new("scry-test");
         git::run(&["init", "--quiet", "--initial-branch=main"], &dir.0).unwrap();
+        // Independent of the developer's global config: no GPG signing in test commits.
+        git::run(&["config", "commit.gpgsign", "false"], &dir.0).unwrap();
         dir
     }
 

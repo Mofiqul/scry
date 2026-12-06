@@ -177,6 +177,26 @@ impl Lang {
 }
 
 /// Whether `path` has a grammar.
+/// The language's common name for `path` (`"rust"`, `"typescript"`, `"tsx"`…), as the editor's
+/// highlighter names it; `None` for files the bundled grammars don't cover.
+pub fn language_name(path: &str) -> Option<&'static str> {
+    Some(match Lang::for_path(path)? {
+        Lang::Rust => "rust",
+        Lang::JavaScript => "javascript",
+        Lang::TypeScript => "typescript",
+        Lang::Tsx => "tsx",
+        Lang::Python => "python",
+        Lang::Go => "go",
+        Lang::Json => "json",
+        Lang::Toml => "toml",
+        Lang::Yaml => "yaml",
+        Lang::Bash => "bash",
+        Lang::Css => "css",
+        Lang::Html => "html",
+        Lang::C => "c",
+    })
+}
+
 pub fn is_supported(path: &str) -> bool {
     Lang::for_path(path).is_some()
 }
@@ -188,7 +208,7 @@ pub fn highlight(path: &str, text: &str) -> Option<LineSpans> {
     let mut lines: LineSpans = vec![Vec::new(); line_starts.len()];
 
     let mut highlighter = Highlighter::new();
-    let events = highlighter.highlight(config, text.as_bytes(), None, None, |_| None).ok()?;
+    let events = highlighter.highlight(config, text.as_bytes(), None, |_| None).ok()?;
     let mut stack: Vec<Token> = Vec::new();
     for event in events {
         match event.ok()? {
@@ -290,6 +310,14 @@ mod tests {
         for lang in ALL {
             assert!(lang.config().is_some(), "{lang:?} failed to build");
         }
+    }
+
+    #[test]
+    fn language_names_for_the_editor() {
+        assert_eq!(language_name("src/main.rs"), Some("rust"));
+        assert_eq!(language_name("app/view.tsx"), Some("tsx"));
+        assert_eq!(language_name("Cargo.lock"), Some("toml"));
+        assert_eq!(language_name("notes.txt"), None);
     }
 
     #[test]

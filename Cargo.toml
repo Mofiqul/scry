@@ -14,7 +14,14 @@ scry-core = { path = "crates/scry-core" }
 # GPUI Kit (Longbridge, Apache-2.0) on gpui-pre, a crates.io snapshot of Zed's GPUI. The kit pins
 # the matching gpui-pre crates and turns on `runtime_shaders` (no Metal Toolchain needed).
 gpui = { package = "gpui-pre", version = "=0.3.15" }
-gpui-kit = { version = "=0.12.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
+gpui-kit = { version = "=0.12.0", default-features = false, features = [
+    "gpui-pre", "component", "assets",
+    # Editor syntax highlighting for the same languages as the diff view (JSON comes with
+    # `tree-sitter`).
+    "tree-sitter", "tree-sitter-rust", "tree-sitter-javascript", "tree-sitter-typescript",
+    "tree-sitter-tsx", "tree-sitter-python", "tree-sitter-go", "tree-sitter-toml",
+    "tree-sitter-yaml", "tree-sitter-bash", "tree-sitter-css", "tree-sitter-html", "tree-sitter-c",
+] }
 
 # Debug builds: optimize dependencies (GPUI's layout, text shaping and rendering run every frame and
 # are 10-30x slower unoptimized, which makes scrolling choppy), and lightly optimize Scry itself.

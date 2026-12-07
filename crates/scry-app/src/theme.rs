@@ -59,6 +59,8 @@ pub struct Theme {
     pub list_active_bg: Rgba,
     /// Rows a dragged file would land in (VS Code's `list.dropBackground`).
     pub list_drop_bg: Rgba,
+    /// The 16 px line between two inactive card tabs (spec 4.6).
+    pub tab_separator: Rgba,
     pub list_inactive_bg: Rgba,
     pub list_focus_outline: Rgba,
 
@@ -149,6 +151,7 @@ impl Theme {
             list_hover_bg: rgba(0xffffff14),
             list_active_bg: rgba(0xffffff22),
             list_drop_bg: rgba(0x383b3dff),
+            tab_separator: rgb(0x3a3b3c),
             list_inactive_bg: rgb(0x2c2d2e),
             list_focus_outline: rgba(0x3994bcb3),
 
@@ -224,12 +227,13 @@ impl Theme {
             list_hover_bg: rgba(0x00000014),
             list_active_bg: rgba(0x00000025),
             list_drop_bg: rgba(0xd6ebffff),
+            tab_separator: rgb(0xcecece),
             list_inactive_bg: rgba(0xdadada99),
             list_focus_outline: rgb(0x0069cc),
 
             window_bg: rgb(0xffffff),
             card_bg: rgb(0xfafafd),
-            card_border: rgb(0xe2e2e5),
+            card_border: rgb(0xe5e5e6),
 
             git_modified: rgb(0x667309),
             git_added: rgb(0x587c0c),
@@ -355,6 +359,10 @@ impl Theme {
         kit.font_family = fonts.ui.clone();
         kit.mono_font_family = fonts.code.clone();
         kit.mono_font_size = gpui::px(fonts.code_size);
+        // The kit's caret blinks forever by default, even in a background window, and every blink
+        // redraws the window. Stop after a while idle so an untouched Scry uses no CPU.
+        kit.cursor_blink = gpui_kit::component::input::CursorBlink::blinking(std::time::Duration::from_millis(500))
+            .with_idle_timeout(std::time::Duration::from_secs(10));
         if let Some(highlight) = highlight {
             kit.highlight_theme = std::sync::Arc::new(highlight);
         }

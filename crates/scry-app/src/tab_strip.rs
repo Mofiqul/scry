@@ -1,19 +1,16 @@
 //! Project tabs in the title bar (spec 4.5). Reads the tab list from the workspace;
 //! each tab holds a whole project.
 //!
-//! The active tab has the body's (darker) color and flows into it: rounded top corners on the
-//! inside, and concave "flares" at the bottom corners curving out into the title bar.
+//! The tabs have the cards' tab geometry (spec 4.6, `card_tabs`): the active one has the body's
+//! color and flows into it over the title bar's bottom border.
 
-use gpui::{Context, FontWeight, IntoElement, Render, Rgba, WeakEntity, Window, div, prelude::*, px};
+use gpui::{Context, FontWeight, IntoElement, Render, WeakEntity, Window, div, prelude::*, px};
 
+use crate::card_tabs;
 use crate::icons::{self, icon};
 use crate::theme::Theme;
 use crate::workspace::Workspace;
 
-/// Tab height; tabs sit on the bottom edge of the title bar.
-const TAB_HEIGHT: f32 = 30.0;
-/// Corner radius of the active tab's top corners and bottom flares.
-pub const RADIUS: f32 = 8.0;
 
 pub struct TabStrip {
     workspace: WeakEntity<Workspace>,
@@ -50,11 +47,11 @@ impl Render for TabStrip {
             .h_full()
             .min_w_0()
             // Room for the first tab's left flare.
-            .pl(px(RADIUS))
+            .pl(px(card_tabs::END_PADDING))
             .overflow_x_scroll();
 
         for (index, tab) in tabs.into_iter().enumerate() {
-            row = row.child(self.render_tab(index, tab, index == active, &theme, cx));
+            row = row.child(self.render_tab(index, tab, active, &theme, cx));
         }
 
         row.child(
@@ -65,8 +62,8 @@ impl Render for TabStrip {
                 .items_center()
                 .justify_center()
                 .size(px(24.))
-                .ml(px(RADIUS + 2.))
-                .mb(px(3.))
+                .ml(px(card_tabs::END_PADDING + 2.))
+                .mb(px(4.))
                 .rounded_md()
                 .cursor_pointer()
                 .hover(|s| s.bg(theme.button_hover_bg))
@@ -79,7 +76,8 @@ impl Render for TabStrip {
 }
 
 impl TabStrip {
-    fn render_tab(&self, index: usize, tab: TabInfo, is_active: bool, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_tab(&self, index: usize, tab: TabInfo, active: usize, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_active = index == active;
         let group = format!("tab-{index}");
         let tab_bg = theme.window_bg; // the body color, so the active tab flows into it
 
@@ -117,29 +115,14 @@ impl TabStrip {
             })
             .child(div().absolute().size_full().child(close));
 
-        div()
-            .id(("tab", index))
+        let place = card_tabs::Place { index, active: is_active, after_active: index > 0 && index - 1 == active };
+        card_tabs::free_tab(("tab", index), place, tab_bg, theme.title_bar, theme)
             .group(group.clone())
-            .relative()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap_1p5()
-            .h(px(TAB_HEIGHT))
-            .pl_3()
-            .pr_1()
             .max_w(px(260.))
-            .rounded_t(px(RADIUS))
             .text_color(if is_active { theme.tab_active_fg } else { theme.tab_inactive_fg })
-            .cursor_pointer()
-            .when(is_active, |d| {
-                d.bg(tab_bg)
-                    .child(flare(Side::Left, tab_bg, theme.title_bar))
-                    .child(flare(Side::Right, tab_bg, theme.title_bar))
-            })
-            .when(!is_active, |d| d.hover(|s| s.bg(theme.button_hover_bg).text_color(theme.tab_active_fg)))
+            .when(!is_active, |d| d.hover(|s| s.text_color(theme.tab_active_fg)))
             .child(repo_icon(&tab.name))
-            .child(div().truncate().child(tab.name))
+            .child(card_tabs::title(tab.name).flex_initial())
             .when(!tab.branch.is_empty(), |d| {
                 d.child(div().truncate().text_size(px(12.)).text_color(theme.description).child(tab.branch))
             })
@@ -159,28 +142,6 @@ impl TabStrip {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.workspace.update(cx, |ws, cx| ws.activate(index, cx)).ok();
             }))
-    }
-}
-
-#[derive(Clone, Copy)]
-pub enum Side {
-    Left,
-    Right,
-}
-
-/// A concave corner just outside the active tab's bottom edge: a square of the tab color with a
-/// quarter circle of the bar's color cut out of it, so the tab curves out into the bar. Also used
-/// by the terminal tabs (`project.rs`).
-pub fn flare(side: Side, tab_bg: Rgba, bar_bg: Rgba) -> impl IntoElement {
-    let cutout = div().size_full().bg(bar_bg);
-    let cutout = match side {
-        Side::Left => cutout.rounded_br(px(RADIUS)),
-        Side::Right => cutout.rounded_bl(px(RADIUS)),
-    };
-    let square = div().absolute().bottom_0().size(px(RADIUS)).bg(tab_bg).child(cutout);
-    match side {
-        Side::Left => square.left(px(-RADIUS)),
-        Side::Right => square.right(px(-RADIUS)),
     }
 }
 

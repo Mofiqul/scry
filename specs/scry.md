@@ -1,9 +1,10 @@
 # Scry — Specification
 
-Scry is a lightweight, real-time Git source-control viewer (with VS Code's basic stage, discard
-and commit actions) that monitors your repositories for live changes made by you or your AI
-coding agents. It looks like VS Code's Source Control view, shows side-by-side and inline diffs,
-edits files in its own VS Code-style editor, and runs your agents in a terminal beside them.
+Scry is a lightweight, native code editor for working with AI coding agents, built to replace
+VS Code. It keeps the VS Code features used every day: tabbed file editing with language servers
+and vim mode, an Explorer, Quick Open, Source Control with live side-by-side and inline diffs, and
+an integrated terminal where your agents run. Every change, made by you or an agent, shows up the
+moment it lands on disk. All of it runs in one GPU-rendered native window with no web technology.
 
 **How to read this spec.** It is split into articles (`## Article N`) and numbered sections
 (`### N.M`). Refer to a rule by its number, e.g. "9.4 Quick Open"; code comments do the same
@@ -91,6 +92,7 @@ marked **Planned**. Update the spec before the code.
   - [12.2 Tabs](#122-tabs)
   - [12.3 Startup command](#123-startup-command)
   - [12.4 Terminal features](#124-terminal-features)
+- [Article 13 — Extensions — **Planned**](#article-13--extensions--planned)
 
 ---
 
@@ -98,20 +100,26 @@ marked **Planned**. Update the spec before the code.
 
 ### 1.1 Purpose
 
-Watch what you and your agents change, review it as VS Code would show it, stage and commit it,
-and fix things in place, without leaving one lightweight native window.
+Replace VS Code for day-to-day work alongside AI coding agents. Write and edit code, run your
+agents beside it, watch what they change live, review it as VS Code would show it, then stage and
+commit it, all without leaving one lightweight native window.
+
+Extensions will be supported (Article 13, **Planned**). Until then the features they would add
+are built in, and language servers bundled inside installed VS Code extensions are already used
+(11.1).
 
 ### 1.2 Goals
 
-- Look like VS Code's Source Control view and editor (Article 4), using the UI mockup layout (4.1)
+- Look and feel like VS Code: its themes, icons, editor, Explorer and Source Control view
+  (Article 4), using the UI mockup layout (4.1), with its default key bindings where they apply
+- A VS Code-style editor with tree-sitter highlighting, language servers and full vim mode
+  (Articles 9–11)
 - List changed files with git status letter and color, grouped as Staged / Changes / Merge
   Changes (6.2); when a project opens its first changed file is selected so a diff shows at once
 - Inline and side-by-side diffs with syntax and word-level highlights (Article 8)
 - Update live within ~200 ms of a change on disk or in the index (6.3)
 - VS Code's source control actions: stage, unstage, discard, commit, amend, push (6.4–6.6)
 - One window, many projects, each in a tab, restored on relaunch (3.1, 3.4)
-- A VS Code-style editor with tree-sitter highlighting, language servers and full vim mode
-  (Articles 9–11)
 - An agent terminal beside every project (Article 12)
 
 ### 1.3 Constraints
@@ -296,9 +304,10 @@ different window background, then the status bar. The gaps are the resize handle
 
 ### 4.4 Title bar
 
-Scry's own title bar, like VS Code's custom title bar on macOS: a transparent titlebar with the
-traffic lights inside it, then the project tabs (4.5), and on the right: toggle file list,
-Side-by-side / Inline switch, toggle agent panel (and the `DEV` badge in debug builds, 3.3).
+Scry's own title bar, like VS Code's custom title bar on macOS (35 px tall): a transparent
+titlebar with the traffic lights inside it, then the project tabs (4.5), and on the right: toggle
+file list, Side-by-side / Inline switch, toggle agent panel (and the `DEV` badge in debug builds,
+3.3).
 Drag empty space to move the window, double-click to zoom. The title bar uses the editor tab
 bar's tone (`#202122` dark, `#f0f0f3` light) so the active project tab stands out.
 
@@ -306,16 +315,28 @@ bar's tone (`#202122` dark, `#f0f0f3` light) so the active project tab stands ou
 
 Styled like VS Code editor tabs: small colored icon with the repo's first letter, repo name,
 dimmed branch, change count badge.
-- The active tab has the body's color and flows into it: rounded top corners and concave rounded
-  bottom corners ("flares") curving out into the title bar, and a close `×`
+- The card tab geometry (4.6) on the title bar's bottom border: the active tab has the body's
+  color and flows into it, with edges, rounded top corners and flares on both sides (it isn't in a
+  card's corner), and a close `×`; dividers between inactive tabs
 - Others are dimmed and show `×` on hover, or a `●` when their repo changed in the background
 - `+` opens a project; drag tabs to reorder
 
 ### 4.6 Side cards
 
-Both side cards start with a tab bar styled like the project tabs (30 px, a shade darker than the
-card; the active tab in the card's or editor's colour with rounded top corners and flares; titles
-truncate when narrow), then a title row with actions on the right. Left: Explorer / Source
+Every card's tab bar (left, editor, right) has VS Code's exact geometry:
+- 31 px tall plus a 1 px bottom border, a shade darker than the card
+- The active tab, in the card's or editor's colour, runs the bar's full height, sitting flush in the
+  card's top-left corner when it's first. It has a 1 px edge on each inner side, a 6 px rounded top
+  corner there (its edge line follows the curve), and a 6 px flare where that edge meets the
+  bottom border; it covers the border
+  below it, so it flows into the content
+- Inactive tabs have no background; a 1 px × 16 px divider sits between two inactive tabs
+- Inside a tab: 5 px left padding, a 16 px icon, 5 px gaps, an 18 px close button (16 px `×`)
+  and 7 px right padding; the title is regular weight (also on the active tab), sits 1 px below
+  centre and truncates when narrow
+- Edges and the bar's border use the card border colour (`#e5e5e6` light, as VS Code)
+
+The bar is followed by a title row with actions on the right. Left: Explorer / Source
 Control (6.1); right: terminals (12.2). The left card's text is 1 px smaller than the rest of the UI (12 px rows
 and tabs, 11 px folder paths, status letters and titles, 10 px badges), like VS Code's denser side
 bar.
@@ -577,7 +598,7 @@ servers and full vim mode.
 
 ### 9.1 Tabs
 
-A tab bar styled like the terminal tabs (rounded active tab with flares). A tab is one of:
+A card tab bar (4.6). A tab is one of:
 - **File** (9.2), from the Explorer, Quick Open, a Source Control row's "open file", a diff (see
   below), or a definition in another file
 - **Diff** (Article 8), from Source Control; diff tabs share one diff view (switching back reloads
@@ -806,8 +827,8 @@ Servers per language: Rust `rust-analyzer`; TypeScript / JavaScript (and TSX / J
    version`), so a rustup proxy without the component is skipped
 3. The native servers bundled inside installed VS Code / VS Code Insiders / Cursor extensions,
    newest version first (e.g. rust-analyzer from `rust-lang.rust-analyzer-*/server/`). Whole VS
-   Code extensions can't run in Scry (they need Node.js and VS Code's API); their bundled servers
-   can
+   Code extensions can't run in Scry yet (they need Node.js and VS Code's API; see Article 13);
+   their bundled servers can
 
 Nothing is ever downloaded. A server that isn't found, or crashes twice (it's restarted once), is
 reported in the status bar.
@@ -903,8 +924,7 @@ The right card: VS Code's secondary side bar holding a tabbed terminal.
 
 ### 12.2 Tabs
 
-- A tab bar shaped like the project tabs (30 px, a shade darker than the panel; the active tab in
-  the editor colour with rounded top corners and flares, flowing into the terminal below; `×` on
+- A card tab bar (4.6), the active tab in the editor colour flowing into the terminal; `×` on
   the active tab and on hover; tabs share the width and truncate titles), then `+` to open a new
   login shell in the repository root
 - Titles follow VS Code's `${process}`: the terminal's foreground process (`zsh` at the prompt,
@@ -927,3 +947,18 @@ Colors, mouse, scrollback, copy / paste, resize (engine: 2.7).
   protocol; hold Shift to select instead. Full-screen programs without mouse support get arrow
   keys from the wheel; otherwise the wheel scrolls the scrollback
 - Keys: all go to the program except ⌘ shortcuts and ⌃⇧ letter chords (5.3)
+
+---
+
+## Article 13 — Extensions — **Planned**
+
+Scry will support extensions, so features beyond the built-in set don't each have to be built into
+Scry itself. The design is not decided yet. It must keep to 1.3: no webview or web UI, no GPL
+code, and near 0% CPU when idle. Open questions:
+
+- Which extensions: VS Code extensions (a Node.js extension host speaking VS Code's API), Scry's
+  own extension format, or both
+- How much of VS Code's API to cover, and how extension UI (views, commands, settings) maps onto
+  Scry's native panes
+- Where extensions are installed from (Open VSX, the VS Code Marketplace, local folders) and how
+  they are isolated from Scry's process

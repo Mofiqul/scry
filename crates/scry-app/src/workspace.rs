@@ -15,8 +15,9 @@ use crate::icons::{self, icon};
 use crate::settings::Fonts;
 use crate::theme::Theme;
 
-/// Height of the title bar (it holds the project tabs); the traffic lights are centred in it.
-pub const TITLE_BAR_HEIGHT: f32 = 38.0;
+/// Height of the title bar (it holds the project tabs), VS Code's 35 px; the traffic lights are
+/// centred in it.
+pub const TITLE_BAR_HEIGHT: f32 = 35.0;
 /// Room left of the first tab for the traffic lights.
 const TRAFFIC_LIGHT_SPACE: f32 = 76.0;
 
@@ -452,6 +453,8 @@ impl Workspace {
             .items_center()
             .h(px(TITLE_BAR_HEIGHT))
             .bg(theme.title_bar)
+            // The project tabs' bar border (spec 4.5); the active tab covers it.
+            .child(crate::card_tabs::bottom_border(theme))
             // Double-click zooms, like a native title bar.
             .on_click(|event, window, _| {
                 if event.click_count() == 2 {

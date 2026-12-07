@@ -12,6 +12,7 @@ use scry_core::{Change, FileDiff, FileStatus, Head, RepoWatcher, Repository, Sid
 
 use crate::diff_view::{DiffContent, DiffData, DiffView, DiffViewEvent};
 use crate::settings::Settings;
+use crate::card_tabs;
 use crate::terminal::{TerminalEvent, TerminalView};
 use crate::editor_area::{TabLook, Tabs, active_after_removal, render_tab};
 use crate::explorer::{Explorer, ExplorerEvent};
@@ -21,7 +22,6 @@ use crate::quick_open::{QuickOpen, QuickOpenEvent};
 use crate::file_list::{CommitMode, FileList, FileListEvent, status_color};
 use crate::icons::{self, icon};
 use crate::settings::Fonts;
-use crate::tab_strip;
 use crate::theme::Theme;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,7 +62,6 @@ const MAX_AGENT: f32 = 900.0;
 const MIN_DIFF: f32 = 360.0;
 const STATUS_BAR_HEIGHT: f32 = 24.0;
 /// Height of the terminal panel's tab bar.
-const TERMINAL_TAB_HEIGHT: f32 = 30.0;
 const TITLE_ROW_HEIGHT: f32 = 30.0;
 
 /// What an editor tab holds (spec 9.1).
@@ -1558,48 +1557,28 @@ impl Render for Project {
 
 impl Project {
     fn render_files(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        // Left pane tabs, styled like the right pane's: the active one in the pane's colour with
-        // rounded top corners and flares, flowing into the pane below.
-        let share = ((self.files_width - 2. * tab_strip::RADIUS) / 2.).max(60.);
-        let tab = |id: &'static str, glyph: &'static str, title: &'static str, view: LeftView, cx: &mut Context<Self>| {
+        // Left pane tabs: a card tab bar (spec 4.6), the active tab in the pane's colour.
+        let share = ((self.files_width - card_tabs::END_PADDING) / 2.).max(60.);
+        let tab = |index: usize, glyph: &'static str, title: &'static str, view: LeftView, cx: &mut Context<Self>| {
             let active = self.left_view == view;
+            let after_active = index > 0 && self.left_view != view;
             let fg: gpui::Hsla = if active { theme.tab_active_fg.into() } else { theme.tab_inactive_fg.into() };
-            div()
-                .id(id)
-                .relative()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(px(6.))
-                .h(px(TERMINAL_TAB_HEIGHT - 4.))
+            card_tabs::tab(("left-tab", index), card_tabs::Place { index, active, after_active }, theme.card_bg, theme)
+                .pr(px(10.))
                 .max_w(px(share))
                 .min_w_0()
-                .rounded_t(px(tab_strip::RADIUS))
-                .px(px(10.))
-                .cursor_pointer()
                 .text_size(px(12.))
                 .text_color(fg)
-                .when(active, |d| {
-                    d.bg(theme.card_bg)
-                        .child(tab_strip::flare(tab_strip::Side::Left, theme.card_bg, theme.tab_bar_bg))
-                        .child(tab_strip::flare(tab_strip::Side::Right, theme.card_bg, theme.tab_bar_bg))
-                })
-                .when(!active, |d| d.hover(|s| s.bg(theme.button_hover_bg).text_color(theme.tab_active_fg)))
-                .child(icon(glyph, 14.).text_color(fg))
-                .child(div().min_w_0().truncate().child(title))
+                .when(!active, |d| d.hover(|s| s.text_color(theme.tab_active_fg)))
+                .child(icon(glyph, 16.).text_color(fg))
+                .child(card_tabs::title(title).flex_initial())
                 .on_click(cx.listener(move |this, _, window, cx| this.show_left_view(view, window, cx)))
                 .into_any_element()
         };
-        let tab_bar = div()
-            .flex()
-            .flex_none()
-            .items_end()
-            .h(px(TERMINAL_TAB_HEIGHT))
-            .px(px(tab_strip::RADIUS))
-            .bg(theme.tab_bar_bg)
+        let tab_bar = card_tabs::bar(theme)
             .overflow_hidden()
-            .child(tab("left-explorer", icons::FILES, "Explorer", LeftView::Explorer, cx))
-            .child(tab("left-source-control", icons::SOURCE_CONTROL, "Source Control", LeftView::SourceControl, cx));
+            .child(tab(0, icons::FILES, "Explorer", LeftView::Explorer, cx))
+            .child(tab(1, icons::SOURCE_CONTROL, "Source Control", LeftView::SourceControl, cx));
         // The left pane's text is 1 px smaller than the rest of the UI (spec 4.6).
         let card = card(theme).w(px(self.files_width)).flex_none().text_size(px(12.)).child(tab_bar);
         match self.left_view {
@@ -1664,20 +1643,21 @@ impl Project {
         card.child(tab_bar).child(breadcrumb).child(content)
     }
 
-    /// The editor tab bar (same look as the terminal tabs).
+    /// The editor tab bar (a card tab bar, spec 4.6).
     fn render_editor_tab_bar(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let mut tabs = div()
             .id("editor-tabs")
             .flex()
             .flex_row()
-            .items_end()
+            .items_start()
             .h_full()
             .min_w_0()
             .flex_shrink_1()
-            .px(px(tab_strip::RADIUS))
+            .pr(px(card_tabs::END_PADDING))
             .overflow_x_scroll();
         for (index, tab) in self.editor_tabs.tabs.iter().enumerate() {
             let active = self.editor_tabs.active == Some(index);
+            let place = card_tabs::Place { index, active, after_active: index > 0 && self.editor_tabs.active == Some(index - 1) };
             let look = match &tab.item {
                 EditorItem::File(editor) => {
                     let editor = editor.read(cx);
@@ -1718,8 +1698,7 @@ impl Project {
             let close_this = this.clone();
             let close_key = key.clone();
             tabs = tabs.child(render_tab(
-                index,
-                active,
+                place,
                 look,
                 theme,
                 move |event, window, cx| {
@@ -1745,11 +1724,7 @@ impl Project {
                 },
             ));
         }
-        div()
-            .flex()
-            .flex_none()
-            .h(px(TERMINAL_TAB_HEIGHT))
-            .bg(theme.tab_bar_bg)
+        card_tabs::bar(theme)
             .child(tabs)
             .child(div().flex_1())
             .children(self.editor_tab_actions(theme, cx))
@@ -1778,7 +1753,7 @@ impl Project {
         };
         let in_place = button("open-preview", if preview == Preview::Only { icons::GO_TO_FILE } else { icons::PREVIEW }, Preview::Only);
         let side = button("open-preview-to-side", icons::OPEN_PREVIEW, Preview::Side);
-        Some(div().flex().flex_none().items_center().gap_0p5().h_full().px_1().child(in_place).child(side).into_any_element())
+        Some(div().flex().flex_none().items_center().gap_0p5().h(px(card_tabs::BAR_HEIGHT - 1.)).px_1().child(in_place).child(side).into_any_element())
     }
 
     /// `› folder › file` after the repo name.
@@ -1828,23 +1803,21 @@ impl Project {
             .child(icon_button(theme, icons::ADD, true))
             .on_click(cx.listener(|this, _, _, cx| this.new_terminal(cx)));
 
-        // Tabs shaped like the project tabs in the title bar: the active one in the terminal's
-        // (editor) colour with rounded top corners and flares curving out at the bottom, so it
-        // flows into the terminal below.
+        // A card tab bar (spec 4.6): the active tab in the terminal's (editor) colour flows into
+        // the terminal below.
         let mut tabs = div()
             .id("terminal-tabs")
             .flex()
             .flex_row()
-            .items_end()
+            .items_start()
             .h_full()
             .min_w_0()
             .flex_shrink_1()
-            // Room for the outer tabs' flares.
-            .px(px(tab_strip::RADIUS))
+            .pr(px(card_tabs::END_PADDING))
             .overflow_x_scroll();
         // Each tab gets at most an equal share of the bar (titles truncate), so short titles
         // keep their natural width and all tabs stay visible; past 80 px each, the bar scrolls.
-        let actions_width = 80. + 2. * tab_strip::RADIUS;
+        let actions_width = 80. + card_tabs::END_PADDING;
         let share = (self.agent_width - actions_width) / self.terminals.len().max(1) as f32;
         let max_width = share.clamp(80., 220.);
         for (index, view) in self.terminals.iter().enumerate() {
@@ -1854,7 +1827,7 @@ impl Project {
             .flex()
             .flex_none()
             .items_center()
-            .h_full()
+            .h(px(card_tabs::BAR_HEIGHT - 1.))
             .pl_1()
             .pr_1()
             .gap_0p5()
@@ -1862,15 +1835,7 @@ impl Project {
             .child(restart)
             .child(clear);
 
-        let tab_bar = div()
-            .relative()
-            .flex()
-            .flex_none()
-            .h(px(TERMINAL_TAB_HEIGHT))
-            .bg(theme.tab_bar_bg)
-            .child(tabs)
-            .child(div().flex_1())
-            .child(actions);
+        let tab_bar = card_tabs::bar(theme).child(tabs).child(div().flex_1()).child(actions);
 
         card(theme)
             .w(px(self.agent_width))
@@ -1903,7 +1868,7 @@ impl Project {
             .size(px(18.))
             .rounded_sm()
             .hover(|s| s.bg(theme.button_hover_bg))
-            .child(icon(icons::CLOSE, 14.).text_color(fg))
+            .child(icon(icons::CLOSE, 16.).text_color(fg))
             .when(!active, |d| d.invisible().group_hover(group.clone(), |s| s.visible()))
             .on_click({
                 // Look the tab up when clicked: tabs may have shifted since this frame was drawn.
@@ -1916,31 +1881,16 @@ impl Project {
                 })
             });
 
-        div()
-            .id(("terminal-tab", index))
+        let place = card_tabs::Place { index, active, after_active: index > 0 && index - 1 == self.active_terminal };
+        card_tabs::tab(("terminal-tab", index), place, theme.tab_active_bg, theme)
             .group(group)
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(6.))
-            .h(px(TERMINAL_TAB_HEIGHT - 4.))
-            .rounded_t(px(tab_strip::RADIUS))
             .min_w(px(80.))
             .max_w(px(max_width))
-            .pl(px(10.))
-            .pr(px(4.))
-            .cursor_pointer()
             .text_size(px(13.))
             .text_color(fg)
-            .relative()
-            .when(active, |d| {
-                d.bg(theme.tab_active_bg)
-                    .child(tab_strip::flare(tab_strip::Side::Left, theme.tab_active_bg, theme.tab_bar_bg))
-                    .child(tab_strip::flare(tab_strip::Side::Right, theme.tab_active_bg, theme.tab_bar_bg))
-            })
-            .when(!active, |d| d.hover(|s| s.bg(theme.button_hover_bg).text_color(theme.tab_active_fg)))
-            .child(icon(icons::TERMINAL, 14.).text_color(fg))
-            .child(div().flex_1().min_w_0().truncate().child(title))
+            .when(!active, |d| d.hover(|s| s.text_color(theme.tab_active_fg)))
+            .child(icon(icons::TERMINAL, 16.).text_color(fg))
+            .child(card_tabs::title(title))
             .child(close)
             .on_click({
                 let view = view.clone();

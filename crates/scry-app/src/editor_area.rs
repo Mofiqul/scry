@@ -4,10 +4,9 @@
 //!
 //! [`Tabs`] is plain bookkeeping, generic over what a tab holds, so it's tested without a UI.
 
-use gpui::{AnyElement, App, ClickEvent, ElementId, FontWeight, Hsla, IntoElement, SharedString, Window, div, prelude::*, px};
+use gpui::{AnyElement, App, ClickEvent, ElementId, Hsla, IntoElement, SharedString, Window, div, prelude::*, px};
 
 use crate::icons::{self, icon};
-use crate::tab_strip;
 use crate::theme::Theme;
 
 pub struct Tab<T> {
@@ -114,16 +113,16 @@ pub struct TabLook {
     pub deleted: bool,
 }
 
-/// One editor tab, styled like the project and terminal tabs (rounded active tab with flares).
-/// A dot stands in for the close button while there are unsaved changes; hovering shows `×`.
+/// One editor tab in a card tab bar (spec 4.6). A dot stands in for the close button while there
+/// are unsaved changes; hovering shows `×`.
 pub fn render_tab(
-    index: usize,
-    active: bool,
+    place: crate::card_tabs::Place,
     look: TabLook,
     theme: &Theme,
     on_select: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_close: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    let (index, active) = (place.index, place.active);
     let group: SharedString = format!("editor-tab-{index}").into();
     let fg: Hsla = if active { theme.tab_active_fg.into() } else { theme.tab_inactive_fg.into() };
 
@@ -144,48 +143,27 @@ pub fn render_tab(
         // Dot, swapped for × on hover.
         close
             .child(div().group_hover(group.clone(), |s| s.invisible()).child(icon(icons::CIRCLE_FILLED, 10.).text_color(fg)))
-            .child(div().absolute().invisible().group_hover(group.clone(), |s| s.visible()).child(icon(icons::CLOSE, 14.).text_color(fg)))
+            .child(div().absolute().invisible().group_hover(group.clone(), |s| s.visible()).child(icon(icons::CLOSE, 16.).text_color(fg)))
             .relative()
     } else {
         close
-            .child(icon(icons::CLOSE, 14.).text_color(fg))
+            .child(icon(icons::CLOSE, 16.).text_color(fg))
             .when(!active, |d| d.invisible().group_hover(group.clone(), |s| s.visible()))
     };
 
-    div()
-        .id(ElementId::NamedInteger("editor-tab".into(), index as u64))
+    crate::card_tabs::tab(ElementId::NamedInteger("editor-tab".into(), index as u64), place, theme.tab_active_bg, theme)
         .group(group)
-        .relative()
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(px(6.))
-        .h(px(26.))
-        .rounded_t(px(tab_strip::RADIUS))
         .min_w(px(80.))
         .max_w(px(220.))
-        .pl(px(10.))
-        .pr(px(4.))
-        .cursor_pointer()
         .text_size(px(13.))
         .text_color(fg)
-        .when(active, |d| {
-            d.bg(theme.tab_active_bg)
-                .child(tab_strip::flare(tab_strip::Side::Left, theme.tab_active_bg, theme.tab_bar_bg))
-                .child(tab_strip::flare(tab_strip::Side::Right, theme.tab_active_bg, theme.tab_bar_bg))
-        })
-        .when(!active, |d| d.hover(|s| s.bg(theme.button_hover_bg).text_color(theme.tab_active_fg)))
-        .child(icon(look.glyph, 14.).text_color(look.glyph_color.unwrap_or(fg)))
+        .when(!active, |d| d.hover(|s| s.text_color(theme.tab_active_fg)))
+        .child(icon(look.glyph, 16.).text_color(look.glyph_color.unwrap_or(fg)))
         .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
+            crate::card_tabs::title(look.title)
                 .when_some(look.title_color, |d, c| d.text_color(c))
                 .when(look.preview, |d| d.italic())
-                .when(look.deleted, |d| d.line_through())
-                .when(active, |d| d.font_weight(FontWeight::MEDIUM))
-                .child(look.title),
+                .when(look.deleted, |d| d.line_through()),
         )
         .child(close)
         .on_click(on_select)

@@ -105,7 +105,8 @@ impl Theme {
             border: rgb(0x2a2b2c),
             focus_border: rgb(0x3994bc),
 
-            title_bar: rgb(0x191a1b),
+            // The editor tab bar's tone, so the active project tab (the body colour) stands out.
+            title_bar: rgb(0x202122),
             tab_active_bg: rgb(0x121314),
             tab_inactive_bg: rgb(0x202122),
             tab_active_fg: rgb(0xbfbfbf),
@@ -179,7 +180,8 @@ impl Theme {
             border: rgb(0xe2e2e5),
             focus_border: rgb(0x0069cc),
 
-            title_bar: rgb(0xfafafd),
+            // The editor tab bar's tone, so the active project tab (white, the body) stands out.
+            title_bar: rgb(0xf0f0f3),
             tab_active_bg: rgb(0xffffff),
             tab_inactive_bg: rgb(0xfafafd),
             tab_active_fg: rgb(0x202020),

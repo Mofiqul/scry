@@ -11,7 +11,7 @@ use std::time::Duration;
 /// bytes, so a long config path falls back to a short name in the temp directory (one per config
 /// folder, so separate configs still get separate instances).
 pub fn socket_path() -> Option<PathBuf> {
-    let preferred = crate::config::Config::path()?.with_file_name("scry.sock");
+    let preferred = crate::config::Config::instance_file("scry", "sock")?;
     Some(short_enough(preferred))
 }
 

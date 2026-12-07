@@ -2,9 +2,10 @@
 //! applies the returned [`Effect`]s; the text comes from a [`Buffer`] (one side of the diff).
 //!
 //! Normal: counts, `h j k l`, `w b e`, `0 ^ $`, `gg G`, `{ }`, `Ctrl-d/u/f/b`, `/ ? n N * #`,
-//! `v V`, `yy`, `]c [c`, `zo zc za zR zM`, `Enter`/`o` (open in editor), `:` commands,
+//! `v V ⌃v`, `yy`, `]c [c`, `zo zc za zR zM`, `Enter`/`o` (open in editor), `:` commands,
 //! `Ctrl-w h/l/w` (switch side), `Tab` (other pane), `Esc` (file list).
-//! Visual: motions extend the selection, `o` swaps ends, `y` copies, `Esc` leaves.
+//! Visual (characters, lines or a block): motions extend the selection, `o` swaps ends (`O` the
+//! block's sides), `y` copies, `Esc` leaves.
 //!
 //! With [`Vim::editable`] (file tabs, spec: section 2) it also edits: Insert mode, operators with
 //! motions and text objects, registers, `.` repeat and `:w`-style commands — see `edit.rs`.
@@ -49,10 +50,52 @@ pub struct Cursor {
     pub col: usize,
 }
 
+/// What a visual selection covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Visual {
+    /// `v`: from the anchor to the cursor.
+    Char,
+    /// `V`: whole lines.
+    Line,
+    /// `⌃v`: a rectangle of character columns.
+    Block,
+}
+
+/// A visual block: rows and character columns, both inclusive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Block {
+    pub top: usize,
+    pub bottom: usize,
+    pub left: usize,
+    /// `None` after `$`: to each line's end.
+    pub right: Option<usize>,
+}
+
+/// The bytes of `line` inside a block's columns (`None` when the line ends before them).
+pub fn block_segment(line: &str, left: usize, right: Option<usize>) -> Option<Range<usize>> {
+    let start = line.char_indices().nth(left)?.0;
+    let end = match right {
+        Some(right) => byte_of_char(line, right + 1),
+        None => line.len(),
+    };
+    Some(start..end.max(start))
+}
+
+/// The byte offset of character `n` in `line` (its length past the end).
+fn byte_of_char(line: &str, n: usize) -> usize {
+    line.char_indices().nth(n).map_or(line.len(), |(i, _)| i)
+}
+
+/// A position's column in characters.
+fn char_col_at(buf: &impl Buffer, p: Cursor) -> usize {
+    let line = text(buf, p.row);
+    line[..p.col.min(line.len())].chars().count()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Normal,
-    Visual { linewise: bool },
+    Visual(Visual),
     Search { forward: bool },
     Command,
     /// Typing goes to the editor; only Esc comes back (editable buffers).
@@ -191,8 +234,9 @@ impl Vim {
         match self.mode {
             Mode::Insert => "INSERT",
             Mode::Normal => "NORMAL",
-            Mode::Visual { linewise: false } => "VISUAL",
-            Mode::Visual { linewise: true } => "VISUAL LINE",
+            Mode::Visual(Visual::Char) => "VISUAL",
+            Mode::Visual(Visual::Line) => "VISUAL LINE",
+            Mode::Visual(Visual::Block) => "VISUAL BLOCK",
             Mode::Search { .. } => "SEARCH",
             Mode::Command => "COMMAND",
         }
@@ -210,11 +254,31 @@ impl Vim {
     /// Moves the cursor (clicks, change navigation) and leaves visual mode.
     pub fn set_cursor(&mut self, cursor: Cursor, buf: &impl Buffer) {
         self.cursor = cursor;
-        if matches!(self.mode, Mode::Visual { .. }) {
+        if matches!(self.mode, Mode::Visual(_)) {
             self.mode = Mode::Normal;
         }
         self.clamp(buf);
         self.want_col = self.char_col(buf);
+    }
+
+    /// Selects from `anchor` to `cursor` (both on characters) in Visual mode: a mouse selection.
+    pub fn select(&mut self, anchor: Cursor, cursor: Cursor, kind: Visual, buf: &impl Buffer) {
+        self.mode = Mode::Visual(kind);
+        self.anchor = anchor;
+        self.cursor = cursor;
+        self.clamp(buf);
+        self.want_col = self.char_col(buf);
+    }
+
+    /// The visual block between the anchor and the cursor.
+    pub fn block(&self, buf: &impl Buffer) -> Block {
+        let (a, c) = (char_col_at(buf, self.anchor), char_col_at(buf, self.cursor));
+        Block {
+            top: self.anchor.row.min(self.cursor.row),
+            bottom: self.anchor.row.max(self.cursor.row),
+            left: a.min(c),
+            right: (self.want_col != usize::MAX).then(|| a.max(c)),
+        }
     }
 
     /// Keeps the cursor inside the buffer (after the content changed).
@@ -228,14 +292,19 @@ impl Vim {
 
     /// The selected byte range on `row`, for drawing (`None` when not selected).
     pub fn selection_on(&self, row: usize, buf: &impl Buffer) -> Option<Range<usize>> {
-        let Mode::Visual { linewise } = self.mode else { return None };
+        let Mode::Visual(kind) = self.mode else { return None };
         let (start, end) = ordered(self.anchor, self.cursor);
         if row < start.row || row > end.row {
             return None;
         }
         let line = text(buf, row);
-        if linewise {
-            return Some(0..line.len());
+        match kind {
+            Visual::Line => return Some(0..line.len()),
+            Visual::Block => {
+                let block = self.block(buf);
+                return block_segment(line, block.left, block.right);
+            }
+            Visual::Char => {}
         }
         let from = if row == start.row { start.col } else { 0 };
         let to = if row == end.row { next_char(line, end.col) } else { line.len() };
@@ -251,8 +320,8 @@ impl Vim {
             Mode::Command => self.handle_input(key, buf, None),
             // The view only sends Esc in Insert mode, through `leave_insert`.
             Mode::Insert => Effect::None,
-            Mode::Normal | Mode::Visual { .. } if self.editable => self.handle_editing(key, buf),
-            Mode::Normal | Mode::Visual { .. } => self.handle_normal(key, buf),
+            Mode::Normal | Mode::Visual(_) if self.editable => self.handle_editing(key, buf),
+            Mode::Normal | Mode::Visual(_) => self.handle_normal(key, buf),
         }
     }
 
@@ -310,7 +379,7 @@ impl Vim {
         }
         let count_given = self.count.is_some();
         let count = self.count.take().unwrap_or(1).max(1);
-        let visual = matches!(self.mode, Mode::Visual { .. });
+        let visual = matches!(self.mode, Mode::Visual(_));
 
         match key {
             Key::Char('h') | Key::Left => self.move_horizontal(buf, -(count as isize)),
@@ -372,19 +441,31 @@ impl Vim {
                 self.last_search = Some((word, key == Key::Char('*')));
                 self.repeat_search(buf, count, true)
             }
-            Key::Char('v') | Key::Char('V') => {
-                let linewise = key == Key::Char('V');
+            Key::Char('v') | Key::Char('V') | Key::Ctrl('v') => {
+                let kind = match key {
+                    Key::Char('v') => Visual::Char,
+                    Key::Char('V') => Visual::Line,
+                    _ => Visual::Block,
+                };
                 self.mode = match self.mode {
-                    Mode::Visual { linewise: current } if current == linewise => Mode::Normal,
-                    Mode::Visual { .. } => Mode::Visual { linewise },
+                    Mode::Visual(current) if current == kind => Mode::Normal,
+                    Mode::Visual(_) => Mode::Visual(kind),
                     _ => {
                         self.anchor = self.cursor;
-                        Mode::Visual { linewise }
+                        Mode::Visual(kind)
                     }
                 };
                 Effect::Moved
             }
-            Key::Char('o') if visual => {
+            // `O` in a block: to the other side on the same row (elsewhere it's `o`).
+            Key::Char('O') if self.mode == Mode::Visual(Visual::Block) => {
+                let (a, c) = (char_col_at(buf, self.anchor), char_col_at(buf, self.cursor));
+                self.anchor.col = clamp_col(text(buf, self.anchor.row), byte_of_char(text(buf, self.anchor.row), c));
+                self.cursor.col = clamp_col(text(buf, self.cursor.row), byte_of_char(text(buf, self.cursor.row), a));
+                self.want_col = self.char_col(buf);
+                Effect::Moved
+            }
+            Key::Char('o' | 'O') if visual => {
                 std::mem::swap(&mut self.anchor, &mut self.cursor);
                 self.want_col = self.char_col(buf);
                 Effect::Moved
@@ -722,10 +803,15 @@ impl Vim {
     // MARK: Yank
 
     fn yank_selection(&self, buf: &impl Buffer) -> Effect {
-        let Mode::Visual { linewise } = self.mode else { return Effect::None };
+        let Mode::Visual(kind) = self.mode else { return Effect::None };
         let (start, end) = ordered(self.anchor, self.cursor);
-        if linewise {
-            return self.yank_lines(buf, start.row, end.row);
+        match kind {
+            Visual::Line => return self.yank_lines(buf, start.row, end.row),
+            Visual::Block => {
+                let text = self.block_text(buf);
+                return Effect::Yank { text, lines: end.row - start.row + 1 };
+            }
+            Visual::Char => {}
         }
         let mut parts = Vec::new();
         for row in start.row..=end.row {
@@ -736,6 +822,18 @@ impl Vim {
         }
         let lines = end.row - start.row + 1;
         Effect::Yank { text: parts.join("\n"), lines }
+    }
+
+    /// The block's text, one line per row (empty for rows that end before it).
+    fn block_text(&self, buf: &impl Buffer) -> String {
+        let block = self.block(buf);
+        (block.top..=block.bottom)
+            .map(|row| {
+                let line = buf.line(row).unwrap_or("");
+                block_segment(line, block.left, block.right).map_or("", |range| &line[range])
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     fn yank_lines(&self, buf: &impl Buffer, start: usize, end: usize) -> Effect {

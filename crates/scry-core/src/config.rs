@@ -78,6 +78,16 @@ impl Default for Config {
 
 impl Config {
     /// `$XDG_CONFIG_HOME/scry/config.toml`, else `~/.config/scry/config.toml`.
+    /// Debug builds (`cargo run`) run beside the installed app: their own socket and session
+    /// (see [`Self::instance_file`]), the same config.
+    pub const IS_DEV_BUILD: bool = cfg!(debug_assertions);
+
+    /// A per-instance file next to `config.toml`: `scry.sock` → `scry-dev.sock` in debug builds.
+    pub fn instance_file(stem: &str, extension: &str) -> Option<PathBuf> {
+        let suffix = if Self::IS_DEV_BUILD { "-dev" } else { "" };
+        Self::path().map(|p| p.with_file_name(format!("{stem}{suffix}.{extension}")))
+    }
+
     pub fn path() -> Option<PathBuf> {
         let base = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
@@ -159,6 +169,16 @@ impl ConfigWatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_builds_have_their_own_socket_and_session() {
+        // Tests are debug builds.
+        assert!(Config::IS_DEV_BUILD);
+        let socket = Config::instance_file("scry", "sock").unwrap();
+        assert_eq!(socket.file_name().unwrap(), "scry-dev.sock");
+        assert_eq!(socket.parent(), Config::path().unwrap().parent(), "next to config.toml");
+        assert_eq!(crate::session::Session::path().unwrap().file_name().unwrap(), "session-dev.toml");
+    }
 
     #[test]
     fn empty_file_gives_defaults() {

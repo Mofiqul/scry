@@ -17,6 +17,7 @@ use crate::editor_area::{TabLook, Tabs, active_after_removal, render_tab};
 use crate::explorer::{Explorer, ExplorerEvent};
 use crate::file_editor::{FileEditor, FileEditorEvent};
 use crate::lsp::{LspEvent, LspManager};
+use crate::quick_open::{QuickOpen, QuickOpenEvent};
 use crate::file_list::{CommitMode, FileList, FileListEvent, status_color};
 use crate::icons::{self, icon};
 use crate::settings::Fonts;
@@ -131,11 +132,18 @@ pub struct Project {
     /// Terminal tabs in the agent panel: the agent's shell first, then + shells and editors.
     pub terminals: Vec<Entity<TerminalView>>,
     pub active_terminal: usize,
-    /// Next number for a `+`-created shell's default title ("Terminal 1", "Terminal 2", …).
-    next_terminal: usize,
     /// A short message in the status bar (e.g. "Opened in code"), and whether it's an error.
     message: Option<(String, bool)>,
     _message_task: Option<Task<()>>,
+    /// Quick Open (⌘P) while it's on screen, and where focus goes back to when it closes.
+    quick_open: Option<(Entity<QuickOpen>, Option<gpui::FocusHandle>)>,
+    /// The active editor's view before Quick Open previewed a symbol in it (put back on cancel).
+    quick_open_view: Option<(Entity<FileEditor>, crate::file_editor::ViewState)>,
+    _quick_open_tasks: Vec<Task<()>>,
+    /// Files opened in tabs, most recent first (Quick Open's empty list; kept with the session).
+    pub recent_files: Vec<String>,
+    /// The work tree's files as last listed for Quick Open (shown at once, then re-listed).
+    quick_open_files: Vec<String>,
 }
 
 impl Project {
@@ -173,9 +181,13 @@ impl Project {
             _watch_task: None,
             message: None,
             _message_task: None,
+            quick_open: None,
+            quick_open_view: None,
+            _quick_open_tasks: Vec::new(),
+            recent_files: Vec::new(),
+            quick_open_files: Vec::new(),
             terminals: Vec::new(),
             active_terminal: 0,
-            next_terminal: 1,
         };
         let agent_command = cx.global::<Settings>().config.agent_command.clone();
         let agent = cx.new(|cx| TerminalView::new(terminal_root, agent_command, cx));
@@ -457,7 +469,11 @@ impl Project {
             Some(EditorItem::File(editor)) => {
                 self.selected = None;
                 self._diff_task = None;
-                Some(editor.read(cx).path.clone())
+                let path = editor.read(cx).path.clone();
+                self.recent_files.retain(|p| *p != path);
+                self.recent_files.insert(0, path.clone());
+                self.recent_files.truncate(crate::quick_open::MAX_RECENT);
+                Some(path)
             }
             // A commit's diff never changes: loaded once, not followed by refreshes.
             Some(EditorItem::Commit { commit, change }) => {
@@ -907,9 +923,7 @@ impl Project {
 
     /// Opens a new plain login shell in the panel (spec: + button).
     pub fn new_terminal(&mut self, cx: &mut Context<Self>) {
-        let title = format!("Terminal {}", self.next_terminal);
-        self.next_terminal += 1;
-        let terminal = cx.new(|cx| TerminalView::new_shell(self.repository.root().to_path_buf(), title, cx));
+        let terminal = cx.new(|cx| TerminalView::new_shell(self.repository.root().to_path_buf(), cx));
         self.add_terminal(terminal, cx);
     }
 
@@ -1065,6 +1079,7 @@ impl Project {
             tree: self.file_list.read(cx).is_tree(),
             explorer: self.left_view == LeftView::Explorer,
             files: self.open_file_paths(cx),
+            recent: self.recent_files.clone(),
             active_file: self.editor_tabs.active_tab().and_then(|t| match &t.item {
                 EditorItem::File(editor) => self.open_file_paths(cx).iter().position(|p| *p == editor.read(cx).path),
                 EditorItem::Diff(_) | EditorItem::Commit { .. } => None,
@@ -1104,6 +1119,139 @@ impl Project {
         {
             self.editor_tabs.active = Some(index);
             self.after_tab_change(cx);
+        }
+        // Opening the tabs above reordered the list; the saved order wins (the active file first).
+        let mut recent: Vec<String> = state.recent.iter().filter(|p| root.join(p).is_file()).cloned().collect();
+        if let Some(active) = self.active_file_path(cx) {
+            recent.retain(|p| *p != active);
+            recent.insert(0, active);
+        }
+        if !recent.is_empty() {
+            self.recent_files = recent;
+        }
+    }
+
+    // MARK: Quick Open
+
+    /// The active tab's file, if it's a file tab.
+    fn active_file_path(&self, cx: &gpui::App) -> Option<String> {
+        match self.editor_tabs.active_tab().map(|t| &t.item) {
+            Some(EditorItem::File(editor)) => Some(editor.read(cx).path.clone()),
+            _ => None,
+        }
+    }
+
+    fn active_file_editor(&self) -> Option<Entity<FileEditor>> {
+        match self.editor_tabs.active_tab().map(|t| &t.item) {
+            Some(EditorItem::File(editor)) => Some(editor.clone()),
+            _ => None,
+        }
+    }
+
+    /// ⌘P: opens Quick Open, or moves to its next row when it's already open (like VS Code).
+    pub fn toggle_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((view, _)) = &self.quick_open {
+            view.update(cx, |v, cx| v.select_next(cx));
+            return;
+        }
+        let root = self.repository.root().to_path_buf();
+        let view = cx.new(|cx| QuickOpen::new(root, self.recent_files.clone(), self.quick_open_files.clone(), self.active_file_path(cx), cx));
+        cx.subscribe_in(&view, window, Self::on_quick_open_event).detach();
+        // Where focus goes back to, taken before the field takes it.
+        let restore = window.focused(cx);
+        view.update(cx, |v, cx| v.focus(window, cx));
+        self.quick_open = Some((view.clone(), restore));
+        // Re-list the work tree's files (gitignored ones left out) in the background.
+        let repository = self.repository.clone();
+        let weak_view = view.downgrade();
+        self._quick_open_tasks = vec![cx.spawn(async move |this, cx| {
+            let files = cx
+                .background_executor()
+                .spawn(async move {
+                    repository.files().map(|entries| entries.into_iter().filter(|e| !e.ignored && !e.is_dir).map(|e| e.path).collect::<Vec<_>>())
+                })
+                .await;
+            let Ok(files) = files else { return };
+            this.update(cx, |this, _| this.quick_open_files = files.clone()).ok();
+            weak_view.update(cx, |v, cx| v.set_files(files, cx)).ok();
+        })];
+        cx.notify();
+    }
+
+    /// Puts the editor back where it was before Quick Open previewed symbols in it.
+    fn restore_previewed_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((editor, view)) = self.quick_open_view.take() {
+            editor.update(cx, |e, cx| e.restore_view_state(view, window, cx));
+        }
+    }
+
+    fn close_quick_open(&mut self, restore_focus: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((_, focus)) = self.quick_open.take() {
+            self._quick_open_tasks.clear();
+            if restore_focus && let Some(focus) = focus {
+                window.focus(&focus, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    fn on_quick_open_event(&mut self, view: &Entity<QuickOpen>, event: &QuickOpenEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            QuickOpenEvent::Dismiss => {
+                self.restore_previewed_view(window, cx);
+                self.close_quick_open(true, window, cx);
+            }
+            QuickOpenEvent::Preview(None) => self.restore_previewed_view(window, cx),
+            QuickOpenEvent::Preview(Some(offset)) => {
+                let Some(editor) = self.active_file_editor() else { return };
+                if self.quick_open_view.is_none()
+                    && let Some(view) = editor.read(cx).view_state(cx)
+                {
+                    self.quick_open_view = Some((editor.clone(), view));
+                }
+                editor.update(cx, |e, cx| e.go_to_offset(*offset, window, cx));
+            }
+            QuickOpenEvent::RemoveRecent(path) => self.recent_files.retain(|p| p != path),
+            QuickOpenEvent::WantSymbols => {
+                let Some(editor) = self.active_file_editor() else { return };
+                let task = editor.update(cx, |e, cx| e.document_symbols(cx));
+                let view = view.downgrade();
+                self._quick_open_tasks.push(cx.spawn(async move |_, cx| {
+                    let symbols = task.await.map_err(|e| e.to_string());
+                    view.update(cx, |v, cx| v.set_symbols(symbols, cx)).ok();
+                }));
+            }
+            QuickOpenEvent::OpenFile { path, line, column } => {
+                self.restore_previewed_view(window, cx);
+                self.close_quick_open(false, window, cx);
+                self.open_file_tab(path.clone(), false, None, true, window, cx);
+                if let (Some(line), Some(editor)) = (line, self.active_file_editor()) {
+                    let column = column.unwrap_or(1);
+                    editor.update(cx, |e, cx| e.go_to(line - 1, column - 1, window, cx));
+                }
+            }
+            QuickOpenEvent::GoToLine { line, column } => {
+                self.restore_previewed_view(window, cx);
+                self.close_quick_open(false, window, cx);
+                if let Some(editor) = self.active_file_editor() {
+                    let column = column.unwrap_or(1);
+                    editor.update(cx, |e, cx| {
+                        e.go_to(line - 1, column - 1, window, cx);
+                        e.focus(window, cx);
+                    });
+                }
+            }
+            QuickOpenEvent::GoToSymbol(offset) => {
+                // The preview already went there: keep it.
+                self.quick_open_view = None;
+                self.close_quick_open(false, window, cx);
+                if let Some(editor) = self.active_file_editor() {
+                    editor.update(cx, |e, cx| {
+                        e.go_to_offset(*offset, window, cx);
+                        e.focus(window, cx);
+                    });
+                }
+            }
         }
     }
 
@@ -1245,11 +1393,18 @@ impl Render for Project {
                 .child(self.render_agent(&theme, cx));
         }
 
+        // Quick Open floats at the top of the window, centered, over everything.
+        let quick_open = self.quick_open.as_ref().map(|(view, _)| {
+            gpui::deferred(div().absolute().top(px(4.)).left_0().right_0().flex().justify_center().child(view.clone())).with_priority(1)
+        });
+
         div()
+            .relative()
             .flex()
             .flex_col()
             .size_full()
             .bg(theme.window_bg)
+            .children(quick_open)
             .on_mouse_move(cx.listener(Self::drag))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, _| this.dragging = None))
             .child(cards)

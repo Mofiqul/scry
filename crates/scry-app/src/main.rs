@@ -15,6 +15,7 @@ mod file_list;
 mod graph_view;
 mod icons;
 mod project;
+mod quick_open;
 mod settings;
 mod tab_strip;
 mod terminal;
@@ -37,7 +38,8 @@ use crate::workspace::{TITLE_BAR_HEIGHT, Workspace};
 
 fn main() {
     // `scry <path>...`: each path opens as a tab. `--new-instance` skips the single-instance
-    // hand-off (useful for development).
+    // hand-off and keeps no session (a throwaway window). Debug builds are a separate instance
+    // from the installed app anyway (their own socket and session file).
     let mut new_instance = false;
     let mut paths: Vec<PathBuf> = Vec::new();
     for arg in std::env::args_os().skip(1) {
@@ -96,7 +98,7 @@ fn main() {
                 },
                 |window, cx| {
                     Theme::for_appearance(window.appearance()).install(cx);
-                    cx.new(|cx| Workspace::new(window, cx))
+                    cx.new(|cx| Workspace::new(!new_instance, window, cx))
                 },
             )
             .expect("failed to open the Scry window");

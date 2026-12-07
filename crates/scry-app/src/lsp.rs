@@ -772,6 +772,23 @@ impl LspProvider {
         })
     }
 
+    /// The file's symbols (`textDocument/documentSymbol`) in document order, nested ones after
+    /// their parent with a greater depth.
+    pub fn document_symbols(&self, text: &str, cx: &mut App) -> Task<Result<Vec<DocSymbol>>> {
+        let Some(client) = self.client(cx) else { return Task::ready(Err(anyhow::anyhow!("No language server for this file"))) };
+        if client.capabilities().get("documentSymbolProvider").is_none_or(|p| p == &Value::Bool(false)) {
+            return Task::ready(Err(anyhow::anyhow!("This language server has no symbols")));
+        }
+        let text = text.to_string();
+        self.sync(&text, cx);
+        let encoding = client.encoding();
+        let reply = client.request("textDocument/documentSymbol", json!({ "textDocument": { "uri": self.uri } }));
+        cx.background_spawn(async move {
+            let value = reply.await.map_err(|_| anyhow::anyhow!("The language server stopped"))?.map_err(|e| anyhow::anyhow!(e.0))?;
+            Ok(parse_document_symbols(&value, &text, encoding))
+        })
+    }
+
     /// Renames the symbol at a byte offset; the edit comes back as [`LspEvent::ApplyEdit`].
     pub fn rename(&self, text: &str, offset: usize, new_name: String, cx: &mut App) -> Task<Result<()>> {
         let Some(client) = self.client(cx) else { return Task::ready(Err(anyhow::anyhow!("no language server for this file"))) };
@@ -789,6 +806,83 @@ impl LspProvider {
             Ok(())
         })
     }
+}
+
+/// One of a file's symbols, for Quick Open's `@`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DocSymbol {
+    pub name: String,
+    pub detail: Option<String>,
+    pub kind: lsp_types::SymbolKind,
+    /// Nesting: 0 for top-level symbols.
+    pub depth: usize,
+    /// Byte offset of the symbol's name (its selection range).
+    pub offset: usize,
+}
+
+/// A `documentSymbol` reply: hierarchical `DocumentSymbol`s or flat `SymbolInformation`s.
+pub fn parse_document_symbols(value: &Value, text: &str, encoding: Encoding) -> Vec<DocSymbol> {
+    fn walk(items: &[Value], depth: usize, text: &str, encoding: Encoding, out: &mut Vec<DocSymbol>) {
+        for item in items {
+            let Some(name) = item.get("name").and_then(Value::as_str) else { continue };
+            let range = item.get("selectionRange").or_else(|| item.get("range")).or_else(|| item.pointer("/location/range"));
+            let Some(Ok(range)) = range.map(|r| serde_json::from_value::<lsp_types::Range>(r.clone())) else { continue };
+            let start = offset_of(text, range.start, encoding);
+            // A flat symbol's range is the whole item, doc comments and attributes included: the
+            // name where it's declared.
+            let offset = if item.get("selectionRange").is_none() {
+                let end = offset_of(text, range.end, encoding).max(start);
+                name_in(text, start..end, name).unwrap_or(start)
+            } else {
+                start
+            };
+            let kind = item.get("kind").and_then(|k| serde_json::from_value(k.clone()).ok()).unwrap_or(lsp_types::SymbolKind::NULL);
+            let detail = item
+                .get("detail")
+                .or_else(|| item.get("containerName"))
+                .and_then(Value::as_str)
+                .filter(|d| !d.trim().is_empty())
+                .map(str::to_string);
+            out.push(DocSymbol { name: name.to_string(), detail, kind, depth, offset });
+            if let Some(children) = item.get("children").and_then(Value::as_array) {
+                walk(children, depth + 1, text, encoding, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if let Some(items) = value.as_array() {
+        walk(items, 0, text, encoding, &mut out);
+    }
+    // Flat lists come in any order.
+    if value.as_array().is_some_and(|items| items.iter().all(|i| i.get("location").is_some())) {
+        out.sort_by_key(|s| s.offset);
+    }
+    out
+}
+
+/// Where `name` appears as a whole word in `range` of `text`, skipping comment, attribute and
+/// decorator lines (a doc comment may mention the name before the declaration does).
+fn name_in(text: &str, range: std::ops::Range<usize>, name: &str) -> Option<usize> {
+    if name.is_empty() || range.end > text.len() {
+        return None;
+    }
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut line_start = range.start;
+    for line in text[range.start..range.end].split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        let skip = ["//", "#", "/*", "*", "--", "@", "\"\"\"", "'''"].iter().any(|marker| trimmed.starts_with(marker));
+        if !skip {
+            for (i, _) in line.match_indices(name) {
+                let before = line[..i].chars().next_back();
+                let after = line[i + name.len()..].chars().next();
+                if !before.is_some_and(is_word) && !after.is_some_and(is_word) {
+                    return Some(line_start + i);
+                }
+            }
+        }
+        line_start += line.len();
+    }
+    None
 }
 
 /// The identifier around a byte offset.
@@ -841,6 +935,35 @@ pub fn providers(manager: WeakEntity<LspManager>, uri: String) -> Rc<LspProvider
 mod tests {
     use super::*;
     use crate::file_editor::{FileEditor, FileEditorEvent};
+
+    #[test]
+    fn document_symbols_both_shapes() {
+        let text = "struct A {\n    x: u8,\n}\nfn b() {}";
+        let range = |line: u32, start: u32, end: u32| json!({ "start": { "line": line, "character": start }, "end": { "line": line, "character": end } });
+        // Hierarchical DocumentSymbols.
+        let nested = json!([
+            { "name": "A", "kind": 23, "range": range(0, 0, 1), "selectionRange": range(0, 7, 8),
+              "children": [{ "name": "x", "kind": 8, "detail": "u8", "range": range(1, 4, 9), "selectionRange": range(1, 4, 5) }] },
+            { "name": "b", "kind": 12, "detail": " ", "range": range(3, 0, 9), "selectionRange": range(3, 3, 4) }
+        ]);
+        let symbols = parse_document_symbols(&nested, text, Encoding::Utf16);
+        let summary: Vec<(&str, usize, usize, Option<&str>)> = symbols.iter().map(|s| (s.name.as_str(), s.depth, s.offset, s.detail.as_deref())).collect();
+        assert_eq!(summary, [("A", 0, 7, None), ("x", 1, 15, Some("u8")), ("b", 0, 27, None)], "blank details dropped");
+        // Flat SymbolInformations, out of order: sorted by position.
+        let flat = json!([
+            { "name": "b", "kind": 12, "location": { "uri": "file:///x", "range": range(3, 3, 4) } },
+            { "name": "A", "kind": 23, "location": { "uri": "file:///x", "range": range(0, 7, 8) }, "containerName": "mod" }
+        ]);
+        let symbols = parse_document_symbols(&flat, text, Encoding::Utf16);
+        assert_eq!(symbols.iter().map(|s| (s.name.as_str(), s.offset)).collect::<Vec<_>>(), [("A", 7), ("b", 27)]);
+        assert_eq!(symbols[0].detail.as_deref(), Some("mod"));
+        // A flat symbol spanning its doc comment and attribute: the declaration's name, not the
+        // mention in the doc.
+        let text = "/// Calls b.\n#[inline]\nfn b() {}\n";
+        let whole = json!([{ "name": "b", "kind": 12, "location": { "uri": "file:///x", "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 2, "character": 9 } } } }]);
+        let symbols = parse_document_symbols(&whole, text, Encoding::Utf16);
+        assert_eq!(symbols[0].offset, text.find("fn b").unwrap() + 3);
+    }
 
     #[test]
     fn rust_analyzer_hover_links() {
@@ -1078,6 +1201,63 @@ mod tests {
             CompletionResponse::List(list) => list.items.into_iter().map(|i| i.label).collect(),
         };
         assert_eq!(labels.first().map(String::as_str), Some("Box"), "{labels:?}");
+        drop(vcx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Quick Open's `@` with the real rust-analyzer: the preview lands on the symbol's line.
+    #[gpui::test]
+    #[ignore]
+    fn rust_analyzer_symbol_preview_lands_on_the_symbol(cx: &mut TestAppContext) {
+        if !matches!(servers::resolve("rust", &HashMap::new(), &Locator::system()), Resolution::Found(_)) {
+            eprintln!("rust-analyzer not found: skipping");
+            return;
+        }
+        cx.executor().allow_parking();
+        let dir = std::env::temp_dir().join(format!("scry-ra-symbols-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+        let mut text = String::from("//! Demo.\n\nuse std::fmt;\n\n");
+        for i in 0..60 {
+            text.push_str(&format!("/// Doc for f{i}.\n#[inline]\nfn f{i}() -> u32 {{\n    {i}\n}}\n\n"));
+        }
+        text.push_str("fn main() {}\n");
+        std::fs::write(dir.join("src/main.rs"), &text).unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(crate::settings::Settings::defaults());
+            crate::theme::Theme::dark_2026().install(cx);
+        });
+        let manager = cx.new(|_| LspManager::new(dir.clone()));
+        let weak = manager.downgrade();
+        let root = dir.clone();
+        let window = cx.add_window(move |window, cx| FileEditor::new(&root, "src/main.rs".into(), Some(weak), window, cx));
+        let editor = window.root(cx).unwrap();
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let uri = scry_core::lsp::file_uri(&dir.join("src/main.rs"));
+        let ready = |vcx: &mut VisualTestContext| vcx.update(|_, cx| manager.read(cx).client_for_uri(&uri).is_some());
+        assert!(wait_for(&mut vcx, 60, ready), "rust-analyzer started");
+        let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let mut symbols = Vec::new();
+        for _ in 0..20 {
+            let task = vcx.update(|_, cx| editor.update(cx, |e, cx| e.document_symbols(cx)));
+            let sink = slot.clone();
+            vcx.update(|_, cx| cx.spawn(async move |_| *sink.borrow_mut() = Some(task.await)).detach());
+            assert!(wait_for(&mut vcx, 30, |_| slot.borrow().is_some()), "symbols answered");
+            symbols = slot.borrow_mut().take().unwrap().unwrap_or_default();
+            if symbols.iter().any(|s| s.name == "f40") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        let f40 = symbols.iter().find(|s| s.name == "f40").expect("f40 among the symbols");
+        let line = text[..f40.offset].matches('\n').count();
+        assert_eq!(text.lines().nth(line), Some("fn f40() -> u32 {"), "the offset is on the fn line");
+        vcx.update(|window, cx| editor.update(cx, |e, cx| e.go_to_offset(f40.offset, window, cx)));
+        vcx.run_until_parked();
+        let (row, selected) = vcx.update(|_, cx| editor.read(cx).cursor_for_test(cx));
+        assert_eq!(row, line, "vim's cursor on the fn line");
+        assert_eq!(text[..selected.start].matches('\n').count(), line, "the editor's selection too");
         drop(vcx);
         let _ = std::fs::remove_dir_all(&dir);
     }

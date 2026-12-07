@@ -12,6 +12,16 @@ pub struct Register {
     pub text: String,
     /// Whole lines (pasted on their own lines).
     pub linewise: bool,
+    /// A visual block's lines (pasted as a block).
+    pub block: bool,
+}
+
+/// `I`, `A` or `c` in a visual block: what's typed on the first row goes to these rows on Esc.
+#[derive(Debug, Clone)]
+struct BlockInsert {
+    rows: Vec<usize>,
+    /// The character column to insert at (short lines are padded), or `None` for the line end.
+    col: Option<usize>,
 }
 
 /// Editing state (lives in [`Vim`]).
@@ -40,6 +50,7 @@ pub(super) struct EditState {
     replaying: bool,
     /// Rows of the last visual selection, for `:'<,'>`.
     visual_rows: Option<(usize, usize)>,
+    block_insert: Option<BlockInsert>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +83,13 @@ pub fn cursor_at(text: &str, offset: usize) -> Cursor {
 }
 
 /// Start offset of each line, plus the text's length at the end.
+/// Rows `first..=last` replaced by `lines` (more lines than rows add lines after `last`).
+fn rows_edit(buf: &impl Buffer, first: usize, last: usize, lines: Vec<String>) -> (Range<usize>, String) {
+    let start = offset(buf, Cursor { row: first, col: 0 });
+    let end = offset(buf, Cursor { row: last, col: text(buf, last).len() });
+    (start..end, lines.join("\n"))
+}
+
 fn line_starts(text: &str) -> Vec<usize> {
     let mut starts = vec![0];
     starts.extend(text.match_indices('\n').map(|(i, _)| i + 1));
@@ -137,6 +155,7 @@ impl Vim {
             self.edit.awaiting_replace = false;
             let count = self.count.take().unwrap_or(1).max(1);
             return match key {
+                Key::Char(c) if matches!(self.mode, Mode::Visual(_)) => self.visual_replace(buf, c),
                 Key::Char(c) => self.replace_chars(buf, c, count),
                 _ => Effect::None,
             };
@@ -154,7 +173,7 @@ impl Vim {
             return self.handle_normal(key, buf);
         }
 
-        let visual = matches!(self.mode, Mode::Visual { .. });
+        let visual = matches!(self.mode, Mode::Visual(_));
         match key {
             Key::Char('"') => {
                 self.edit.awaiting_register = true;
@@ -171,6 +190,10 @@ impl Vim {
             Key::Char('Y') if !visual => self.run_keys(&[Key::Char('y'), Key::Char('y')], buf),
             Key::Char('x') if !visual => self.run_keys(&[Key::Char('d'), Key::Char('l')], buf),
             Key::Char('X') if !visual => self.run_keys(&[Key::Char('d'), Key::Char('h')], buf),
+            Key::Char(c @ ('I' | 'A')) if self.mode == Mode::Visual(Visual::Block) => {
+                self.count = None;
+                self.block_insert(c == 'A', buf)
+            }
             Key::Char(c @ ('d' | 'x' | 'c' | 'y' | '>' | '<')) if visual => {
                 let op = if c == 'x' { 'd' } else { c };
                 self.visual_operator(op, buf)
@@ -184,7 +207,7 @@ impl Vim {
                 let count = self.count.take().unwrap_or(1).max(1);
                 self.paste(buf, c == 'P', count)
             }
-            Key::Char('r') if !visual => {
+            Key::Char('r') => {
                 self.edit.awaiting_replace = true;
                 Effect::None
             }
@@ -248,6 +271,7 @@ impl Vim {
     // MARK: Insert mode
 
     fn enter_insert(&mut self, how: char, buf: &impl Buffer) -> Effect {
+        self.edit.block_insert = None;
         let row = self.cursor.row;
         let line = text(buf, row);
         let start = offset(buf, Cursor { row, col: 0 });
@@ -287,7 +311,39 @@ impl Vim {
         let typed = (caret >= start && text.is_char_boundary(start) && text.is_char_boundary(caret))
             .then(|| text[start..caret].to_string());
         if let Some(keys) = self.edit.insert_keys.take() {
-            self.edit.last_change = Some((keys, typed.filter(|t| !t.is_empty())));
+            self.edit.last_change = Some((keys, typed.clone().filter(|t| !t.is_empty())));
+        }
+        // A block insert: the same text on the block's other rows, the cursor where it began.
+        if let (Some(block), Some(typed)) = (self.edit.block_insert.take(), typed)
+            && !typed.is_empty()
+            && !typed.contains('\n')
+            && let (Some(&first), Some(&last)) = (block.rows.first(), block.rows.last())
+        {
+            let lines = (first..=last)
+                .map(|row| {
+                    let line = buf.line(row).unwrap_or("");
+                    if !block.rows.contains(&row) {
+                        return line.to_string();
+                    }
+                    match block.col {
+                        None => format!("{line}{typed}"),
+                        Some(col) => {
+                            let chars = line.chars().count();
+                            if chars < col {
+                                format!("{line}{}{typed}", " ".repeat(col - chars))
+                            } else {
+                                let at = byte_of_char(line, col);
+                                format!("{}{typed}{}", &line[..at], &line[at..])
+                            }
+                        }
+                    }
+                })
+                .collect();
+            self.cursor = cursor_at(&text, start);
+            self.clamp(buf);
+            self.want_col = self.char_col(buf);
+            let (range, text) = rows_edit(buf, first, last, lines);
+            return Effect::Edit { range, text, cursor: start };
         }
         let mut cursor = cursor_at(&text, caret);
         if cursor.col > 0 {
@@ -297,6 +353,108 @@ impl Vim {
         self.clamp(buf);
         self.want_col = self.char_col(buf);
         Effect::Moved
+    }
+
+    // MARK: Visual block
+
+    /// `I` / `A` in a block: Insert mode on the first row, before / after the block.
+    fn block_insert(&mut self, append: bool, buf: &impl Buffer) -> Effect {
+        let block = self.block(buf);
+        self.edit.visual_rows = Some((block.top, block.bottom));
+        self.mode = Mode::Normal;
+        let col = if append { block.right.map(|right| right + 1) } else { Some(block.left) };
+        // `I` skips lines that end before the block; `A` pads them.
+        let rows = (block.top + 1..=block.bottom)
+            .filter(|&row| append || col.is_none_or(|col| text(buf, row).chars().count() >= col))
+            .collect();
+        self.edit.block_insert = Some(BlockInsert { rows, col });
+        let line = text(buf, block.top);
+        let base = offset(buf, Cursor { row: block.top, col: 0 });
+        let chars = line.chars().count();
+        match col {
+            Some(col) if chars < col && append => {
+                let at = base + line.len();
+                let pad = " ".repeat(col - chars);
+                Effect::Insert { cursor: at + pad.len(), edit: Some((at..at, pad)) }
+            }
+            Some(col) => Effect::Insert { edit: None, cursor: base + byte_of_char(line, col) },
+            None => Effect::Insert { edit: None, cursor: base + line.len() },
+        }
+    }
+
+    /// `d c y > <` on a block.
+    fn block_operator(&mut self, op: char, buf: &impl Buffer) -> Effect {
+        let block = self.block(buf);
+        self.edit.visual_rows = Some((block.top, block.bottom));
+        if matches!(op, '>' | '<') {
+            self.mode = Mode::Normal;
+            return self.apply_lines(op, (block.top, block.bottom), buf);
+        }
+        let taken = self.block_text(buf);
+        self.mode = Mode::Normal;
+        self.store_register(Register { text: taken.clone(), linewise: false, block: true });
+        let top = text(buf, block.top);
+        if op == 'y' {
+            self.cursor = Cursor { row: block.top, col: clamp_col(top, byte_of_char(top, block.left)) };
+            self.want_col = self.char_col(buf);
+            return Effect::Yank { text: taken, lines: block.bottom - block.top + 1 };
+        }
+        let rows: Vec<usize> = (block.top + 1..=block.bottom)
+            .filter(|&row| block_segment(text(buf, row), block.left, block.right).is_some())
+            .collect();
+        let (range, new, first) = self.map_block(buf, &block, |_, _| String::new());
+        let col = byte_of_char(&first, block.left);
+        if op == 'c' {
+            self.edit.block_insert = Some(BlockInsert { rows, col: Some(block.left) });
+            return Effect::Insert { cursor: range.start + col, edit: Some((range, new)) };
+        }
+        Effect::Edit { cursor: range.start + clamp_col(&first, col), range, text: new }
+    }
+
+    /// Replaces each row's part of the block with `f(index, part)`: the edit, and the new first row.
+    fn map_block(&self, buf: &impl Buffer, block: &Block, f: impl Fn(usize, &str) -> String) -> (Range<usize>, String, String) {
+        let lines: Vec<String> = (block.top..=block.bottom)
+            .enumerate()
+            .map(|(i, row)| {
+                let line = text(buf, row);
+                match block_segment(line, block.left, block.right) {
+                    Some(seg) => format!("{}{}{}", &line[..seg.start], f(i, &line[seg.clone()]), &line[seg.end..]),
+                    None => line.to_string(),
+                }
+            })
+            .collect();
+        let first = lines[0].clone();
+        let (range, text) = rows_edit(buf, block.top, block.bottom, lines);
+        (range, text, first)
+    }
+
+    /// `r` in Visual mode: every selected character becomes `c`.
+    fn visual_replace(&mut self, buf: &impl Buffer, c: char) -> Effect {
+        let Mode::Visual(kind) = self.mode else { return Effect::None };
+        if kind == Visual::Block {
+            let block = self.block(buf);
+            self.mode = Mode::Normal;
+            let (range, text, first) = self.map_block(buf, &block, |_, part| c.to_string().repeat(part.chars().count()));
+            let cursor = range.start + clamp_col(&first, byte_of_char(&first, block.left));
+            return Effect::Edit { range, text, cursor };
+        }
+        let range = self.visual_range(kind, buf);
+        self.mode = Mode::Normal;
+        let all = joined(buf);
+        let text: String = all[range.clone()].chars().map(|ch| if ch == '\n' { ch } else { c }).collect();
+        Effect::Edit { cursor: range.start, range, text }
+    }
+
+    /// A characterwise or linewise selection as a byte range of the joined text.
+    fn visual_range(&self, kind: Visual, buf: &impl Buffer) -> Range<usize> {
+        let (start, end) = ordered(self.anchor, self.cursor);
+        if kind == Visual::Line {
+            let all = joined(buf);
+            let starts = line_starts(&all);
+            starts[start.row]..starts.get(end.row + 1).map_or(all.len(), |s| s - 1)
+        } else {
+            offset(buf, start)..offset(buf, Cursor { row: end.row, col: next_char(text(buf, end.row), end.col) })
+        }
     }
 
     // MARK: Operators
@@ -414,7 +572,11 @@ impl Vim {
 
     /// Visual-mode `d c y > <` on the selection.
     fn visual_operator(&mut self, op: char, buf: &impl Buffer) -> Effect {
-        let Mode::Visual { linewise } = self.mode else { return Effect::None };
+        let Mode::Visual(kind) = self.mode else { return Effect::None };
+        if kind == Visual::Block {
+            return self.block_operator(op, buf);
+        }
+        let linewise = kind == Visual::Line;
         let (start, end) = ordered(self.anchor, self.cursor);
         self.edit.visual_rows = Some((start.row, end.row));
         self.mode = Mode::Normal;
@@ -525,7 +687,11 @@ impl Vim {
 
     /// Puts deleted or yanked text in the named register (if any) and the unnamed one.
     fn store(&mut self, text: String, linewise: bool) {
-        let register = Register { text, linewise };
+        self.store_register(Register { text, linewise, block: false });
+    }
+
+    fn store_register(&mut self, register: Register) {
+        let linewise = register.linewise;
         match self.edit.register.take() {
             Some(name @ 'A'..='Z') => {
                 let entry = self.edit.registers.entry(name.to_ascii_lowercase()).or_default();
@@ -648,27 +814,37 @@ impl Vim {
 
     /// Pastes `text` (the clipboard, for `"+p`): whole lines when it ends with a newline.
     pub fn paste_text(&mut self, text: &str, before: bool, count: usize, buf: &impl Buffer) -> Effect {
-        let register = Register { text: text.to_string(), linewise: text.ends_with('\n') };
+        let register = Register { text: text.to_string(), linewise: text.ends_with('\n'), block: false };
         self.paste_register(&register, before, count, buf)
     }
 
     fn paste_register(&mut self, register: &Register, before: bool, count: usize, buf: &impl Buffer) -> Effect {
         // In Visual mode the selection is replaced (and goes to the unnamed register).
-        if let Mode::Visual { linewise } = self.mode {
-            let (start, end) = ordered(self.anchor, self.cursor);
+        // A block: one line of text replaces every row's part; anything else goes on the first.
+        if self.mode == Mode::Visual(Visual::Block) {
+            let block = self.block(buf);
+            let replaced = self.block_text(buf);
+            self.mode = Mode::Normal;
+            let pasted = register.text.trim_end_matches('\n').to_string();
+            let each_row = !pasted.contains('\n');
+            let (range, text, first) = self.map_block(buf, &block, |i, _| if each_row || i == 0 { pasted.clone() } else { String::new() });
+            self.edit.registers.insert('"', Register { text: replaced, linewise: false, block: true });
+            let cursor = range.start + clamp_col(&first, byte_of_char(&first, block.left));
+            return Effect::Edit { range, text, cursor };
+        }
+        if let Mode::Visual(kind) = self.mode {
+            let linewise = kind == Visual::Line;
+            let range = self.visual_range(kind, buf);
             self.mode = Mode::Normal;
             let all = joined(buf);
-            let starts = line_starts(&all);
-            let range = if linewise {
-                starts[start.row]..starts.get(end.row + 1).map_or(all.len(), |s| s - 1)
-            } else {
-                offset(buf, start)..offset(buf, Cursor { row: end.row, col: next_char(text(buf, end.row), end.col) })
-            };
             let replaced = all[range.clone()].to_string();
             let text = register.text.trim_end_matches(if linewise && register.linewise { "\n" } else { "" }).to_string();
-            self.edit.registers.insert('"', Register { text: replaced, linewise });
+            self.edit.registers.insert('"', Register { text: replaced, linewise, block: false });
             let cursor = range.start;
             return Effect::Edit { range, text, cursor };
+        }
+        if register.block {
+            return self.paste_block(register, before, count, buf);
         }
         let content = register.text.repeat(count);
         let all = joined(buf);
@@ -693,6 +869,36 @@ impl Vim {
             let cursor = last_char_before(&new, at, end);
             Effect::Edit { range: at..at, text: content, cursor }
         }
+    }
+
+    /// Pastes a blockwise register as a block at the cursor's column (after it for `p`), on
+    /// the following rows: short lines are padded, lines are added past the end.
+    fn paste_block(&mut self, register: &Register, before: bool, count: usize, buf: &impl Buffer) -> Effect {
+        let pieces: Vec<String> = register.text.split('\n').map(|piece| piece.repeat(count)).collect();
+        let width = pieces.iter().map(|p| p.chars().count()).max().unwrap_or(0);
+        let top = self.cursor.row;
+        let line = text(buf, top);
+        let col = char_col_at(buf, self.cursor) + usize::from(!before && !line.is_empty());
+        let last = buf.line_count() - 1;
+        let lines: Vec<String> = pieces
+            .iter()
+            .enumerate()
+            .map(|(i, piece)| {
+                let line = if top + i <= last { text(buf, top + i) } else { "" };
+                let chars = line.chars().count();
+                if chars < col {
+                    format!("{line}{}{piece}", " ".repeat(col - chars))
+                } else {
+                    // Text after the block stays in its column.
+                    let at = byte_of_char(line, col);
+                    let pad = if at < line.len() { " ".repeat(width - piece.chars().count()) } else { String::new() };
+                    format!("{}{piece}{pad}{}", &line[..at], &line[at..])
+                }
+            })
+            .collect();
+        let cursor_col = byte_of_char(&lines[0], col);
+        let (range, text) = rows_edit(buf, top, (top + pieces.len() - 1).min(last), lines);
+        Effect::Edit { cursor: range.start + cursor_col, range, text }
     }
 
     /// `r`: replaces `count` characters with `c`.
@@ -752,16 +958,17 @@ impl Vim {
     }
 
     fn visual_case(&mut self, buf: &impl Buffer, change: CaseChange) -> Effect {
-        let Mode::Visual { linewise } = self.mode else { return Effect::None };
-        let (start, end) = ordered(self.anchor, self.cursor);
+        let Mode::Visual(kind) = self.mode else { return Effect::None };
+        if kind == Visual::Block {
+            let block = self.block(buf);
+            self.mode = Mode::Normal;
+            let (range, text, first) = self.map_block(buf, &block, |_, part| change_case(part, change));
+            let cursor = range.start + clamp_col(&first, byte_of_char(&first, block.left));
+            return Effect::Edit { range, text, cursor };
+        }
+        let range = self.visual_range(kind, buf);
         self.mode = Mode::Normal;
         let all = joined(buf);
-        let starts = line_starts(&all);
-        let range = if linewise {
-            starts[start.row]..starts.get(end.row + 1).map_or(all.len(), |s| s - 1)
-        } else {
-            offset(buf, start)..offset(buf, Cursor { row: end.row, col: next_char(text(buf, end.row), end.col) })
-        };
         let text = change_case(&all[range.clone()], change);
         let cursor = range.start;
         Effect::Edit { range, text, cursor }
@@ -905,7 +1112,12 @@ mod tests {
             if vim.mode == Mode::Insert {
                 match key {
                     Key::Escape => {
-                        vim.leave_insert(&buf, caret);
+                        if let Effect::Edit { range, text, cursor } = vim.leave_insert(&buf, caret) {
+                            let mut s = buf.string();
+                            s.replace_range(range, &text);
+                            buf = Text::new(&s);
+                            vim.cursor = cursor_at(&s, cursor);
+                        }
                     }
                     Key::Char(c) => {
                         let mut s = buf.string();
@@ -1052,6 +1264,22 @@ mod tests {
     }
 
     #[test]
+    fn visual_block() {
+        assert_eq!(run("|abc\ndef\nghi", "<c-v>jld"), "|c\nf\nghi");
+        assert_eq!(run("|abc\ndef", "<c-v>jlOd"), "|c\nf", "O swaps sides, same block");
+        assert_eq!(run("|abc\ndef", "<c-v>jlcX<esc>"), "|Xc\nXf");
+        assert_eq!(run("|abc\ndef", "<c-v>jlrx"), "|xxc\nxxf");
+        assert_eq!(run("|abc\ndef", "<c-v>jlU"), "|ABc\nDEf");
+        assert_eq!(run("|abc\ndef", "<c-v>jIX<esc>"), "|Xabc\nXdef");
+        assert_eq!(run("|abc\n\nabc", "l<c-v>jjIX<esc>"), "a|Xbc\n\naXbc", "I skips short lines");
+        assert_eq!(run("|ab\nc\nabc", "<c-v>jjlA!<esc>"), "ab|!\nc !\nab!c", "A pads short lines");
+        assert_eq!(run("|a\nbcd", "<c-v>j$A;<esc>"), "a|;\nbcd;", "$A appends at each line's end");
+        assert_eq!(run("|ab\ncd", "<c-v>jy$p"), "ab|a\ncdc", "a block yank pastes as a block");
+        assert_eq!(run("|ab\ncd", "<c-v>jdjp"), "b\nd|a\n c", "past the end: lines added, short lines padded");
+        assert_eq!(run("|abc", "vlrx"), "|xxc", "r in characterwise Visual");
+    }
+
+    #[test]
     fn substitute() {
         assert_eq!(run("|a a\na a", ":s/a/b/<cr>"), "|b a\na a");
         assert_eq!(run("|a a\na a", ":%s/a/b/g<cr>"), "b b\n|b b");
@@ -1089,7 +1317,7 @@ mod tests {
             vim.handle(Key::Char(key), &buf);
         }
         assert_eq!(vim.handle(Key::Char('a'), &buf), Effect::CodeActions);
-        assert!(matches!(vim.mode, Mode::Visual { .. }));
+        assert!(matches!(vim.mode, Mode::Visual(_)));
         // `gr` then anything else does nothing.
         vim.handle(Key::Escape, &buf);
         for key in ['g', 'r'] {

@@ -144,7 +144,10 @@ impl Client {
                         "resolveSupport": { "properties": ["edit"] },
                         "dataSupport": true
                     },
-                    "rename": { "prepareSupport": true }
+                    "rename": { "prepareSupport": true },
+                    // Nested symbols with the name's own range (Quick Open's `@` lands on the
+                    // name, not on the doc comment above it).
+                    "documentSymbol": { "hierarchicalDocumentSymbolSupport": true }
                 },
                 "window": { "workDoneProgress": true },
                 // rust-analyzer's hover links ("Go to Vec | PathBuf"), which Scry follows itself.

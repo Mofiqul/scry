@@ -35,7 +35,8 @@ pub struct Workspace {
 }
 
 impl Workspace {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// `keep_session`: restore-and-save tabs in the session file (`--new-instance` windows don't).
+    pub fn new(keep_session: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         // Follow the OS light/dark appearance.
         cx.observe_window_appearance(window, |_, window, cx| {
             Theme::for_appearance(window.appearance()).install(cx);
@@ -67,7 +68,7 @@ impl Workspace {
             active: 0,
             tab_strip,
             focus_handle: cx.focus_handle(),
-            session_path: Session::path(),
+            session_path: Session::path().filter(|_| keep_session),
             window_state: Some(window_state(window)),
             last_saved: String::new(),
             last_snapshot: None,
@@ -410,6 +411,11 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &PreviousChange, _, cx| {
                 this.with_active(cx, |p, cx| p.diff_view.update(cx, |v, cx| v.previous_change(cx)))
             }))
+            .on_action(cx.listener(|this, _: &GoToFile, window, cx| {
+                if let Some(project) = this.active_project().cloned() {
+                    project.update(cx, |p, cx| p.toggle_quick_open(window, cx));
+                }
+            }))
             .on_action(cx.listener(|this, _: &FocusFilter, window, cx| {
                 if let Some(project) = this.active_project().cloned() {
                     project.update(cx, |p, cx| p.focus_filter(window, cx));
@@ -451,6 +457,21 @@ impl Workspace {
             .child(div().flex_none().w(px(TRAFFIC_LIGHT_SPACE)).h_full())
             .child(self.tab_strip.clone())
             .child(div().flex_1().h_full())
+            // A debug build running beside the installed app (developing Scry with Scry).
+            .when(scry_core::config::Config::IS_DEV_BUILD, |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .mr_2()
+                        .px_1p5()
+                        .rounded_sm()
+                        .bg(theme.mode_visual)
+                        .text_color(gpui::white())
+                        .text_size(px(10.))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .child("DEV"),
+                )
+            })
             .child(
                 div()
                     .flex()

@@ -10,7 +10,7 @@ use gpui::{
 use gpui_kit::component::input::{Editor, EditorState, GoToDefinition, InputEvent, Position, Redo, Undo};
 use scry_core::vim::{self, Command, Cursor, Effect, Key, Mode, Vim};
 
-use crate::actions::{CancelRename, ConfirmRename, FocusOtherPane, RenameSymbol, TriggerSuggest};
+use crate::actions::{CancelRename, ConfirmRename, CopyLocation, FocusOtherPane, RenameSymbol, TriggerSuggest};
 use crate::completion::CompletionMenu;
 use crate::text_input::TextInput;
 use crate::lsp::LspManager;
@@ -45,6 +45,31 @@ pub enum Preview {
     Off,
     Side,
     Only,
+}
+
+/// The first and last line (0-based) a selection covers; one ending at the start of a line (a
+/// drag to the line below) leaves that line out.
+fn selection_rows(text: &str, range: std::ops::Range<usize>) -> (usize, usize) {
+    let start = range.start.min(text.len());
+    let mut end = range.end.min(text.len()).max(start);
+    if end > start && text[..end].ends_with('\n') {
+        end -= 1;
+    }
+    (text[..start].matches('\n').count(), text[..end].matches('\n').count())
+}
+
+/// `name.rs:10` or `name.rs:10-14` (1-based lines).
+fn location_label(name: &str, (first, last): (usize, usize)) -> String {
+    if first == last { format!("{name}:{}", first + 1) } else { format!("{name}:{}-{}", first + 1, last + 1) }
+}
+
+/// The cursor, selection and scroll of an editor (see [`FileEditor::view_state`]).
+#[derive(Debug, Clone)]
+pub struct ViewState {
+    selection: std::ops::Range<usize>,
+    reversed: bool,
+    scroll: gpui::Point<gpui::Pixels>,
+    vim: (Mode, Cursor, Cursor),
 }
 
 struct HoverCard {
@@ -101,6 +126,11 @@ pub struct FileEditor {
     vim: Vim,
     /// Where we last put the cursor, to notice when the mouse moved it.
     applied_caret: Option<usize>,
+    /// The editor's selection (range, reversed) as vim last drew or read it: any other selection
+    /// was made with the mouse.
+    applied_selection: Option<(std::ops::Range<usize>, bool)>,
+    /// The last mouse press's click count (a triple click selects lines: Visual Line).
+    click_count: usize,
     _intercept: Option<Subscription>,
     /// The highlighter's language (`rust`…), which also picks the language server.
     pub language: Option<&'static str>,
@@ -187,7 +217,7 @@ impl FileEditor {
         let abs = root.join(&path);
         let language = scry_core::highlight::language_name(&path).unwrap_or("text");
         let path_for_language = path.clone();
-        let mut this = Self { path, abs, state: None, blocked: None, saved: String::new(), dirty: false, deleted: false, applying: false, conflict: None, vim: Vim::editable(), applied_caret: None, _intercept: None, language: scry_core::highlight::language_name(&path_for_language), lsp, _lsp_sync: None, provider: None, rename: None, _rename_task: None, completion: None, completer: None, _completion_task: None, own_edit: None, hover: None, _hover_task: None, hover_pending: None, _hover_close: None, root: root.to_path_buf(), git_base: None, gutter: None, _gutter_task: None, _git_base_task: None, preview: Preview::Off, focus_handle: cx.focus_handle(), after_cmd_k: false, md_preview: crate::markdown_preview::MarkdownPreview::new(), split: 0.5, split_dragging: false, split_bounds: Default::default(), last_editor_line: None, last_preview_line: None, editor_settle: 0, preview_settle: 0, preview_text_changed: false };
+        let mut this = Self { path, abs, state: None, blocked: None, saved: String::new(), dirty: false, deleted: false, applying: false, conflict: None, vim: Vim::editable(), applied_caret: None, applied_selection: None, click_count: 0, _intercept: None, language: scry_core::highlight::language_name(&path_for_language), lsp, _lsp_sync: None, provider: None, rename: None, _rename_task: None, completion: None, completer: None, _completion_task: None, own_edit: None, hover: None, _hover_task: None, hover_pending: None, _hover_close: None, root: root.to_path_buf(), git_base: None, gutter: None, _gutter_task: None, _git_base_task: None, preview: Preview::Off, focus_handle: cx.focus_handle(), after_cmd_k: false, md_preview: crate::markdown_preview::MarkdownPreview::new(), split: 0.5, split_dragging: false, split_bounds: Default::default(), last_editor_line: None, last_preview_line: None, editor_settle: 0, preview_settle: 0, preview_text_changed: false };
         let vim_mode = cx.global::<Settings>().config.vim_mode;
         match read(&this.abs) {
             Ok(text) => {
@@ -228,6 +258,7 @@ impl FileEditor {
                         let end = s.value().chars().next().map_or(0, char::len_utf8);
                         s.set_selected_range_with_direction(0..end, true, cx);
                     });
+                    this.applied_selection = Some((state.read(cx).selected_range(), state.read(cx).is_selection_reversed()));
                 }
                 // Keys reach vim before the editor's own bindings (Esc, Enter, arrows…).
                 let weak = cx.entity().downgrade();
@@ -238,6 +269,8 @@ impl FileEditor {
                 }));
                 // The side preview follows the editor's scrolling.
                 cx.observe(&state, |this, _, cx| this.sync_preview(cx)).detach();
+                // Mouse selections enter Visual mode.
+                cx.observe(&state, |this, state, cx| this.follow_mouse_selection(&state, cx)).detach();
                 this.state = Some(state);
                 this.connect_lsp(cx);
                 this.refresh_git_base(cx);
@@ -384,6 +417,80 @@ impl FileEditor {
                 this.update(cx, |_, cx| cx.emit(FileEditorEvent::Message(format!("Can't rename: {error}"), true))).ok();
             }
         }));
+    }
+
+    /// ⌥⌘C: copies `name.rs:10`, or `name.rs:10-14` for the selected lines (vim's Visual
+    /// selection when there is one).
+    fn on_copy_location(&mut self, _: &CopyLocation, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.state.clone() else { return };
+        let rows = if cx.global::<Settings>().config.vim_mode && matches!(self.vim.mode, Mode::Visual(_)) {
+            let (a, b) = (self.vim.anchor.row, self.vim.cursor.row);
+            (a.min(b), a.max(b))
+        } else {
+            let text = state.read(cx).value().to_string();
+            selection_rows(&text, state.read(cx).selected_range())
+        };
+        let label = location_label(self.name(), rows);
+        cx.write_to_clipboard(ClipboardItem::new_string(label.clone()));
+        cx.emit(FileEditorEvent::Message(format!("Copied {label}"), false));
+    }
+
+    /// The file's symbols from its language server (Quick Open's `@`).
+    pub fn document_symbols(&self, cx: &mut gpui::App) -> gpui::Task<anyhow::Result<Vec<crate::lsp::DocSymbol>>> {
+        let (Some(state), Some(provider)) = (self.state.as_ref(), self.provider.as_ref()) else {
+            return gpui::Task::ready(Err(anyhow::anyhow!("No language server for this file")));
+        };
+        let text = state.read(cx).value().to_string();
+        provider.document_symbols(&text, cx)
+    }
+
+    /// Puts the cursor on a byte offset with its line in the middle of the view, without taking
+    /// focus (Quick Open previews symbols while its field keeps focus).
+    pub fn go_to_offset(&mut self, offset: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.state.clone() else { return };
+        let text = state.read(cx).value().to_string();
+        let offset = offset.min(text.len());
+        self.move_cursor_to(offset, window, cx);
+        // Centre the line (its wrapped row); applied after the reveal the move asked for.
+        let line = text[..offset].matches('\n').count();
+        let (row, line_height, height) = {
+            let s = state.read(cx);
+            (s.display_map().buffer_line_to_display_row(line), s.line_height().unwrap_or(px(20.)), s.input_bounds().size.height)
+        };
+        let top = f32::from(line_height) * row as f32 - (f32::from(height) - f32::from(line_height)) / 2.;
+        state.update(cx, |s, cx| s.set_scroll_y_f64(-f64::from(top.max(0.)), cx));
+        cx.notify();
+    }
+
+    /// Vim's cursor row and the editor's selection (tests elsewhere).
+    #[cfg(test)]
+    pub fn cursor_for_test(&self, cx: &gpui::App) -> (usize, std::ops::Range<usize>) {
+        (self.vim.cursor.row, self.state.as_ref().map(|s| s.read(cx).selected_range()).unwrap_or_default())
+    }
+
+    /// Where the cursor, selection and scroll are, to come back to after a preview.
+    pub fn view_state(&self, cx: &gpui::App) -> Option<ViewState> {
+        let state = self.state.as_ref()?.read(cx);
+        Some(ViewState {
+            selection: state.selected_range(),
+            reversed: state.is_selection_reversed(),
+            scroll: state.scroll_offset(),
+            vim: (self.vim.mode, self.vim.cursor, self.vim.anchor),
+        })
+    }
+
+    /// Back to a [`Self::view_state`].
+    pub fn restore_view_state(&mut self, view: ViewState, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.state.clone() else { return };
+        (self.vim.mode, self.vim.cursor, self.vim.anchor) = view.vim;
+        state.update(cx, |s, cx| s.set_selected_range_with_direction(view.selection, view.reversed, cx));
+        if cx.global::<Settings>().config.vim_mode && self.vim.mode != Mode::Insert {
+            let (_, buf) = snapshot(&state, cx);
+            self.vim.clamp(&buf);
+            self.show_cursor(&buf, window, cx);
+        }
+        state.update(cx, |s, cx| s.set_scroll_offset(view.scroll, cx));
+        cx.notify();
     }
 
     /// Puts the cursor (vim's too) at a byte offset.
@@ -650,9 +757,10 @@ impl FileEditor {
             if matches!(key, Key::Escape | Key::Ctrl('[') | Key::Ctrl('c')) {
                 cx.stop_propagation();
                 let caret = state.read(cx).cursor();
-                self.vim.leave_insert(&buf, caret);
+                // A block insert copies the typed text to the block's other rows.
+                let effect = self.vim.leave_insert(&buf, caret);
                 state.update(cx, |s, cx| s.set_readonly(true, cx));
-                self.show_cursor(&buf, window, cx);
+                self.apply(effect, &buf, window, cx);
                 cx.notify();
             }
             return; // typing goes to the editor
@@ -1015,6 +1123,49 @@ impl FileEditor {
         cx.notify();
     }
 
+    /// The editor's selection changed without vim (a click, a drag, a double or triple click,
+    /// shift-click): a selection is Visual mode (Visual Line for a triple click), a caret is
+    /// Normal mode there. The editor's selection is left as it is, so a drag isn't disturbed.
+    fn follow_mouse_selection(&mut self, state: &Entity<EditorState>, cx: &mut Context<Self>) {
+        if !cx.global::<Settings>().config.vim_mode || !matches!(self.vim.mode, Mode::Normal | Mode::Visual(_)) {
+            return;
+        }
+        let current = (state.read(cx).selected_range(), state.read(cx).is_selection_reversed());
+        if self.applied_selection.as_ref() == Some(&current) {
+            return;
+        }
+        self.applied_selection = Some(current.clone());
+        self.applied_caret = Some(state.read(cx).cursor());
+        let (text, buf) = snapshot(state, cx);
+        let (range, reversed) = current;
+        let range = range.start.min(text.len())..range.end.min(text.len());
+        if range.is_empty() {
+            self.vim.set_cursor(vim::cursor_at(&text, range.start), &buf);
+        } else {
+            // Vim's ends are on characters: the selection's last one, not the offset after it.
+            let last = text[..range.end].char_indices().next_back().map_or(range.start, |(i, _)| i.max(range.start));
+            let (anchor, head) = if reversed { (last, range.start) } else { (range.start, last) };
+            let kind = if self.click_count >= 3 { vim::Visual::Line } else { vim::Visual::Char };
+            self.vim.select(vim::cursor_at(&text, anchor), vim::cursor_at(&text, head), kind, &buf);
+        }
+        cx.notify();
+    }
+
+    /// The mouse button went up: vim's block cursor after a click, its selection after a drag.
+    fn after_mouse_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.state.clone() else { return };
+        if !cx.global::<Settings>().config.vim_mode
+            || !matches!(self.vim.mode, Mode::Normal | Mode::Visual(_))
+            || !state.read(cx).focus_handle(cx).is_focused(window)
+        {
+            return;
+        }
+        self.follow_mouse_selection(&state, cx);
+        let (_, buf) = snapshot(&state, cx);
+        self.show_cursor(&buf, window, cx);
+        cx.notify();
+    }
+
     /// Draws vim's cursor: the character under it selected (a block), or the visual selection.
     fn show_cursor(&mut self, buf: &Lines, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(state) = self.state.clone() else { return };
@@ -1024,8 +1175,37 @@ impl FileEditor {
             let col = p.col.min(line.len());
             vim::offset(buf, p) + line[col..].chars().next().map_or(0, char::len_utf8)
         };
+        // A block: one selection per row, the cursor's row first (the editor's active one).
+        if self.vim.mode == Mode::Visual(vim::Visual::Block) {
+            let block = self.vim.block(buf);
+            let mut ranges: Vec<(usize, std::ops::Range<usize>)> = (block.top..=block.bottom)
+                .filter_map(|row| {
+                    let line = buf.0.get(row).map(String::as_str).unwrap_or("");
+                    let start = vim::offset(buf, Cursor { row, col: 0 });
+                    vim::block_segment(line, block.left, block.right).map(|seg| (row, start + seg.start..start + seg.end))
+                })
+                .collect();
+            let row = self.vim.cursor.row;
+            let cursor_range = match ranges.iter().position(|(r, _)| *r == row) {
+                Some(i) => ranges.remove(i).1,
+                None => at..at,
+            };
+            // Each added selection scrolls to itself: the last ones are next to the cursor.
+            ranges.sort_by_key(|(r, _)| std::cmp::Reverse(r.abs_diff(row)));
+            let backwards = self.vim.cursor.row < self.vim.anchor.row;
+            state.update(cx, |s, cx| {
+                s.set_selected_range_with_direction(cursor_range, backwards, cx);
+                for (_, range) in ranges {
+                    s.add_selection(range, cx);
+                }
+            });
+            self.applied_caret = Some(state.read(cx).cursor());
+            self.applied_selection = Some((state.read(cx).selected_range(), state.read(cx).is_selection_reversed()));
+            return;
+        }
         let (range, reversed) = match self.vim.mode {
-            Mode::Visual { linewise } => {
+            Mode::Visual(kind) => {
+                let linewise = kind == vim::Visual::Line;
                 let (a, c) = (self.vim.anchor, self.vim.cursor);
                 let backwards = (c.row, c.col) < (a.row, a.col);
                 let (start, end) = if backwards { (c, a) } else { (a, c) };
@@ -1041,6 +1221,7 @@ impl FileEditor {
         };
         state.update(cx, |s, cx| s.set_selected_range_with_direction(range, reversed, cx));
         self.applied_caret = Some(state.read(cx).cursor());
+        self.applied_selection = Some((state.read(cx).selected_range(), state.read(cx).is_selection_reversed()));
     }
 
     fn run_command(&mut self, command: Command, buf: &Lines, window: &mut Window, cx: &mut Context<Self>) {
@@ -1524,7 +1705,16 @@ impl Render for FileEditor {
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_rename_symbol))
             .on_action(cx.listener(Self::on_trigger_suggest))
+            .on_action(cx.listener(Self::on_copy_location))
             .on_mouse_move(cx.listener(Self::on_editor_mouse_move))
+            .capture_any_mouse_down(cx.listener(|this, event: &gpui::MouseDownEvent, _, _| this.click_count = event.click_count))
+            // Once the editor has handled the release, vim draws its cursor or selection.
+            .capture_any_mouse_up(cx.listener(|_, _: &gpui::MouseUpEvent, window, cx| {
+                let weak = cx.entity().downgrade();
+                window.defer(cx, move |window, cx| {
+                    weak.update(cx, |this, cx| this.after_mouse_up(window, cx)).ok();
+                });
+            }))
             .on_scroll(cx.listener(|this, _: &gpui::ScrollEvent, _, cx| {
                 if this.hover.take().is_some() {
                     cx.notify();
@@ -1692,6 +1882,77 @@ mod tests {
 
     fn text_of(editor: &Entity<FileEditor>, vcx: &mut gpui::VisualTestContext) -> String {
         vcx.update(|_, cx| editor.read(cx).state.as_ref().unwrap().read(cx).value().to_string())
+    }
+
+    #[test]
+    fn location_labels() {
+        let text = "a\nb\nc\nd";
+        assert_eq!(location_label("x.rs", selection_rows(text, 2..2)), "x.rs:2", "a caret");
+        assert_eq!(location_label("x.rs", selection_rows(text, 2..5)), "x.rs:2-3");
+        assert_eq!(location_label("x.rs", selection_rows(text, 2..6)), "x.rs:2-3", "ending at a line start");
+        assert_eq!(location_label("x.rs", selection_rows(text, 0..7)), "x.rs:1-4");
+    }
+
+    #[gpui::test]
+    fn copy_location_in_vim_visual_line(cx: &mut gpui::TestAppContext) {
+        let (editor, mut vcx) = vim_editor(cx, "one\ntwo\nthree\nfour\nfive!");
+        vcx.simulate_keystrokes("j alt-cmd-c");
+        assert_eq!(vcx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text())).as_deref(), Some("a.rs:2"));
+        vcx.simulate_keystrokes("shift-v j j alt-cmd-c");
+        assert_eq!(vcx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text())).as_deref(), Some("a.rs:2-4"));
+        let _ = editor;
+    }
+
+    #[gpui::test]
+    fn symbol_preview_and_restore(cx: &mut gpui::TestAppContext) {
+        let text = (0..200).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        let (editor, mut vcx) = vim_editor(cx, &text);
+        let selection = |vcx: &mut gpui::VisualTestContext| vcx.update(|_, cx| editor.read(cx).state.as_ref().unwrap().read(cx).selected_range());
+        let before = selection(&mut vcx);
+        let saved = vcx.update(|_, cx| editor.read(cx).view_state(cx)).unwrap();
+        // Something else holds focus while previewing (Quick Open's field).
+        let other = vcx.update(|window, cx| {
+            let handle = cx.focus_handle();
+            window.focus(&handle, cx);
+            handle
+        });
+        let target = text.find("line 150").unwrap();
+        vcx.update(|window, cx| editor.update(cx, |e, cx| e.go_to_offset(target, window, cx)));
+        vcx.run_until_parked();
+        assert_eq!(selection(&mut vcx).start, target, "the cursor (vim's block) is on the symbol");
+        assert!(vcx.update(|window, _| other.is_focused(window)), "the preview didn't take focus");
+        vcx.update(|window, cx| editor.update(cx, |e, cx| e.restore_view_state(saved, window, cx)));
+        vcx.run_until_parked();
+        assert_eq!(selection(&mut vcx), before, "back where it was");
+        assert_eq!(vcx.update(|_, cx| editor.read(cx).vim.cursor), Cursor { row: 0, col: 0 });
+    }
+
+    #[gpui::test]
+    fn mouse_selections_and_visual_block(cx: &mut gpui::TestAppContext) {
+        let (editor, mut vcx) = vim_editor(cx, "abcd\nefgh\nijkl!");
+        let mode = |vcx: &mut gpui::VisualTestContext| vcx.update(|_, cx| editor.read(cx).vim_status(cx)).map(|s| s.0);
+        let select = |vcx: &mut gpui::VisualTestContext, range: std::ops::Range<usize>| {
+            vcx.update(|_, cx| editor.read(cx).state.clone().unwrap().update(cx, |s, cx| s.set_selected_range(range, cx)));
+            vcx.run_until_parked();
+        };
+        // A selection the editor made itself (a drag, a double click) is Visual mode.
+        select(&mut vcx, 1..3);
+        assert_eq!(mode(&mut vcx), Some("VISUAL"));
+        vcx.simulate_keystrokes("d");
+        assert_eq!(text_of(&editor, &mut vcx), "ad\nefgh\nijkl!", "the dragged characters, no more");
+        // A caret (a click) goes back to Normal.
+        select(&mut vcx, 4..6);
+        assert_eq!(mode(&mut vcx), Some("VISUAL"));
+        select(&mut vcx, 5..5);
+        assert_eq!(mode(&mut vcx), Some("NORMAL"));
+        // ⌃v: a block; `I` types on its first row and Esc copies that to the others.
+        vcx.simulate_keystrokes("g g ctrl-v");
+        assert_eq!(mode(&mut vcx), Some("VISUAL BLOCK"));
+        vcx.simulate_keystrokes("j I X escape");
+        assert_eq!(text_of(&editor, &mut vcx), "Xad\nXefgh\nijkl!");
+        assert_eq!(mode(&mut vcx), Some("NORMAL"));
+        vcx.simulate_keystrokes("ctrl-v j l d");
+        assert_eq!(text_of(&editor, &mut vcx), "d\nfgh\nijkl!");
     }
 
     #[gpui::test]
@@ -1922,7 +2183,7 @@ mod tests {
         assert_eq!(state(&mut vcx).0, Preview::Off);
         // A plain `v` is still Visual mode.
         vcx.simulate_keystrokes("v");
-        assert!(matches!(state(&mut vcx).1, Mode::Visual { .. }));
+        assert!(matches!(state(&mut vcx).1, Mode::Visual(_)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

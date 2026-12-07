@@ -33,8 +33,12 @@ actions!(
         FocusOtherPane,
         FocusFileList,
         FocusTerminal,
+        GoToFile,
     ]
 );
+
+// Quick Open's box (key context "QuickOpen").
+actions!(quick_open, [SelectNextResult, SelectPreviousResult, ConfirmResult, DismissQuickOpen]);
 
 // File list (key context "FileList"; spec: Vim mode › File list).
 actions!(
@@ -53,6 +57,9 @@ actions!(rename, [RenameSymbol, ConfirmRename, CancelRename]);
 
 // ⌃Space: Scry's completion list (spec: section 2, LSP).
 actions!(completion, [TriggerSuggest]);
+
+// ⌥⌘C in a file tab: copy `name.rs:10` / `name.rs:10-14`.
+actions!(file_editor, [CopyLocation]);
 
 // Commit message field (key context "CommitBox").
 actions!(commit_box, [CommitChanges, LeaveCommitBox]);
@@ -75,6 +82,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-space", TriggerSuggest, Some("Input")),
         KeyBinding::new("cmd-.", gpui_kit::component::input::ToggleCodeActions, Some("Input")),
         KeyBinding::new("f2", RenameSymbol, Some("Input")),
+        KeyBinding::new("cmd-alt-c", CopyLocation, Some("Input")),
         KeyBinding::new("enter", ConfirmRename, Some("RenameBox")),
         KeyBinding::new("escape", CancelRename, Some("RenameBox")),
         KeyBinding::new("cmd-shift-]", NextTab, None),
@@ -96,6 +104,13 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-cmd-2", ShowInline, None),
         KeyBinding::new("cmd-e", OpenInEditor, None),
         KeyBinding::new("cmd-`", FocusTerminal, None),
+        KeyBinding::new("cmd-p", GoToFile, None),
+        KeyBinding::new("down", SelectNextResult, Some("QuickOpen")),
+        KeyBinding::new("ctrl-n", SelectNextResult, Some("QuickOpen")),
+        KeyBinding::new("up", SelectPreviousResult, Some("QuickOpen")),
+        KeyBinding::new("ctrl-p", SelectPreviousResult, Some("QuickOpen")),
+        KeyBinding::new("enter", ConfirmResult, Some("QuickOpen")),
+        KeyBinding::new("escape", DismissQuickOpen, Some("QuickOpen")),
         // Tab switches between the file list and the diff; Esc in the diff goes back to the list.
         KeyBinding::new("tab", FocusOtherPane, Some("FileList")),
         KeyBinding::new("tab", FocusOtherPane, Some("DiffView && !vim")),

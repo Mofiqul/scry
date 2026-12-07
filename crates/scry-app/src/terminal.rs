@@ -78,8 +78,11 @@ pub struct TerminalView {
     mouse_held: bool,
     session: Option<Session>,
     error: Option<String>,
-    /// Window title set by the running program (OSC 0/2), shown in the panel header.
+    /// Window title set by the running program (OSC 0/2).
     pub title: Option<String>,
+    /// The terminal's foreground process (`zsh`, `claude`, `nvim`): the tab title.
+    process: Option<String>,
+    _process_poll: Option<Task<()>>,
     focus: FocusHandle,
     render_state: RenderState,
     rows: RowIterator,
@@ -100,15 +103,13 @@ impl TerminalView {
     pub fn new(root: PathBuf, agent_command: Option<String>, cx: &mut Context<Self>) -> Self {
         let mut view = Self::new_idle(root, cx);
         view.agent_command = agent_command;
-        view.default_title = "Agent".into();
         view.start(true, cx);
         view
     }
 
     /// A plain login shell, opened from the panel's + button (run anything in it).
-    pub fn new_shell(root: PathBuf, title: String, cx: &mut Context<Self>) -> Self {
+    pub fn new_shell(root: PathBuf, cx: &mut Context<Self>) -> Self {
         let mut view = Self::new_idle(root, cx);
-        view.default_title = title;
         view.focus_on_start = true;
         view.start(true, cx);
         view
@@ -133,7 +134,7 @@ impl TerminalView {
             close_on_exit: false,
             focus_on_start: false,
             label: None,
-            default_title: String::new(),
+            default_title: shell_name(),
             content_origin: Rc::new(Cell::new(gpui::Point::default())),
             mouse_encoder: mouse::Encoder::new().expect("libghostty mouse encoder"),
             mouse_event: mouse::Event::new().expect("libghostty mouse event"),
@@ -142,6 +143,8 @@ impl TerminalView {
             session: None,
             error: None,
             title: None,
+            process: None,
+            _process_poll: None,
             focus: cx.focus_handle(),
             render_state: RenderState::new().expect("libghostty render state"),
             rows: RowIterator::new().expect("libghostty row iterator"),
@@ -173,9 +176,25 @@ impl TerminalView {
         cx.notify();
     }
 
-    /// The tab title: an editor's file label, else the running program's title, else the default.
+    /// The tab title: an editor's file label, else the foreground process, else the running
+    /// program's title, else the shell's name.
     pub fn display_title(&self) -> String {
-        title_of(self.label.as_deref(), self.title.as_deref(), &self.default_title)
+        title_of(self.label.as_deref(), self.process.as_deref(), self.title.as_deref(), &self.default_title)
+    }
+
+    /// Re-reads the foreground process; a change retitles the tab.
+    fn check_process(&mut self, cx: &mut Context<Self>) {
+        let process = self
+            .session
+            .as_ref()
+            .filter(|s| !s.exited)
+            .and_then(|s| foreground_process(s.master.process_group_leader()?, s.child.process_id()? as libc::pid_t))
+            .and_then(process_name);
+        if process != self.process {
+            self.process = process;
+            cx.emit(TerminalEvent::TitleChanged);
+            cx.notify();
+        }
     }
 
     /// Starts (or restarts) the shell. `run_agent` types `agent_command` into it.
@@ -183,6 +202,7 @@ impl TerminalView {
         self.session = None; // kills the old shell
         self._reader = None;
         self.title = None;
+        self.process = None;
         self.palette_dark = None;
         let agent = if run_agent { self.agent_command.clone().filter(|c| !c.trim().is_empty()) } else { None };
         match spawn(&self.root, self.size, agent.as_deref(), !self.close_on_exit) {
@@ -206,6 +226,15 @@ impl TerminalView {
             }
             Err(error) => self.error = Some(error),
         }
+        // No event says when the foreground process changes (VS Code polls too).
+        self._process_poll = Some(cx.spawn(async move |this, cx| {
+            loop {
+                if this.update(cx, |this, cx| this.check_process(cx)).is_err() {
+                    break;
+                }
+                cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
+            }
+        }));
         cx.notify();
     }
 
@@ -670,9 +699,70 @@ fn key_code(name: &str) -> Option<key::Key> {
     })
 }
 
-/// The tab title: an editor's file label, else the running program's title, else the default.
-fn title_of(label: Option<&str>, title: Option<&str>, default: &str) -> String {
-    label.or(title).unwrap_or(default).to_string()
+/// The tab title: an editor's file label, else the foreground process, else the running
+/// program's title, else the default (the shell's name).
+fn title_of(label: Option<&str>, process: Option<&str>, title: Option<&str>, default: &str) -> String {
+    label.or(process).or(title).unwrap_or(default).to_string()
+}
+
+/// The login shell's name (`zsh`), from `$SHELL`.
+fn shell_name() -> String {
+    let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/zsh".into());
+    shell.rsplit('/').next().unwrap_or(&shell).to_string()
+}
+
+/// The process to name a tab after: the foreground process group's leader, except when that's
+/// our own shell running a startup command (`zsh -i -c 'claude; exec zsh -l'` has no job control,
+/// so the command stays in the shell's group): then the shell's newest child in that group.
+fn foreground_process(leader: libc::pid_t, shell: libc::pid_t) -> Option<libc::pid_t> {
+    if leader != shell {
+        return Some(leader);
+    }
+    // SAFETY: getpgid only reads the process table.
+    let in_group = |pid: libc::pid_t| unsafe { libc::getpgid(pid) } == leader;
+    Some(child_pids(shell).into_iter().filter(|&pid| in_group(pid)).max().unwrap_or(shell))
+}
+
+/// A process's direct children.
+fn child_pids(pid: libc::pid_t) -> Vec<libc::pid_t> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut buffer = [0 as libc::pid_t; 64];
+        let size = std::mem::size_of_val(&buffer) as libc::c_int;
+        // SAFETY: the call fills at most `size` bytes of the zeroed buffer.
+        let result = unsafe { libc::proc_listchildpids(pid, buffer.as_mut_ptr().cast(), size) };
+        if result <= 0 {
+            return Vec::new();
+        }
+        buffer.into_iter().filter(|&p| p > 0).collect()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
+            .map(|s| s.split_whitespace().filter_map(|p| p.parse().ok()).collect())
+            .unwrap_or_default()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = pid;
+        Vec::new()
+    }
+}
+
+/// A process's name (its executable's, as `ps -o comm` shows it), without a login shell's `-`.
+fn process_name(pid: libc::pid_t) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    let name = {
+        let mut buffer = [0u8; 256];
+        // SAFETY: proc_name writes at most `buffer.len()` bytes and returns how many it wrote.
+        let written = unsafe { libc::proc_name(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
+        (written > 0).then(|| String::from_utf8_lossy(&buffer[..written as usize]).into_owned())
+    };
+    #[cfg(target_os = "linux")]
+    let name = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok();
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let name: Option<String> = { let _ = pid; None };
+    name.map(|n| n.trim().trim_start_matches('-').to_string()).filter(|n| !n.is_empty())
 }
 
 fn hsla(c: RgbColor) -> Hsla {
@@ -916,9 +1006,41 @@ mod tests {
 
     #[test]
     fn tab_titles_prefer_label_then_program_title_then_default() {
-        assert_eq!(title_of(Some("main.rs:12"), Some("nvim"), "Agent"), "main.rs:12");
-        assert_eq!(title_of(None, Some("claude"), "Agent"), "claude");
-        assert_eq!(title_of(None, None, "Terminal 1"), "Terminal 1");
+        assert_eq!(title_of(Some("main.rs:12"), Some("nvim"), None, "zsh"), "main.rs:12");
+        assert_eq!(title_of(None, Some("claude"), Some("✳ Claude Code"), "zsh"), "claude", "the process before the window title");
+        assert_eq!(title_of(None, None, Some("htop"), "zsh"), "htop");
+        assert_eq!(title_of(None, None, None, "zsh"), "zsh");
+    }
+
+    /// The tab follows the foreground process: the startup command while it runs, then the shell.
+    #[gpui::test]
+    fn tab_title_is_the_foreground_process(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            cx.set_global(Theme::dark_2026());
+            cx.set_global(crate::settings::Settings::defaults());
+        });
+        let root = std::env::temp_dir();
+        let window = cx.add_window(|_, cx| TerminalView::new(root, Some("sleep 2".into()), cx));
+        let view = window.root(cx).unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let mut titles = Vec::new();
+        for _ in 0..120 {
+            cx.run_until_parked();
+            let title = view.update(&mut cx, |v, _| v.display_title());
+            if titles.last() != Some(&title) {
+                titles.push(title.clone());
+            }
+            if titles.iter().any(|t| t == "sleep") && title == shell_name() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            // The poll's timer runs on the test clock.
+            cx.executor().advance_clock(std::time::Duration::from_millis(500));
+        }
+        assert!(titles.iter().any(|t| t == "sleep"), "the running command: {titles:?}");
+        assert_eq!(titles.last(), Some(&shell_name()), "then the shell: {titles:?}");
+        assert!(!titles.iter().any(|t| t == "Agent"), "{titles:?}");
     }
 
     #[gpui::test]

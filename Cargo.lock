@@ -6178,6 +6178,7 @@ dependencies = [
  "ghostty-vt",
  "gpui-kit",
  "gpui-pre",
+ "libc",
  "portable-pty",
  "scry-core",
  "serde_json",

@@ -38,11 +38,13 @@ pub struct TabState {
     /// Open file tabs (repo-relative paths) and which one is active.
     pub files: Vec<String>,
     pub active_file: Option<usize>,
+    /// Quick Open's recently opened files, most recent first.
+    pub recent: Vec<String>,
 }
 
 impl Default for TabState {
     fn default() -> Self {
-        Self { path: PathBuf::new(), inline: false, show_files: true, show_agent: true, files_width: 280.0, agent_width: 400.0, tree: false, explorer: false, files: Vec::new(), active_file: None }
+        Self { path: PathBuf::new(), inline: false, show_files: true, show_agent: true, files_width: 280.0, agent_width: 400.0, tree: false, explorer: false, files: Vec::new(), active_file: None, recent: Vec::new() }
     }
 }
 
@@ -58,9 +60,9 @@ pub struct WindowState {
 }
 
 impl Session {
-    /// Next to `config.toml`.
+    /// Next to `config.toml` (`session-dev.toml` for debug builds).
     pub fn path() -> Option<PathBuf> {
-        crate::config::Config::path().map(|p| p.with_file_name("session.toml"))
+        crate::config::Config::instance_file("session", "toml")
     }
 
     /// The saved session, or an empty one when there's none or it can't be read.

@@ -54,8 +54,10 @@ using your preferred editor with a single click.
   - Each project tab has its own terminals, kept alive when you switch tabs
   - Optional startup command (`agent_command = "claude"`): the shell runs it with your interactive
     setup (`$SHELL -l -i -c '<cmd>; exec $SHELL -l'`) and stays open as a normal shell afterwards
-  - The panel's top row is a tab bar: one tab per terminal, titled by the running program (falling
-    back to `Agent` / `Terminal N`); a `+` at the right opens a new login shell in the repo root.
+  - The panel's top row is a tab bar: one tab per terminal, titled like VS Code's
+    `${process}`: the terminal's foreground process (`zsh` at the prompt, `claude`, `nvim`,
+    `cargo` while they run; checked twice a second), falling back to the program's window title
+    and then the shell's name once it has exited. Terminal editor tabs keep their file label; a `+` at the right opens a new login shell in the repo root.
     Tabs close with their `×` (the last one reopens a fresh agent shell); restart and clear act on
     the active tab. When the shell exits, Enter restarts it
   - Full terminal support: colors, mouse, scrollback, copy/paste, resize
@@ -67,7 +69,7 @@ using your preferred editor with a single click.
 - Vim mode: vim-style keys across the file list and the diff view (the diff stays read-only)
   - Motions: `hjkl`, `w b e`, `0 ^ $`, `gg G`, `{ }`, `Ctrl-d/u/f/b`, counts (`5j`)
   - Search: `/ ?`, `n N`, `* #`
-  - Visual: `v V`, `y` copies to the system clipboard
+  - Visual: `v V ⌃v` (characters, lines, block), `y` copies to the system clipboard
   - Diff: `]c [c` next/previous change (with counts), `zo`/`za` open the fold under the cursor,
     `zc`/`zM` fold everything again, `zR` open all folds, `Enter`/`o` open the file at the cursor
     line in your editor, `yy` copies lines, `Ctrl-w h/l` moves the cursor to the other side in
@@ -129,7 +131,12 @@ using your preferred editor with a single click.
   - PTY: `portable-pty` (MIT, from WezTerm), since libghostty-vt doesn't spawn processes
   - Our own GPUI terminal element drawing libghostty-vt's render state
   - Known gaps in libghostty-vt today: Kitty graphics and OSC 52 clipboard; not needed for v1
-- CLI: `scry <path>...` opens tabs; `scry --new-instance` skips the hand-off (development).
+- CLI: `scry <path>...` opens tabs; `scry --new-instance` skips the hand-off and keeps no session
+  (a throwaway window that never touches the saved tabs).
+- Developing Scry with Scry: debug builds (`cargo run`) are their own instance next to the
+  installed app: socket `scry-dev.sock`, session `session-dev.toml` (same folder, same
+  `config.toml`), and a `DEV` badge in the title bar. A second `cargo run` hands off to the dev
+  window like the release app does to its own
   Single instance: a second `scry` sends its paths over a Unix socket (`~/.config/scry/scry.sock`,
   or a short name in the temp folder when that path is too long for a socket) to the running app,
   which opens or focuses the tabs and comes to the front, then exits. A socket left by a crash is
@@ -200,8 +207,9 @@ Each part of the mockup maps to the VS Code element it should feel like:
   double-click to zoom
 - **Project tabs** live in the title bar; each tab holds a whole project (all three pane cards and
   its status bar). Styled like VS Code editor tabs: small
-  colored icon, repo name, dimmed branch, change count. The active tab is darker than the title
-  bar (it has the body's color and flows into it), with rounded top corners and concave rounded
+  colored icon, repo name, dimmed branch, change count. The active tab stands out from the title
+  bar (it has the body's color and flows into it; the title bar uses the editor tab bar's
+  tone so the contrast is clear in both light and dark themes), with rounded top corners and concave rounded
   bottom corners curving out into the title bar, and a close `×`; others are dimmed and show `×` on hover (or a `●` when their repo changed in the background);
   "+" opens a project. Drag tabs to reorder
 - **Side cards** start with a tab bar (the left card's Explorer / Source Control tabs, the right
@@ -322,6 +330,33 @@ tree-sitter syntax highlighting; LSP support; full vim mode. In detail:
     share one diff view (switching back reloads it). File tabs are restored with the session; diff
     tabs follow the live status instead
   - The Explorer reveals and selects the active tab's file
+  - ⌥⌘C in a file tab copies the file name with the cursor's line (`example.rs:10`), or the
+    selected lines' range (`example.rs:10-14`; vim's Visual selections too; a selection ending at
+    the start of a line leaves that line out), for pasting into an agent or a chat
+- **Quick Open = VS Code's Go to File** (⌘P, from anywhere in the project tab): a box at the top
+  of the window, centered, with a search field ("Search files by name (append : to go to line or
+  @ to go to symbol), or paste a path") over a list (file icon, name, dimmed folder):
+  - Empty field: **recently opened** files of this project, most recent first (the active file
+    first); the list is kept with the session (up to 50). Hovering a recent row shows `×` to
+    remove it from the list
+  - Typing filters fuzzily (letters in order, case-insensitive): matches in the file name beat
+    matches in its path (a query with `/` matches the whole path), word starts (after `/ . _ -`,
+    camelCase) and runs of letters rank higher, then shorter paths. Spaces are ignored. Results
+    come in two groups, **recently opened** then **file results** (every file in the work tree,
+    listed with `git ls-files`, gitignored ones left out; re-listed in the background each time
+    it opens), labelled on their first row. Matched letters are bold in the highlight color
+  - `name:12` / `name:12:5` open the file at that line (and column); a lone `:12` goes to line
+    12 in the active file ("Go to line 12")
+  - `@` lists the active file's symbols from its language server (`textDocument/documentSymbol`;
+    nested symbols indented, kind icon, dimmed detail), filtered by what follows the `@`. Like VS
+    Code, the selected symbol is previewed: the editor scrolls it to the middle and puts the
+    cursor on it while the box keeps focus; Enter keeps it there, and Esc, a click outside or
+    leaving `@` puts the cursor and scroll back where they were. Without a server it says so
+  - A pasted path (absolute, `~/…`, `file://…`, or repo-relative, with an optional `:line`) that
+    exists opens directly, also outside the repository
+  - ↑ ↓ (and ⌃P ⌃N, ⌘P again) move the selection, Enter opens it in a kept tab and focuses it,
+    clicking a row does the same, Esc or a click outside closes the box and focus goes back where
+    it was
   - Until vim mode reaches file tabs (later phase), the status bar shows `Ln, Col` for them
 - **Syntax highlighting**: tree-sitter through gpui-kit for the same languages as the diff view
   (Rust, JS/JSX, TS/TSX, Python, Go, JSON, TOML, YAML, Bash, CSS, HTML, C, Markdown), using the
@@ -375,13 +410,21 @@ tree-sitter syntax highlighting; LSP support; full vim mode. In detail:
   checkouts) and on save
 - **Vim mode in file tabs** (when `vim_mode` is on), Scry's own engine driving the editor:
   - Modes: Normal (block cursor: the character under it is selected), Insert, Visual, Visual
-    Line; Esc (also `⌃[`, `⌃c`) returns to Normal and steps back onto the last typed character
+    Line, Visual Block; Esc (also `⌃[`, `⌃c`) returns to Normal and steps back onto the last typed character
   - Everything the diff view supports (motions, counts, search) plus `f t F T ; , %` and editing:
     `i a I A o O s S`, `x X`, `d c y > <` with motions, counts and text objects (`iw aw`, quotes
     `i" a" i' a'`, brackets `i( a( ib i[ i{ iB i<`), `dd cc yy >> <<`, `D C Y`, `p P` (charwise or
-    linewise), `r`, `J`, `~`, Visual `d x c y > < J ~ u U p`, `u` / `⌃r` (the editor's own undo
+    linewise), `r`, `J`, `~`, Visual `d x c y r > < J ~ u U p`, `u` / `⌃r` (the editor's own undo
     history; every vim command is one undo step), `.` repeat (including what was typed in Insert
     mode)
+  - Visual Block (`⌃v`): a rectangle by character columns (`$` stretches it to each line's end),
+    drawn as one selection per line; `o` / `O` swap corners; `d x c y r ~ u U p > < J :`; `I` / `A`
+    insert before / after the block on every line (the text is typed on the first line and copied
+    to the others on Esc; `A` pads short lines, `I` and `c` skip them). A blockwise yank pastes as
+    a block (padding short lines, adding lines past the end)
+  - The mouse: dragging, double-clicking a word or shift-clicking selects and enters Visual
+    (triple-click: Visual Line); a plain click returns to Normal at that spot. In Insert mode the
+    mouse selects as usual (typing replaces the selection)
   - Registers: unnamed, `"a`–`"z` (`"A` appends), `"+`/`"*` the system clipboard. Yanks also go to
     the system clipboard (like copying in VS Code); deletes don't
   - `>`/`<` indent by 4 spaces; `cw` changes to the word's end; `dw` stops at the line's end
@@ -456,3 +499,16 @@ tree-sitter syntax highlighting; LSP support; full vim mode. In detail:
   - Edits from rename and code actions can span files: files not open yet open in tabs and every
     change stays unsaved (one undo step per file), so they can be reviewed and saved; the status
     bar says how many files changed. Creating / renaming / deleting files isn't supported yet
+
+
+- **Edior window split**: The editor pane needs to support split 
+  - Let it upto 3 split
+  - Each split can open a individual file 
+  - `ctrl+w+v` vertical split and `ctrl+w+s` for horizontal split
+  - `ctrl+w` or `:q` close the Editor file 
+  
+- **Pane toggle keybind**: Keybinds for toggling the left and right panes 
+  - `cmd+b` in mac and `ctrl+b` in other toggles left side pane
+  - `cmd+optn+b` in mac and `ctrl+alt+b` in other toggles right side pane
+  - While closing the scry if the panes were the keepm the panes on restart
+  

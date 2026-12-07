@@ -15,6 +15,7 @@ mod file_list;
 mod graph_view;
 mod icons;
 mod project;
+mod native_menu;
 mod quick_open;
 mod settings;
 mod tab_strip;

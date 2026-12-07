@@ -495,6 +495,18 @@ The left card's Explorer tab: VS Code's file explorer.
 - The tree reveals and selects the active editor tab's file
 - Live: files appearing, disappearing or changing status update the tree (6.3)
 - Keys: as the file list (arrows / `j k`, `h l` to fold, Enter / `o` to open)
+- A context menu for file operation 
+  1. New File (keybind A)
+  2. New Folder (keybind ⇪+A)
+  3. Open to side (keybind V)
+  4. Reveal in Finder (keybind ⌥⌘R mac alt+ctrl+v on other)
+  5. Cut (keybind X)
+  6. Copy (keybind Y)
+  7. Copy Path (keybind ⌥⌘C)
+  8. Copy Relative Path (keybind ⌥⇪⌘R)
+  9. Rename (keybind R)
+  10. Delete (keybind ⌘⌫)
+  
 
 ---
 
@@ -573,6 +585,15 @@ Behaviour:
   deleted file marks the tab (strikethrough)
 - Vim mode drives the editor when on (Article 10); language servers add diagnostics, completion,
   hover and navigation (Article 11)
+- Right-click opens VS Code's editor context menu at the pointer, each item with its shortcut on
+  the right, read from the key bindings (so it always matches). On macOS it's a native menu
+  (AppKit `NSMenu`, so it has the system's glass material), its shortcuts set as the items' key
+  equivalents (a shortcut that's a chord, like ⌘K V, isn't shown); on Linux / Windows Scry draws it
+  (GPUI Kit's menu). Items: Go to Definition (F12), Rename Symbol (F2), Show Code Actions (⌘.); Cut (⌘X), Copy
+  (⌘C), Paste (⌘V); Copy File Name and Line (⌥⌘C, 9.3); Select All (⌘A). Items that can't apply
+  are disabled (no language server; Cut and Paste outside Insert mode in vim, where the editor is
+  read-only). ↑ ↓ Enter and typing an item's name work in it; Esc or a click outside closes it and
+  the editor keeps focus
 
 ### 9.3 Copy location
 

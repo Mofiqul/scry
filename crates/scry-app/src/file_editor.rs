@@ -47,6 +47,30 @@ pub enum Preview {
     Only,
 }
 
+/// A context menu row: label, action, disabled; `None` is a separator.
+type MenuEntry = Option<(&'static str, Box<dyn gpui::Action>, bool)>;
+
+/// The native menu's items, each with the shortcut bound to its action in the editor's context
+/// (single keystrokes only: a native menu can't show a chord).
+#[cfg(target_os = "macos")]
+fn native_menu_items(entries: Vec<MenuEntry>, focus: &gpui::FocusHandle, window: &Window) -> Vec<crate::native_menu::Item> {
+    use crate::native_menu::Item;
+    entries
+        .into_iter()
+        .map(|entry| match entry {
+            None => Item::Separator,
+            Some((label, action, disabled)) => {
+                let shortcut = window
+                    .bindings_for_action_in(action.as_ref(), focus)
+                    .into_iter()
+                    .find(|b| b.keystrokes().len() == 1)
+                    .map(|b| b.keystrokes()[0].inner().clone());
+                Item::Action { label, action, disabled, shortcut }
+            }
+        })
+        .collect()
+}
+
 /// The first and last line (0-based) a selection covers; one ending at the start of a line (a
 /// drag to the line below) leaves that line out.
 fn selection_rows(text: &str, range: std::ops::Range<usize>) -> (usize, usize) {
@@ -131,6 +155,10 @@ pub struct FileEditor {
     applied_selection: Option<(std::ops::Range<usize>, bool)>,
     /// The last mouse press's click count (a triple click selects lines: Visual Line).
     click_count: usize,
+    /// Where the last right-click was (window coordinates): the context menu opens there.
+    right_click_at: gpui::Point<gpui::Pixels>,
+    /// The right-click menu while it's open (spec 9.2).
+    context_menu: Option<(Entity<gpui_kit::component::menu::PopupMenu>, gpui::Point<gpui::Pixels>, Subscription)>,
     _intercept: Option<Subscription>,
     /// The highlighter's language (`rust`…), which also picks the language server.
     pub language: Option<&'static str>,
@@ -217,7 +245,7 @@ impl FileEditor {
         let abs = root.join(&path);
         let language = scry_core::highlight::language_name(&path).unwrap_or("text");
         let path_for_language = path.clone();
-        let mut this = Self { path, abs, state: None, blocked: None, saved: String::new(), dirty: false, deleted: false, applying: false, conflict: None, vim: Vim::editable(), applied_caret: None, applied_selection: None, click_count: 0, _intercept: None, language: scry_core::highlight::language_name(&path_for_language), lsp, _lsp_sync: None, provider: None, rename: None, _rename_task: None, completion: None, completer: None, _completion_task: None, own_edit: None, hover: None, _hover_task: None, hover_pending: None, _hover_close: None, root: root.to_path_buf(), git_base: None, gutter: None, _gutter_task: None, _git_base_task: None, preview: Preview::Off, focus_handle: cx.focus_handle(), after_cmd_k: false, md_preview: crate::markdown_preview::MarkdownPreview::new(), split: 0.5, split_dragging: false, split_bounds: Default::default(), last_editor_line: None, last_preview_line: None, editor_settle: 0, preview_settle: 0, preview_text_changed: false };
+        let mut this = Self { path, abs, state: None, blocked: None, saved: String::new(), dirty: false, deleted: false, applying: false, conflict: None, vim: Vim::editable(), applied_caret: None, applied_selection: None, click_count: 0, right_click_at: Default::default(), context_menu: None, _intercept: None, language: scry_core::highlight::language_name(&path_for_language), lsp, _lsp_sync: None, provider: None, rename: None, _rename_task: None, completion: None, completer: None, _completion_task: None, own_edit: None, hover: None, _hover_task: None, hover_pending: None, _hover_close: None, root: root.to_path_buf(), git_base: None, gutter: None, _gutter_task: None, _git_base_task: None, preview: Preview::Off, focus_handle: cx.focus_handle(), after_cmd_k: false, md_preview: crate::markdown_preview::MarkdownPreview::new(), split: 0.5, split_dragging: false, split_bounds: Default::default(), last_editor_line: None, last_preview_line: None, editor_settle: 0, preview_settle: 0, preview_text_changed: false };
         let vim_mode = cx.global::<Settings>().config.vim_mode;
         match read(&this.abs) {
             Ok(text) => {
@@ -1166,6 +1194,67 @@ impl FileEditor {
         cx.notify();
     }
 
+    /// The right-click menu (spec 9.2): VS Code's editor items with their shortcuts from the key
+    /// bindings in the editor's context. Native on macOS (glass); GPUI Kit's drawn menu elsewhere.
+    fn open_context_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((entries, focus)) = self.context_menu_entries(cx) else { return };
+        self.hover = None;
+
+        #[cfg(target_os = "macos")]
+        {
+            let items = native_menu_items(entries, &focus, window);
+            crate::native_menu::show(items, focus, self.right_click_at, window, cx);
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            use gpui_kit::component::menu::PopupMenu;
+            let menu = PopupMenu::build(window, cx, move |mut menu, _, _| {
+                menu = menu.action_context(focus).min_w(px(220.));
+                for entry in entries {
+                    menu = match entry {
+                        None => menu.separator(),
+                        Some((label, action, disabled)) => menu.menu_with_disabled(label, action, disabled),
+                    };
+                }
+                menu
+            });
+            let dismissed = cx.subscribe(&menu, |this, _, _: &gpui::DismissEvent, cx| {
+                this.context_menu = None;
+                cx.notify();
+            });
+            menu.read(cx).focus_handle(cx).focus(window, cx);
+            self.context_menu = Some((menu, self.right_click_at, dismissed));
+        }
+        cx.notify();
+    }
+
+    /// The context menu's rows (`None`: a separator) and the editor's focus handle, whose key
+    /// bindings give the shortcuts.
+    fn context_menu_entries(&self, cx: &gpui::App) -> Option<(Vec<MenuEntry>, gpui::FocusHandle)> {
+        use gpui_kit::component::input::{Copy, Cut, Paste, SelectAll, ToggleCodeActions};
+        let state = self.state.clone()?;
+        let capabilities = state.read(cx).context_menu_capabilities();
+        // Vim keeps the text read-only outside Insert mode (its interceptor does, spec 10.3).
+        let vim_locked = cx.global::<Settings>().config.vim_mode && self.vim.mode != Mode::Insert;
+        let editable = !capabilities.is_disabled() && !capabilities.is_readonly() && !vim_locked;
+        let copyable = capabilities.is_copyable();
+        // (label, action, disabled); `None` is a separator.
+        let entries: Vec<MenuEntry> = vec![
+            Some(("Go to Definition", Box::new(GoToDefinition), !capabilities.has_definition())),
+            Some(("Rename Symbol", Box::new(RenameSymbol), self.provider.is_none())),
+            Some(("Show Code Actions", Box::new(ToggleCodeActions), !capabilities.has_code_actions())),
+            None,
+            Some(("Cut", Box::new(Cut), !(editable && copyable))),
+            Some(("Copy", Box::new(Copy), !copyable)),
+            Some(("Paste", Box::new(Paste), !editable)),
+            None,
+            Some(("Copy File Name and Line", Box::new(CopyLocation), false)),
+            Some(("Select All", Box::new(SelectAll), false)),
+        ];
+        Some((entries, state.read(cx).focus_handle(cx)))
+    }
+
     /// Draws vim's cursor: the character under it selected (a block), or the visual selection.
     fn show_cursor(&mut self, buf: &Lines, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(state) = self.state.clone() else { return };
@@ -1476,7 +1565,15 @@ impl FileEditor {
     /// The editor, the preview beside it (split where the divider was dragged), or the preview
     /// alone.
     fn render_body(&mut self, state: &Entity<EditorState>, theme: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let editor = || Editor::new(state).bordered(false).size_full();
+        // Scry's context menu instead of the kit's native one (which can't show shortcuts).
+        let weak = cx.entity().downgrade();
+        let editor = || {
+            let weak = weak.clone();
+            Editor::new(state).bordered(false).size_full().context_menu(move |menu, window, cx| {
+                weak.update(cx, |this, cx| this.open_context_menu(window, cx)).ok();
+                menu // empty: nothing native shows
+            })
+        };
         if self.language != Some("markdown") || self.preview == Preview::Off {
             return editor().into_any_element();
         }
@@ -1707,7 +1804,12 @@ impl Render for FileEditor {
             .on_action(cx.listener(Self::on_trigger_suggest))
             .on_action(cx.listener(Self::on_copy_location))
             .on_mouse_move(cx.listener(Self::on_editor_mouse_move))
-            .capture_any_mouse_down(cx.listener(|this, event: &gpui::MouseDownEvent, _, _| this.click_count = event.click_count))
+            .capture_any_mouse_down(cx.listener(|this, event: &gpui::MouseDownEvent, _, _| {
+                this.click_count = event.click_count;
+                if event.button == gpui::MouseButton::Right {
+                    this.right_click_at = event.position;
+                }
+            }))
             // Once the editor has handled the release, vim draws its cursor or selection.
             .capture_any_mouse_up(cx.listener(|_, _: &gpui::MouseUpEvent, window, cx| {
                 let weak = cx.entity().downgrade();
@@ -1723,6 +1825,9 @@ impl Render for FileEditor {
         if self.hover.is_some() && self.state.as_ref().is_some_and(|s| !s.read(cx).focus_handle(cx).is_focused(window)) {
             self.hover = None;
         }
+        let context_menu = self.context_menu.as_ref().map(|(menu, at, _)| {
+            gpui::deferred(gpui::anchored().position(*at).snap_to_window_with_margin(px(8.)).child(menu.clone())).with_priority(2).into_any_element()
+        });
         let hover_card = self.hover.as_ref().map(|hover| {
             let card = div()
                 .id("hover-wrap")
@@ -1756,7 +1861,7 @@ impl Render for FileEditor {
         let completion_list = self.render_completion(&theme, window, cx);
         let body = self.state.clone().map(|state| self.render_body(&state, &theme, cx));
         match (&self.state, &self.blocked) {
-            (Some(state), _) => root.children(body).children(completion_list).children(hover_card).when_some(self.rename.clone(), |d, (input, _)| {
+            (Some(state), _) => root.children(body).children(completion_list).children(hover_card).children(context_menu).when_some(self.rename.clone(), |d, (input, _)| {
                 // The rename box, just below the symbol like VS Code's rename widget: placed from
                 // where the editor drew the caret (window coordinates, as its completion menu does).
                 let anchor = state.read(cx).prepaint_caret_geometry().map(|g| {
@@ -1891,6 +1996,52 @@ mod tests {
         assert_eq!(location_label("x.rs", selection_rows(text, 2..5)), "x.rs:2-3");
         assert_eq!(location_label("x.rs", selection_rows(text, 2..6)), "x.rs:2-3", "ending at a line start");
         assert_eq!(location_label("x.rs", selection_rows(text, 0..7)), "x.rs:1-4");
+    }
+
+    /// The right-click menu's items (spec 9.2): on macOS each gets its shortcut as a native key
+    /// equivalent, read from the editor's key bindings. (Opening the AppKit menu itself would
+    /// block a headless test, so this checks what it's given.)
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn native_context_menu_items_carry_their_shortcuts(cx: &mut gpui::TestAppContext) {
+        use crate::native_menu::{Item, key_equivalent};
+        let (editor, mut vcx) = vim_editor(cx, "fn main() {}");
+        let summary = vcx.update(|window, cx| {
+            let (entries, focus) = editor.read(cx).context_menu_entries(cx).unwrap();
+            native_menu_items(entries, &focus, window)
+                .into_iter()
+                .map(|item| match item {
+                    Item::Separator => "---".to_string(),
+                    Item::Action { label, disabled, shortcut, .. } => {
+                        let key = shortcut.as_ref().and_then(key_equivalent).map(|(k, m)| {
+                            let k = match k.chars().next() {
+                                Some('\u{F705}') => "F2".to_string(),
+                                Some('\u{F70F}') => "F12".to_string(),
+                                _ => k.to_uppercase(),
+                            };
+                            format!("{}{}{}", if m.option { "⌥" } else { "" }, if m.command { "⌘" } else { "" }, k)
+                        });
+                        format!("{label} {}{}", key.unwrap_or_else(|| "(none)".into()), if disabled { " [off]" } else { "" })
+                    }
+                })
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            summary,
+            [
+                "Go to Definition F12 [off]",
+                "Rename Symbol F2 [off]",
+                "Show Code Actions ⌘. [off]",
+                "---",
+                "Cut ⌘X [off]",
+                "Copy ⌘C",
+                "Paste ⌘V [off]",
+                "---",
+                "Copy File Name and Line ⌥⌘C",
+                "Select All ⌘A",
+            ],
+            "no language server here; vim Normal mode is read-only (no Cut / Paste)"
+        );
     }
 
     /// ⌃⇧G (and other ⌃⇧ chords) aren't vim's: they reach the app's bindings (spec 5.3).

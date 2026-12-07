@@ -495,18 +495,41 @@ The left card's Explorer tab: VS Code's file explorer.
 - The tree reveals and selects the active editor tab's file
 - Live: files appearing, disappearing or changing status update the tree (6.3)
 - Keys: as the file list (arrows / `j k`, `h l` to fold, Enter / `o` to open)
-- A context menu for file operation 
+- Right-click a row for its context menu (it selects the row without opening a preview; empty
+  space acts on the repository root)
+- New File / New Folder / Rename open an inline name row in the tree: Enter confirms, Esc or a
+  click elsewhere cancels; existing paths and names with `/` or `..` are refused, with the reason
+  in the status bar
+- Delete asks first and moves the file or folder to the Trash
+- Cut / Copy keep a file clipboard (the cut row stays dimmed); Paste copies a file or folder into
+  the selected folder, or moves it for a cut (naming copies `name copy`, `name copy 2`, …);
+  pasting a folder into itself is refused
+- Open to Side opens the file in a kept tab until split editors land (9.8)
+- Renaming or moving a file updates its open tabs (and their language server documents), the
+  Explorer, Quick Open's recent files and any tab under the moved folder
+- A folder created in this session appears at once, even while it's empty (git never lists empty
+  folders; after a restart it appears once it has a file)
+- A context menu for file operations (shortcuts are read from the key bindings, so the menu
+  always matches them)
   1. New File (keybind A)
   2. New Folder (keybind ⇪+A)
   3. Open to side (keybind V)
   4. Reveal in Finder (keybind ⌥⌘R mac alt+ctrl+v on other)
   5. Cut (keybind X)
   6. Copy (keybind Y)
-  7. Copy Path (keybind ⌥⌘C)
-  8. Copy Relative Path (keybind ⌥⇪⌘R)
-  9. Rename (keybind R)
-  10. Delete (keybind ⌘⌫)
-  
+  7. Paste (keybind ⌘V)
+  8. Copy Path (keybind ⌥⌘C)
+  9. Copy Relative Path (keybind ⌥⇪⌘R)
+  10. Rename (keybind R)
+  11. Delete (keybind ⌘⌫)
+- Drag a file or folder onto a folder (or onto a file inside it, or the root row) to move it
+  there: the target folder and its rows are highlighted while dragging, dropping on its own folder
+  or into itself does nothing, and hovering a closed folder for a moment opens it. The drop asks
+  first ("Move 'main.rs' into 'docs'?" — Move / Cancel); moves follow the Cut / Paste rules
+  (existing names are refused, open tabs follow)
+- Files and folders dragged in from Finder (or the system's file manager) are copied into the
+  folder they're dropped on, with the same highlight; a taken name gets a free `name copy` name
+  (as Paste does) and copying a folder into itself is refused
 
 ---
 
@@ -734,6 +757,9 @@ Scry's own vim engine (no GPL code, 1.3).
 - Keys reach vim before the editor's own bindings (a keystroke interceptor), so Esc and Enter work
   in every mode; ⌘, ⌃⇧ and ⌃⌥ chords always go to the app (5.3). Outside Insert mode the editor is read-only,
   so nothing types by accident
+- That includes the editor's own editing shortcuts that bypass vim: outside Insert mode ⌘X, ⌘V,
+  ⌘⌫, ⌘⌦, ⌥⌫, ⌥⌦, ⌘[ / ⌘] and Tab do nothing (Cut and Paste are greyed out in the context menu
+  too); ⌘Z / ⌘⇧Z still undo and redo, and the find bar's field is unaffected
 
 ### 10.4 Visual Block
 

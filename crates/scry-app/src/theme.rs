@@ -57,6 +57,8 @@ pub struct Theme {
     /// Lists (VS Code list.* colors).
     pub list_hover_bg: Rgba,
     pub list_active_bg: Rgba,
+    /// Rows a dragged file would land in (VS Code's `list.dropBackground`).
+    pub list_drop_bg: Rgba,
     pub list_inactive_bg: Rgba,
     pub list_focus_outline: Rgba,
 
@@ -146,6 +148,7 @@ impl Theme {
 
             list_hover_bg: rgba(0xffffff14),
             list_active_bg: rgba(0xffffff22),
+            list_drop_bg: rgba(0x383b3dff),
             list_inactive_bg: rgb(0x2c2d2e),
             list_focus_outline: rgba(0x3994bcb3),
 
@@ -220,6 +223,7 @@ impl Theme {
 
             list_hover_bg: rgba(0x00000014),
             list_active_bg: rgba(0x00000025),
+            list_drop_bg: rgba(0xd6ebffff),
             list_inactive_bg: rgba(0xdadada99),
             list_focus_outline: rgb(0x0069cc),
 

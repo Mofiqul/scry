@@ -6,14 +6,17 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use gpui::{
-    AnyElement, Context, EventEmitter, FocusHandle, FontWeight, IntoElement, Render, Rgba, ScrollStrategy,
-    UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
+    AnyElement, Context, EventEmitter, FocusHandle, FontWeight, IntoElement, MouseButton, MouseDownEvent, Pixels,
+    Point, Render, Rgba, ScrollStrategy, Subscription, UniformListScrollHandle, Window, div, prelude::*, px,
+    uniform_list,
 };
 use scry_core::{FileEntry, FileStatus, Repository, Status};
 
 use crate::actions::*;
 use crate::file_list::status_color;
 use crate::icons::{self, icon};
+use crate::native_menu::MenuEntry;
+use crate::text_input::TextInput;
 use crate::theme::Theme;
 
 const ROW_HEIGHT: f32 = 22.0;
@@ -24,6 +27,73 @@ pub enum ExplorerEvent {
     Selected(String),
     /// Enter / `o` / double-click on a file.
     Open(String),
+    /// Open to the side (a kept tab until split editors arrive, spec 9.8).
+    OpenToSide(String),
+    /// Show a row in the system's file manager (empty: the repository root).
+    Reveal(String),
+    /// Create a file or folder in `parent` (a name row was confirmed).
+    Create { parent: String, name: String, folder: bool },
+    /// Rename an entry inside its folder.
+    Rename { path: String, name: String },
+    /// Move an entry to the Trash (already confirmed).
+    Delete(String),
+    /// Paste the file clipboard into `into`: move when `cut`, otherwise copy.
+    Paste { from: String, into: String, cut: bool },
+    /// Move an entry into the folder `into` (a drag and drop, already confirmed).
+    Move { from: String, into: String },
+    /// Copy files and folders from outside (a Finder drop) into the folder `into`.
+    CopyIn { paths: Vec<std::path::PathBuf>, into: String },
+}
+
+/// What's dragged when a row is dragged (spec 7.2).
+#[derive(Clone, Debug)]
+pub struct DraggedEntry {
+    path: String,
+    name: String,
+    is_dir: bool,
+}
+
+/// The pill under the cursor while a row is dragged.
+struct DragPreview {
+    name: String,
+    glyph: &'static str,
+}
+
+impl Render for DragPreview {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::get(cx);
+        div()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .h(px(ROW_HEIGHT))
+            .px_2()
+            .rounded_md()
+            .bg(theme.list_drop_bg)
+            .border_1()
+            .border_color(theme.list_focus_outline)
+            .text_size(px(12.))
+            .text_color(theme.foreground)
+            .child(icon(self.glyph, 16.).text_color(theme.description))
+            .child(self.name.clone())
+    }
+}
+
+/// The folder a drop on `row` lands in: the folder itself, a file's folder, or the root.
+fn drop_folder(row: &Row) -> Option<String> {
+    match row {
+        Row::Root => Some(String::new()),
+        Row::Folder { path, .. } => Some(path.clone()),
+        Row::File { path, .. } => Some(path.rsplit_once('/').map_or("", |(parent, _)| parent).to_string()),
+        Row::Input { .. } => None,
+    }
+}
+
+/// Whether `from` can move into the folder `into`: not into itself or below it, and not into the
+/// folder it's already in.
+fn can_move(from: &str, into: &str) -> bool {
+    let parent = from.rsplit_once('/').map_or("", |(parent, _)| parent);
+    !crate::file_ops::is_within(into, from) && parent != into
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -33,20 +103,25 @@ enum Row {
     /// `path` is the folder that opens (the last of a compacted chain); `name` what's shown.
     Folder { path: String, name: String, depth: usize, ignored: bool },
     File { path: String, name: String, depth: usize, ignored: bool },
+    /// The inline name row for New File / New Folder / Rename (spec 7.2).
+    Input { depth: usize, rename: bool },
 }
 
 impl Row {
     fn path(&self) -> &str {
         match self {
-            Row::Root => "",
+            Row::Root | Row::Input { .. } => "",
             Row::Folder { path, .. } | Row::File { path, .. } => path,
         }
     }
     fn depth(&self) -> Option<usize> {
         match self {
-            Row::Root => None,
+            Row::Root | Row::Input { .. } => None,
             Row::Folder { depth, .. } | Row::File { depth, .. } => Some(*depth),
         }
+    }
+    fn is_input(&self) -> bool {
+        matches!(self, Row::Input { .. })
     }
 }
 
@@ -97,12 +172,41 @@ fn rank(status: FileStatus) -> u8 {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NameKind {
+    File,
+    Folder,
+    Rename,
+}
+
+/// The inline name row for New File / New Folder / Rename (spec 7.2).
+struct NameInput {
+    kind: NameKind,
+    /// The folder the new entry goes in (New File / New Folder).
+    parent: String,
+    /// The entry being renamed.
+    target: String,
+    /// Whether the entry is a folder (for its icon).
+    is_dir: bool,
+    depth: usize,
+    input: gpui::Entity<TextInput>,
+}
+
+/// The Explorer's Cut / Copy clipboard.
+#[derive(Clone, Debug)]
+struct FileClipboard {
+    path: String,
+    cut: bool,
+}
+
 pub struct Explorer {
     repository: Repository,
     root_name: String,
     entries: Vec<FileEntry>,
     /// Contents of lazily listed folders that have been opened, by folder path.
     loaded: HashMap<String, Vec<FileEntry>>,
+    /// Folders created this session that git can't list yet (it never lists empty folders).
+    local_dirs: HashSet<String>,
     statuses: HashMap<String, FileStatus>,
     folder_statuses: HashMap<String, FileStatus>,
     /// Open folders by path ("" is the root).
@@ -110,6 +214,18 @@ pub struct Explorer {
     rows: Vec<Row>,
     selected: Option<usize>,
     selected_path: Option<String>,
+    /// The open name row, if any.
+    input: Option<NameInput>,
+    /// The Cut / Copy clipboard (paths are repo-relative).
+    clipboard: Option<FileClipboard>,
+    /// Where the last right-click was (window coordinates): the context menu opens there.
+    right_click_at: Point<Pixels>,
+    /// The right-click menu while it's open (non-macOS, where Scry draws it).
+    context_menu: Option<(gpui::Entity<gpui_kit::component::menu::PopupMenu>, Point<Pixels>, Subscription)>,
+    /// While a row is dragged: the folder it would move into ("" is the root).
+    drop_target: Option<String>,
+    /// Opens a closed folder the drag rests on.
+    _expand_timer: Option<(String, gpui::Task<()>)>,
     focus: FocusHandle,
     scroll: UniformListScrollHandle,
     error: Option<String>,
@@ -124,12 +240,19 @@ impl Explorer {
             repository,
             entries: Vec::new(),
             loaded: HashMap::new(),
+            local_dirs: HashSet::new(),
             statuses: HashMap::new(),
             folder_statuses: HashMap::new(),
             expanded: HashSet::from([String::new()]),
             rows: Vec::new(),
             selected: None,
             selected_path: None,
+            input: None,
+            clipboard: None,
+            right_click_at: Default::default(),
+            context_menu: None,
+            drop_target: None,
+            _expand_timer: None,
             focus: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
             error: None,
@@ -143,6 +266,7 @@ impl Explorer {
         match files {
             Ok(entries) => {
                 self.entries = entries;
+                self.merge_local_dirs();
                 self.error = None;
                 // Re-read opened lazy folders: their contents may have changed too.
                 let open: Vec<(String, bool)> = self.loaded.keys().map(|p| (p.clone(), self.lazy_is_ignored(p))).collect();
@@ -190,6 +314,25 @@ impl Explorer {
         self.entries.iter().chain(self.loaded.values().flatten()).find(|e| e.path == path).is_some_and(|e| e.ignored)
     }
 
+    /// `git ls-files` never lists an empty folder, so folders created this session are kept
+    /// until git lists them (or something inside them), and dropped once it does.
+    fn merge_local_dirs(&mut self) {
+        let mut entries = std::mem::take(&mut self.entries);
+        let listed = |path: &str, entries: &[FileEntry]| {
+            entries.iter().any(|e| e.path == path || e.path.strip_prefix(path).is_some_and(|rest| rest.starts_with('/')))
+        };
+        let mut extras = Vec::new();
+        self.local_dirs.retain(|dir| {
+            if listed(dir, &entries) {
+                return false;
+            }
+            extras.push(FileEntry { path: dir.clone(), ignored: false, is_dir: true });
+            true
+        });
+        entries.extend(extras);
+        self.entries = entries;
+    }
+
     // MARK: Tree
 
     fn rebuild(&mut self) {
@@ -211,12 +354,38 @@ impl Explorer {
             self.emit(&root, "", 0, false, &mut rows);
         }
         self.rows = rows;
+        self.place_input();
 
-        // Keep the selection on the same path.
+        // Keep the selection on the same path; an open name row takes it while it's there.
         self.selected = match &self.selected_path {
             Some(path) => self.rows.iter().position(|r| r.path() == path).or(self.selected.map(|i| i.min(self.rows.len() - 1))),
             None => None,
         };
+        if let Some(index) = self.rows.iter().position(Row::is_input) {
+            self.selected = Some(index);
+        }
+    }
+
+    /// Puts the name row in the tree: under the target folder, or in place of the renamed row.
+    fn place_input(&mut self) {
+        let Some(input) = &self.input else { return };
+        let (kind, parent, target, depth) = (input.kind, input.parent.clone(), input.target.clone(), input.depth);
+        match kind {
+            NameKind::Rename => {
+                if let Some(index) = self.rows.iter().position(|row| !row.is_input() && row.path() == target) {
+                    self.rows[index] = Row::Input { depth, rename: true };
+                } else {
+                    self.input = None;
+                }
+            }
+            NameKind::File | NameKind::Folder => {
+                if let Some(index) = self.rows.iter().position(|row| !row.is_input() && row.path() == parent) {
+                    self.rows.insert(index + 1, Row::Input { depth, rename: false });
+                } else {
+                    self.input = None;
+                }
+            }
+        }
     }
 
     fn emit(&self, node: &Node, prefix: &str, depth: usize, ignored_above: bool, rows: &mut Vec<Row>) {
@@ -241,6 +410,7 @@ impl Explorer {
         }
         let mut files: Vec<&(String, bool)> = node.files.iter().collect();
         files.sort_by_key(|(name, _)| sort_key(name));
+        files.dedup_by(|a, b| a.0 == b.0);
         for (name, ignored) in files {
             rows.push(Row::File { path: join(prefix, name), name: name.clone(), depth, ignored: ignored_above || *ignored });
         }
@@ -307,12 +477,30 @@ impl Explorer {
 
     fn select(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(row) = self.rows.get(index) else { return };
+        if row.is_input() {
+            self.selected = Some(index);
+            cx.notify();
+            return;
+        }
         let changed = self.selected != Some(index);
+        let path = row.path().to_string();
+        let file = matches!(row, Row::File { .. });
         self.selected = Some(index);
-        self.selected_path = Some(row.path().to_string());
+        self.selected_path = Some(path.clone());
         self.scroll.scroll_to_item(index, ScrollStrategy::Center);
-        if changed && let Row::File { path, .. } = row {
-            cx.emit(ExplorerEvent::Selected(path.clone()));
+        if changed && file {
+            cx.emit(ExplorerEvent::Selected(path));
+        }
+        cx.notify();
+    }
+
+    /// Selects a row without opening it (a right-click).
+    fn highlight(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(row) = self.rows.get(index) else { return };
+        self.selected = Some(index);
+        if !row.is_input() {
+            self.selected_path = Some(row.path().to_string());
+            self.scroll.scroll_to_item(index, ScrollStrategy::Center);
         }
         cx.notify();
     }
@@ -345,7 +533,7 @@ impl Explorer {
         let open = match &self.rows[index] {
             Row::Root => self.expanded.contains(""),
             Row::Folder { path, .. } => self.expanded.contains(path),
-            Row::File { .. } => false,
+            Row::File { .. } | Row::Input { .. } => false,
         };
         if open {
             self.toggle(index, cx);
@@ -359,7 +547,7 @@ impl Explorer {
         let open = match &self.rows[index] {
             Row::Root => self.expanded.contains(""),
             Row::Folder { path, .. } => self.expanded.contains(path),
-            Row::File { .. } => return,
+            Row::File { .. } | Row::Input { .. } => return,
         };
         if open {
             if index + 1 < self.rows.len() {
@@ -385,13 +573,537 @@ impl Explorer {
         }
     }
 
+    // MARK: File operations (spec 7.2)
+
+    /// The selected row as (path, is a folder, is the root row); `None` for the name row.
+    fn selected_info(&self) -> Option<(String, bool, bool)> {
+        let row = self.selected.and_then(|i| self.rows.get(i))?;
+        match row {
+            Row::Root => Some((String::new(), true, true)),
+            Row::Folder { path, .. } => Some((path.clone(), true, false)),
+            Row::File { path, .. } => Some((path.clone(), false, false)),
+            Row::Input { .. } => None,
+        }
+    }
+
+    /// Where New File / Paste go: the selected folder, the selected file's folder, or the root.
+    fn target_folder(&self) -> String {
+        match self.selected.and_then(|i| self.rows.get(i)) {
+            Some(Row::Folder { path, .. }) => path.clone(),
+            Some(Row::File { path, .. }) => path.rsplit_once('/').map_or("", |(parent, _)| parent).to_string(),
+            _ => String::new(),
+        }
+    }
+
+    /// Opens the inline name row for a new entry or a rename.
+    fn start_name(&mut self, kind: NameKind, window: &mut Window, cx: &mut Context<Self>) {
+        let row = self.selected.and_then(|i| self.rows.get(i)).cloned();
+        let (parent, target, depth, initial, placeholder, is_dir) = match kind {
+            NameKind::File | NameKind::Folder => {
+                let parent = match &row {
+                    Some(Row::Folder { path, .. }) => path.clone(),
+                    Some(Row::File { path, .. }) => path.rsplit_once('/').map_or("", |(p, _)| p).to_string(),
+                    Some(Row::Input { .. }) => return,
+                    _ => String::new(),
+                };
+                let depth = self.rows.iter().find(|r| !r.is_input() && r.path() == parent).and_then(Row::depth).map_or(0, |d| d + 1);
+                let folder = kind == NameKind::Folder;
+                let placeholder = if folder { "New folder name" } else { "New file name" };
+                (parent, String::new(), depth, String::new(), placeholder, folder)
+            }
+            NameKind::Rename => {
+                let Some(Row::Folder { path, .. } | Row::File { path, .. }) = row.as_ref() else { return };
+                let folder = matches!(row.as_ref(), Some(Row::Folder { .. }));
+                let name = path.rsplit('/').next().unwrap_or(path).to_string();
+                let depth = row.as_ref().and_then(Row::depth).unwrap_or(0);
+                (String::new(), path.clone(), depth, name, "New name", folder)
+            }
+        };
+        if !self.expanded.contains(&parent) {
+            self.set_expanded(parent.clone(), true, cx);
+        }
+        let input = cx.new(|cx| TextInput::new(placeholder, cx));
+        input.update(cx, |input, cx| {
+            if !initial.is_empty() {
+                input.set_text(initial, cx);
+                input.select_all_text(cx);
+            }
+        });
+        self.input = Some(NameInput { kind, parent, target, is_dir, depth, input: input.clone() });
+        self.rebuild();
+        self.selected = self.rows.iter().position(Row::is_input);
+        if let Some(index) = self.selected {
+            self.scroll.scroll_to_item(index, ScrollStrategy::Center);
+        }
+        input.update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    fn on_new_file(&mut self, _: &NewFile, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_name(NameKind::File, window, cx);
+    }
+
+    fn on_new_folder(&mut self, _: &NewFolder, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_name(NameKind::Folder, window, cx);
+    }
+
+    fn on_rename(&mut self, _: &RenameFile, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_name(NameKind::Rename, window, cx);
+    }
+
+    fn on_confirm_name(&mut self, _: &ConfirmName, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(input) = self.input.take() else { return };
+        let name = input.input.read(cx).text().trim().to_string();
+        self.rebuild();
+        self.focus(window, cx);
+        cx.notify();
+        // An empty name, or a rename that keeps the name, changes nothing.
+        let unchanged = input.kind == NameKind::Rename && input.target.rsplit('/').next() == Some(name.as_str());
+        if name.is_empty() || unchanged {
+            return;
+        }
+        match input.kind {
+            NameKind::Rename => cx.emit(ExplorerEvent::Rename { path: input.target, name }),
+            kind => cx.emit(ExplorerEvent::Create { parent: input.parent, name, folder: kind == NameKind::Folder }),
+        }
+    }
+
+    fn on_cancel_name(&mut self, _: &CancelName, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_name(true, window, cx);
+    }
+
+    /// Closes the name row; back to the tree unless the user clicked somewhere else.
+    fn cancel_name(&mut self, refocus: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.input.take().is_none() {
+            return;
+        }
+        self.rebuild();
+        if refocus {
+            self.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn on_open_to_side(&mut self, _: &OpenToSide, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(Row::File { path, .. }) = self.selected.and_then(|i| self.rows.get(i)) {
+            cx.emit(ExplorerEvent::OpenToSide(path.clone()));
+        }
+    }
+
+    fn on_reveal(&mut self, _: &RevealInFinder, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some((path, _, _)) = self.selected_info() {
+            cx.emit(ExplorerEvent::Reveal(path));
+        }
+    }
+
+    fn on_cut(&mut self, _: &CutFile, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some((path, _, _)) = self.selected_info().filter(|(_, _, root)| !*root) {
+            self.clipboard = Some(FileClipboard { path, cut: true });
+            cx.notify();
+        }
+    }
+
+    fn on_copy(&mut self, _: &CopyFile, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some((path, _, _)) = self.selected_info().filter(|(_, _, root)| !*root) {
+            self.clipboard = Some(FileClipboard { path, cut: false });
+            cx.notify();
+        }
+    }
+
+    fn on_paste(&mut self, _: &PasteFile, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(clipboard) = self.clipboard.clone() else { return };
+        let into = self.target_folder();
+        if clipboard.cut && clipboard.path.rsplit_once('/').map_or("", |(parent, _)| parent) == into {
+            return;
+        }
+        cx.emit(ExplorerEvent::Paste { from: clipboard.path, into, cut: clipboard.cut });
+    }
+
+    fn on_copy_path(&mut self, _: &CopyFilePath, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some((path, _, _)) = self.selected_info() {
+            let abs = if path.is_empty() { self.repository.root().to_path_buf() } else { self.repository.root().join(&path) };
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(abs.display().to_string()));
+        }
+    }
+
+    fn on_copy_relative_path(&mut self, _: &CopyRelativePath, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some((path, _, false)) = self.selected_info() {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(path));
+        }
+    }
+
+    fn on_delete(&mut self, _: &DeleteFile, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((path, is_dir, _)) = self.selected_info().filter(|(_, _, root)| !*root) else { return };
+        let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+        let title = format!("Delete “{name}”?");
+        let detail = if is_dir {
+            "The folder and its contents will be moved to the Trash.".to_string()
+        } else {
+            "The file will be moved to the Trash.".to_string()
+        };
+        let answer = window.prompt(gpui::PromptLevel::Warning, &title, Some(&detail), &["Move to Trash", "Cancel"], cx);
+        cx.spawn(async move |this, cx| {
+            if answer.await == Ok(0) {
+                this.update(cx, |_, cx| cx.emit(ExplorerEvent::Delete(path))).ok();
+            }
+        })
+        .detach();
+    }
+
+    /// The right-click menu's rows and the tree's focus handle (its bindings give the shortcuts).
+    fn context_menu_entries(&self) -> Option<(Vec<MenuEntry>, FocusHandle)> {
+        if self.selected.is_some_and(|i| self.rows.get(i).is_some_and(Row::is_input)) {
+            return None;
+        }
+        let (_, is_dir, root) = self.selected_info().unwrap_or((String::new(), true, true));
+        #[cfg(target_os = "macos")]
+        let reveal = "Reveal in Finder";
+        #[cfg(target_os = "windows")]
+        let reveal = "Show in File Explorer";
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let reveal = "Show in File Manager";
+        let entries: Vec<MenuEntry> = vec![
+            Some(("New File", Box::new(NewFile), false)),
+            Some(("New Folder", Box::new(NewFolder), false)),
+            None,
+            Some(("Open to Side", Box::new(OpenToSide), root || is_dir)),
+            Some((reveal, Box::new(RevealInFinder), false)),
+            None,
+            Some(("Cut", Box::new(CutFile), root)),
+            Some(("Copy", Box::new(CopyFile), root)),
+            Some(("Paste", Box::new(PasteFile), self.clipboard.is_none())),
+            Some(("Copy Path", Box::new(CopyFilePath), false)),
+            Some(("Copy Relative Path", Box::new(CopyRelativePath), root)),
+            None,
+            Some(("Rename", Box::new(RenameFile), root)),
+            Some(("Delete", Box::new(DeleteFile), root)),
+        ];
+        Some((entries, self.focus.clone()))
+    }
+
+    fn open_context_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((entries, focus)) = self.context_menu_entries() else { return };
+        #[cfg(target_os = "macos")]
+        {
+            let items = crate::native_menu::menu_items(entries, &focus, window);
+            crate::native_menu::show(items, focus, self.right_click_at, window, cx);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            use gpui_kit::component::menu::PopupMenu;
+            let menu = PopupMenu::build(window, cx, move |mut menu, _, _| {
+                menu = menu.action_context(focus).min_w(px(220.));
+                for entry in entries {
+                    menu = match entry {
+                        None => menu.separator(),
+                        Some((label, action, disabled)) => menu.menu_with_disabled(label, action, disabled),
+                    };
+                }
+                menu
+            });
+            let dismissed = cx.subscribe(&menu, |this, _, _: &gpui::DismissEvent, cx| {
+                this.context_menu = None;
+                cx.notify();
+            });
+            menu.read(cx).focus_handle(cx).focus(window, cx);
+            self.context_menu = Some((menu, self.right_click_at, dismissed));
+        }
+        cx.notify();
+    }
+
+    /// A right-click on a row: select it (without opening a preview) and show its menu. The row is
+    /// found by its path, since closing a name row shifts the indices rows were drawn with.
+    fn on_row_right_click(&mut self, path: &str, root: bool, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        self.cancel_name(false, window, cx);
+        self.right_click_at = event.position;
+        let index = if root { Some(0) } else { self.rows.iter().position(|row| !row.is_input() && row.path() == path) };
+        if let Some(index) = index {
+            self.highlight(index, cx);
+            self.open_context_menu(window, cx);
+        }
+    }
+
+    /// A right-click on the empty part of the tree acts on the root.
+    fn on_empty_right_click(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        self.cancel_name(false, window, cx);
+        self.right_click_at = event.position;
+        self.highlight(0, cx);
+        self.open_context_menu(window, cx);
+    }
+
+    // MARK: After file operations (called by the project)
+
+    /// A new entry exists on disk: show it straight away (git will list it after the refresh).
+    pub fn note_created(&mut self, path: &str, is_dir: bool, cx: &mut Context<Self>) {
+        let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
+        self.expanded.insert(String::new());
+        self.expanded.insert(parent.to_string());
+        // Inside a folder read from disk (an ignored folder), its next listing shows it; git might
+        // never list it when it's empty.
+        let lazy = self.loaded.contains_key(parent) || self.is_lazy(parent);
+        if is_dir && !lazy {
+            self.local_dirs.insert(path.to_string());
+        }
+        let entry = FileEntry { path: path.to_string(), ignored: false, is_dir };
+        match self.loaded.get_mut(parent) {
+            Some(contents) if !contents.iter().any(|e| e.path == path) => {
+                contents.push(entry);
+                contents.sort_by(|a, b| a.path.cmp(&b.path));
+            }
+            Some(_) => {}
+            None if !self.entries.iter().any(|e| e.path == path) => {
+                self.entries.push(entry);
+                self.entries.sort_by(|a, b| a.path.cmp(&b.path));
+            }
+            None => {}
+        }
+        self.selected_path = Some(path.to_string());
+        self.rebuild();
+        cx.notify();
+    }
+
+    /// An entry was renamed or moved: follow it in the tree, the clipboard and the open folders.
+    pub fn note_moved(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
+        if from == to {
+            return;
+        }
+        let moved = |path: &str| -> Option<String> {
+            if path == from {
+                Some(to.to_string())
+            } else {
+                path.strip_prefix(from).filter(|rest| rest.starts_with('/')).map(|rest| format!("{to}{rest}"))
+            }
+        };
+        for entry in &mut self.entries {
+            if let Some(path) = moved(&entry.path) {
+                entry.path = path;
+            }
+        }
+        for contents in self.loaded.values_mut() {
+            for entry in contents.iter_mut() {
+                if let Some(path) = moved(&entry.path) {
+                    entry.path = path;
+                }
+            }
+        }
+        let loaded = std::mem::take(&mut self.loaded);
+        self.loaded = loaded.into_iter().map(|(dir, contents)| (moved(&dir).unwrap_or(dir), contents)).collect();
+        self.entries.sort_by(|a, b| a.path.cmp(&b.path));
+        self.local_dirs = self.local_dirs.drain().filter_map(|path| moved(&path)).collect();
+        self.expanded = self.expanded.drain().filter_map(|path| moved(&path).or(Some(path))).collect();
+        if let Some(path) = self.selected_path.as_deref().and_then(moved) {
+            self.selected_path = Some(path);
+        }
+        if let Some(clipboard) = &mut self.clipboard
+            && let Some(path) = moved(&clipboard.path)
+        {
+            clipboard.path = path;
+        }
+        self.rebuild();
+        cx.notify();
+    }
+
+    /// A cut entry was pasted (moved): the clipboard is spent.
+    pub fn note_pasted(&mut self, path: &str, cx: &mut Context<Self>) {
+        if self.clipboard.as_ref().is_some_and(|clipboard| clipboard.cut && clipboard.path == path) {
+            self.clipboard = None;
+            cx.notify();
+        }
+    }
+
+    /// An entry was moved to the Trash: drop it and select its neighbour.
+    pub fn note_deleted(&mut self, path: &str, cx: &mut Context<Self>) {
+        let under = |candidate: &str| candidate == path || candidate.strip_prefix(path).is_some_and(|rest| rest.starts_with('/'));
+        // The nearest row outside the deleted entry keeps the keyboard going.
+        let next = self
+            .selected
+            .and_then(|index| {
+                self.rows
+                    .iter()
+                    .skip(index + 1)
+                    .chain(self.rows[..index].iter().rev())
+                    .find(|row| !row.is_input() && !under(row.path()))
+                    .map(|row| row.path().to_string())
+            })
+            .filter(|path| !path.is_empty());
+        self.entries.retain(|entry| !under(&entry.path));
+        for contents in self.loaded.values_mut() {
+            contents.retain(|entry| !under(&entry.path));
+        }
+        self.loaded.retain(|dir, _| !under(dir));
+        self.local_dirs.retain(|dir| !under(dir));
+        self.expanded.retain(|dir| !under(dir));
+        if self.clipboard.as_ref().is_some_and(|clipboard| under(&clipboard.path)) {
+            self.clipboard = None;
+        }
+        self.selected_path = next;
+        self.rebuild();
+        cx.notify();
+    }
+
+    // MARK: Drag and drop (spec 7.2)
+
+    /// The drag moved: find the row under it (the list's rows are all one height) and the folder a
+    /// drop there would land in. Outside the list there's no target.
+    fn on_drag_hover(&mut self, event: &gpui::DragMoveEvent<DraggedEntry>, cx: &mut Context<Self>) {
+        let from = event.drag(cx).path.clone();
+        self.hover_drop(event.bounds, event.event.position, |into| can_move(&from, into), cx);
+    }
+
+    /// Files dragged in from Finder can go into any folder.
+    fn on_external_hover(&mut self, event: &gpui::DragMoveEvent<gpui::ExternalPaths>, cx: &mut Context<Self>) {
+        self.hover_drop(event.bounds, event.event.position, |_| true, cx);
+    }
+
+    /// Updates the drop target for a drag at `position` over the list (`bounds`).
+    fn hover_drop(
+        &mut self,
+        bounds: gpui::Bounds<Pixels>,
+        position: Point<Pixels>,
+        allowed: impl Fn(&str) -> bool,
+        cx: &mut Context<Self>,
+    ) {
+        let (target, hovered) = if bounds.contains(&position) {
+            let offset = self.scroll.0.borrow().base_handle.offset();
+            let y = f32::from(position.y - bounds.top() - offset.y);
+            let index = (y / ROW_HEIGHT).floor().max(0.) as usize;
+            // Below the last row: the root, like VS Code.
+            let row = self.rows.get(index).cloned().unwrap_or(Row::Root);
+            (drop_folder(&row).filter(|into| allowed(into)), Some(row))
+        } else {
+            (None, None)
+        };
+        // Resting on a closed folder opens it after a moment.
+        match &hovered {
+            Some(Row::Folder { path, .. }) if target.as_deref() == Some(path) && !self.expanded.contains(path) => {
+                if self._expand_timer.as_ref().is_none_or(|(timer_path, _)| timer_path != path) {
+                    let path = path.clone();
+                    let task = cx.spawn({
+                        let path = path.clone();
+                        async move |this, cx| {
+                            cx.background_executor().timer(std::time::Duration::from_millis(600)).await;
+                            this.update(cx, |this, cx| {
+                                if cx.has_active_drag() && this.drop_target.as_deref() == Some(path.as_str()) {
+                                    this.set_expanded(path, true, cx);
+                                }
+                            })
+                            .ok();
+                        }
+                    });
+                    self._expand_timer = Some((path, task));
+                }
+            }
+            _ => self._expand_timer = None,
+        }
+        if self.drop_target != target {
+            self.drop_target = target;
+            cx.notify();
+        }
+    }
+
+    /// The drag was released over the list: after a Move / Cancel prompt, move the entry into
+    /// the highlighted folder.
+    fn on_drop_entry(&mut self, entry: &DraggedEntry, window: &mut Window, cx: &mut Context<Self>) {
+        self._expand_timer = None;
+        let Some(into) = self.drop_target.take() else { return };
+        cx.notify();
+        if !can_move(&entry.path, &into) {
+            return;
+        }
+        let folder = if into.is_empty() { self.root_name.clone() } else { into.rsplit('/').next().unwrap_or(&into).to_string() };
+        let title = format!("Move “{}” into “{folder}”?", entry.name);
+        let answer = window.prompt(gpui::PromptLevel::Info, &title, None, &["Move", "Cancel"], cx);
+        let from = entry.path.clone();
+        cx.spawn(async move |this, cx| {
+            if answer.await == Ok(0) {
+                this.update(cx, |_, cx| cx.emit(ExplorerEvent::Move { from, into })).ok();
+            }
+        })
+        .detach();
+    }
+
+    /// Files from Finder were dropped: copy them into the highlighted folder.
+    fn on_drop_external(&mut self, paths: &gpui::ExternalPaths, cx: &mut Context<Self>) {
+        self._expand_timer = None;
+        let Some(into) = self.drop_target.take() else { return };
+        cx.notify();
+        if !paths.paths().is_empty() {
+            cx.emit(ExplorerEvent::CopyIn { paths: paths.paths().to_vec(), into });
+        }
+    }
+
+    /// Whether a row is in the folder a drag would drop into (it's highlighted).
+    fn in_drop_zone(&self, row: &Row, cx: &gpui::App) -> bool {
+        let Some(target) = self.drop_target.as_deref() else { return false };
+        cx.has_active_drag()
+            && match row {
+                Row::Root => target.is_empty(),
+                Row::Folder { path, .. } | Row::File { path, .. } => crate::file_ops::is_within(path, target),
+                Row::Input { .. } => false,
+            }
+    }
+
     // MARK: Rendering
 
     fn render_row(&self, index: usize, focused: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let row = &self.rows[index];
+        if let Row::Input { depth, rename: _ } = row {
+            let left = 4. + (*depth + 1) as f32 * INDENT;
+            let Some(input) = &self.input else { return div().into_any_element() };
+            let glyph = if input.is_dir { icons::for_folder(false) } else { icons::for_file(&input.target) };
+            let field = input.input.clone();
+            return div()
+                .id(("explorer-input", index))
+                .relative()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .h(px(ROW_HEIGHT))
+                .w_full()
+                .pl(px(left))
+                .pr_3()
+                // Enter / Esc reach the name row before the tree's own bindings; letters type.
+                .key_context("ExplorerInput")
+                .on_action(cx.listener(Self::on_confirm_name))
+                .on_action(cx.listener(Self::on_cancel_name))
+                .on_mouse_down(MouseButton::Right, cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.cancel_name(false, window, cx);
+                }))
+                // A click anywhere else cancels, leaving focus where the click put it.
+                .on_mouse_down_out(cx.listener(|this, _, window, cx| this.cancel_name(false, window, cx)))
+                .child(icon(glyph, 16.).text_color(theme.description))
+                .child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .h(px(20.))
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(theme.focus_border)
+                        .bg(theme.input_bg)
+                        .px_1()
+                        .child(field),
+                )
+                .into_any_element();
+        }
         let is_selected = self.selected == Some(index);
         let depth = row.depth().map_or(0, |d| d + 1);
         let left = 4. + depth as f32 * INDENT;
+        // A cut row waits for its Paste, dimmed like VS Code's.
+        let cut = self.clipboard.as_ref().is_some_and(|clipboard| clipboard.cut && row.path() == clipboard.path);
+        let row_path = row.path().to_string();
+        let click_path = row_path.clone();
+        let root = matches!(row, Row::Root);
+        let in_drop_zone = self.in_drop_zone(row, cx);
+        let dragged = match row {
+            Row::Folder { path, name, .. } => Some(DraggedEntry { path: path.clone(), name: name.clone(), is_dir: true }),
+            Row::File { path, name, .. } => Some(DraggedEntry { path: path.clone(), name: name.clone(), is_dir: false }),
+            Row::Root | Row::Input { .. } => None,
+        };
 
         let base = div()
             .id(("explorer-row", index))
@@ -407,6 +1119,15 @@ impl Explorer {
             .when(is_selected && focused, |d| d.bg(theme.list_active_bg).border_1().border_color(theme.list_focus_outline))
             .when(is_selected && !focused, |d| d.bg(theme.list_inactive_bg))
             .when(!is_selected, |d| d.hover(|s| s.bg(theme.list_hover_bg)))
+            .when(cut, |d| d.opacity(0.55))
+            .when(in_drop_zone, |d| d.bg(theme.list_drop_bg))
+            // Rows drag to move (spec 7.2); a plain click still clicks.
+            .when_some(dragged, |d, entry| {
+                d.on_drag(entry, |entry, _, _, cx| {
+                    let glyph = if entry.is_dir { icons::for_folder(false) } else { icons::for_file(&entry.path) };
+                    cx.new(|_| DragPreview { name: entry.name.clone(), glyph })
+                })
+            })
             // Indent guides, one per level above this row.
             .children((1..depth).map(|level| {
                 // VS Code's guides are a mid grey, visible on both themes.
@@ -418,12 +1139,23 @@ impl Explorer {
                     .w(px(1.))
                     .bg(gpui::Hsla::from(theme.description).opacity(0.35))
             }))
+            .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                this.on_row_right_click(&row_path, root, event, window, cx);
+            }))
             .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                 window.focus(&this.focus, cx);
+                // Closing a name row shifts the rows below it, so find the clicked row again.
+                this.cancel_name(false, window, cx);
+                let index = if root {
+                    Some(0)
+                } else {
+                    this.rows.iter().position(|row| !row.is_input() && row.path() == click_path)
+                };
+                let Some(index) = index else { return };
                 this.select(index, cx);
                 match this.rows.get(index) {
                     Some(Row::File { path, .. }) if event.click_count() == 2 => cx.emit(ExplorerEvent::Open(path.clone())),
-                    Some(Row::File { .. }) => {}
+                    Some(Row::File { .. }) | Some(Row::Input { .. }) => {}
                     Some(_) => this.toggle(index, cx),
                     None => {}
                 }
@@ -464,6 +1196,7 @@ impl Explorer {
                     })
                     .into_any_element()
             }
+            Row::Input { .. } => div().into_any_element(),
         }
     }
 
@@ -493,12 +1226,23 @@ impl Render for Explorer {
             )
             .track_scroll(&self.scroll)
             .flex_1()
+            .on_drag_move(cx.listener(|this, event: &gpui::DragMoveEvent<DraggedEntry>, _, cx| this.on_drag_hover(event, cx)))
+            .on_drop(cx.listener(|this, entry: &DraggedEntry, window, cx| this.on_drop_entry(entry, window, cx)))
+            .on_drag_move(cx.listener(|this, event: &gpui::DragMoveEvent<gpui::ExternalPaths>, _, cx| this.on_external_hover(event, cx)))
+            .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, _, cx| this.on_drop_external(paths, cx)))
             .into_any_element(),
         };
         // `size_full`: this view is cached, so it's laid out as its own root.
+        let context_menu = self.context_menu.as_ref().map(|(menu, at, _)| {
+            gpui::deferred(gpui::anchored().position(*at).snap_to_window_with_margin(px(8.)).child(menu.clone())).with_priority(2).into_any_element()
+        });
         div()
             .id("explorer")
-            .key_context(if vim { "Explorer vim" } else { "Explorer" })
+            .key_context(match (self.input.is_some(), vim) {
+                (true, _) => "ExplorerEditing",
+                (false, true) => "Explorer vim",
+                (false, false) => "Explorer",
+            })
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::select_next))
             .on_action(cx.listener(Self::select_previous))
@@ -508,18 +1252,31 @@ impl Render for Explorer {
             .on_action(cx.listener(Self::expand))
             .on_action(cx.listener(Self::toggle_selected))
             .on_action(cx.listener(Self::open_selected))
+            .on_action(cx.listener(Self::on_new_file))
+            .on_action(cx.listener(Self::on_new_folder))
+            .on_action(cx.listener(Self::on_open_to_side))
+            .on_action(cx.listener(Self::on_reveal))
+            .on_action(cx.listener(Self::on_cut))
+            .on_action(cx.listener(Self::on_copy))
+            .on_action(cx.listener(Self::on_paste))
+            .on_action(cx.listener(Self::on_copy_path))
+            .on_action(cx.listener(Self::on_copy_relative_path))
+            .on_action(cx.listener(Self::on_rename))
+            .on_action(cx.listener(Self::on_delete))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_empty_right_click))
             .flex()
             .flex_col()
             .size_full()
             .min_h_0()
             .child(body)
+            .children(context_menu)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{TestAppContext};
+    use gpui::{Entity, TestAppContext};
 
     fn entry(path: &str, ignored: bool, is_dir: bool) -> FileEntry {
         FileEntry { path: path.into(), ignored, is_dir }
@@ -538,6 +1295,7 @@ mod tests {
                 Row::File { name, depth, ignored, .. } => {
                     format!("{}{name}{}", "  ".repeat(*depth), if *ignored { " (ignored)" } else { "" })
                 }
+                Row::Input { depth, rename } => format!("{}<input{}>", "  ".repeat(*depth), if *rename { " rename" } else { "" }),
             })
             .collect()
     }
@@ -599,5 +1357,293 @@ mod tests {
             assert_eq!(e.folder_statuses.get("src/ui"), Some(&FileStatus::Untracked));
             assert_eq!(e.statuses.get("src/a.rs"), Some(&FileStatus::Modified));
         });
+    }
+
+    fn two_file_tree(cx: &mut TestAppContext) -> Entity<Explorer> {
+        cx.update(|cx| cx.set_global(Theme::dark_2026()));
+        let explorer = cx.new(|cx| Explorer::new(Repository::new(std::env::temp_dir()), cx));
+        explorer.update(cx, |e, cx| {
+            e.set_files(Ok(vec![entry("src/lib.rs", false, false), entry("src/main.rs", false, false)]), cx);
+            e.set_expanded("src".into(), true, cx);
+        });
+        explorer
+    }
+
+    fn select_path(explorer: &mut Explorer, path: &str) {
+        explorer.selected = explorer.rows.iter().position(|row| row.path() == path);
+    }
+
+    fn name_input(cx: &mut Context<Explorer>, kind: NameKind, parent: &str, target: &str, depth: usize) -> NameInput {
+        let input = cx.new(|cx| TextInput::new("name", cx));
+        NameInput { kind, parent: parent.into(), target: target.into(), is_dir: kind == NameKind::Folder, depth, input }
+    }
+
+    #[gpui::test]
+    fn the_name_row_sits_under_the_target_folder_or_replaces_the_renamed_row(cx: &mut TestAppContext) {
+        let explorer = two_file_tree(cx);
+        explorer.update(cx, |e, cx| {
+            assert_eq!(rows(e), ["# root", "src/", "  lib.rs", "  main.rs"]);
+
+            // New File in the selected folder: first child, VS Code style.
+            select_path(e, "src");
+            e.input = Some(name_input(cx, NameKind::File, "src", "", 1));
+            e.rebuild();
+            assert_eq!(rows(e), ["# root", "src/", "  <input>", "  lib.rs", "  main.rs"]);
+
+            // Rename replaces the row it renames.
+            e.input = None;
+            select_path(e, "src/main.rs");
+            e.input = Some(name_input(cx, NameKind::Rename, "", "src/main.rs", 1));
+            e.rebuild();
+            assert_eq!(rows(e), ["# root", "src/", "  lib.rs", "  <input rename>"]);
+        });
+    }
+
+    #[gpui::test]
+    fn new_files_and_paste_use_the_selected_folder_or_the_file_s_parent(cx: &mut TestAppContext) {
+        let explorer = two_file_tree(cx);
+        explorer.update(cx, |e, _| {
+            select_path(e, "");
+            assert_eq!(e.target_folder(), "", "the root row");
+            select_path(e, "src");
+            assert_eq!(e.target_folder(), "src", "a folder uses itself");
+            select_path(e, "src/main.rs");
+            assert_eq!(e.target_folder(), "src", "a file uses its folder");
+        });
+    }
+
+    #[gpui::test]
+    fn the_context_menu_disables_what_the_target_can_t(cx: &mut TestAppContext) {
+        let explorer = two_file_tree(cx);
+        explorer.update(cx, |e, cx| {
+            let disabled = |entries: &[MenuEntry], label: &str| {
+                entries
+                    .iter()
+                    .find_map(|entry| match entry {
+                        Some((name, _, disabled)) if *name == label => Some(*disabled),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("no {label} item"))
+            };
+
+            select_path(e, "src/main.rs");
+            let (file_entries, _) = e.context_menu_entries().unwrap();
+            assert!(!disabled(&file_entries, "Open to Side"));
+            assert!(!disabled(&file_entries, "Cut"));
+            assert!(disabled(&file_entries, "Paste"), "nothing copied yet");
+
+            select_path(e, "src");
+            let (folder_entries, _) = e.context_menu_entries().unwrap();
+            assert!(disabled(&folder_entries, "Open to Side"), "a folder can't open in a tab");
+            assert!(!disabled(&folder_entries, "Cut"));
+
+            select_path(e, "");
+            let (root_entries, _) = e.context_menu_entries().unwrap();
+            assert!(disabled(&root_entries, "Cut"), "the root can't be cut");
+            assert!(disabled(&root_entries, "Rename"), "the root can't be renamed");
+            assert!(disabled(&root_entries, "Delete"), "the root can't be deleted");
+
+            e.clipboard = Some(FileClipboard { path: "src/lib.rs".into(), cut: false });
+            let (with_clipboard, _) = e.context_menu_entries().unwrap();
+            assert!(!disabled(&with_clipboard, "Paste"));
+
+            e.input = Some(name_input(cx, NameKind::File, "src", "", 1));
+            e.rebuild();
+            assert!(e.context_menu_entries().is_none(), "no menu on the name row");
+        });
+    }
+
+    #[gpui::test]
+    fn pasting_a_cut_entry_spends_the_clipboard(cx: &mut TestAppContext) {
+        let explorer = two_file_tree(cx);
+        explorer.update(cx, |e, cx| {
+            e.clipboard = Some(FileClipboard { path: "src/lib.rs".into(), cut: true });
+            e.note_pasted("src/lib.rs", cx);
+            assert!(e.clipboard.is_none(), "a cut is spent once pasted");
+
+            e.clipboard = Some(FileClipboard { path: "src/lib.rs".into(), cut: false });
+            e.note_pasted("src/lib.rs", cx);
+            assert!(e.clipboard.is_some(), "a copy can be pasted again");
+        });
+    }
+
+    #[gpui::test]
+    fn an_empty_folder_created_this_session_survives_a_refresh(cx: &mut TestAppContext) {
+        let explorer = two_file_tree(cx);
+        explorer.update(cx, |e, cx| {
+            e.note_created("src/empty", true, cx);
+            assert!(rows(e).contains(&"  empty/".to_string()), "created folder shows at once: {:?}", rows(e));
+
+            // A file inside it before git sees either still shows under one folder row.
+            e.note_created("src/empty/a.txt", false, cx);
+            assert_eq!(rows(e).iter().filter(|row| *row == "  empty/").count(), 1, "one folder row: {:?}", rows(e));
+            assert!(rows(e).contains(&"    a.txt".to_string()), "the file shows: {:?}", rows(e));
+
+            // git never lists an empty folder, so the refresh's list doesn't have it either.
+            e.set_files(Ok(vec![entry("src/lib.rs", false, false), entry("src/main.rs", false, false)]), cx);
+            assert!(rows(e).contains(&"  empty/".to_string()), "and stays after a refresh: {:?}", rows(e));
+
+            // Once git lists something inside, its own folder takes over.
+            e.set_files(
+                Ok(vec![
+                    entry("src/empty/a.txt", false, false),
+                    entry("src/lib.rs", false, false),
+                    entry("src/main.rs", false, false),
+                ]),
+                cx,
+            );
+            assert!(e.local_dirs.is_empty(), "the empty-folder stand-in is dropped");
+            assert!(rows(e).contains(&"  empty/".to_string()), "the folder is still there: {:?}", rows(e));
+        });
+    }
+
+    #[test]
+    fn drops_land_in_the_folder_and_never_inside_the_dragged_entry() {
+        let file = Row::File { path: "src/main.rs".into(), name: "main.rs".into(), depth: 1, ignored: false };
+        let folder = Row::Folder { path: "src".into(), name: "src".into(), depth: 0, ignored: false };
+        assert_eq!(drop_folder(&file).as_deref(), Some("src"), "a file's folder");
+        assert_eq!(drop_folder(&folder).as_deref(), Some("src"), "the folder itself");
+        assert_eq!(drop_folder(&Row::Root).as_deref(), Some(""), "the root");
+        assert_eq!(drop_folder(&Row::Input { depth: 0, rename: false }), None);
+
+        assert!(can_move("src/main.rs", "docs"));
+        assert!(can_move("src/main.rs", ""), "up to the root");
+        assert!(!can_move("src/main.rs", "src"), "already there");
+        assert!(!can_move("src", "src"), "into itself");
+        assert!(!can_move("src", "src/ui"), "into its own subfolder");
+        assert!(can_move("src", "srcs"), "a folder that only starts with the same letters");
+    }
+
+    /// A real mouse drag: press on a file row, drag onto a folder row (it and its rows light up),
+    /// release to move (spec 7.2).
+    #[gpui::test]
+    fn dragging_a_row_onto_a_folder_moves_it(cx: &mut TestAppContext) {
+        use gpui::{Modifiers, point};
+        cx.update(|cx| {
+            cx.set_global(Theme::dark_2026());
+            cx.set_global(crate::settings::Settings::defaults());
+        });
+        let (explorer, vcx) = cx.add_window_view(|_, cx| Explorer::new(Repository::new(std::env::temp_dir()), cx));
+        explorer.update(vcx, |e, cx| {
+            e.set_files(
+                Ok(vec![entry("docs/readme.md", false, false), entry("src/lib.rs", false, false), entry("src/main.rs", false, false)]),
+                cx,
+            );
+            e.set_expanded("src".into(), true, cx);
+            e.set_expanded("docs".into(), true, cx);
+        });
+        assert_eq!(explorer.read_with(vcx, |e, _| rows(e)), ["# root", "docs/", "  readme.md", "src/", "  lib.rs", "  main.rs"]);
+        let moves = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = moves.clone();
+        vcx.update(|_, cx| {
+            cx.subscribe(&explorer, move |_, event: &ExplorerEvent, _| {
+                if let ExplorerEvent::Move { from, into } = event {
+                    seen.borrow_mut().push((from.clone(), into.clone()));
+                }
+            })
+            .detach();
+        });
+        vcx.run_until_parked();
+
+        let row_y = |index: usize| px(index as f32 * ROW_HEIGHT + ROW_HEIGHT / 2.);
+        let main_rs = point(px(80.), row_y(5));
+        vcx.simulate_mouse_down(main_rs, MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_move(point(px(90.), row_y(5) - px(10.)), MouseButton::Left, Modifiers::none());
+        // Over readme.md: the drop goes to its folder, docs.
+        vcx.simulate_mouse_move(point(px(80.), row_y(2)), MouseButton::Left, Modifiers::none());
+        explorer.read_with(vcx, |e, cx| {
+            assert_eq!(e.drop_target.as_deref(), Some("docs"));
+            assert!(e.in_drop_zone(&e.rows[1], cx) && e.in_drop_zone(&e.rows[2], cx), "docs and its rows light up");
+            assert!(!e.in_drop_zone(&e.rows[3], cx), "src doesn't");
+        });
+        // Over its own folder: nowhere to go.
+        vcx.simulate_mouse_move(point(px(80.), row_y(4)), MouseButton::Left, Modifiers::none());
+        assert_eq!(explorer.read_with(vcx, |e, _| e.drop_target.clone()), None, "already in src");
+
+        // The drop asks first: Cancel leaves everything where it was…
+        vcx.simulate_mouse_move(point(px(80.), row_y(1)), MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_up(point(px(80.), row_y(1)), MouseButton::Left, Modifiers::none());
+        assert_eq!(explorer.read_with(vcx, |e, _| e.drop_target.clone()), None, "the highlight is gone");
+        assert!(vcx.has_pending_prompt(), "Move / Cancel");
+        vcx.simulate_prompt_answer("Cancel");
+        vcx.run_until_parked();
+        assert!(moves.borrow().is_empty(), "cancelled");
+
+        // …and Move moves.
+        vcx.simulate_mouse_down(main_rs, MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_move(point(px(90.), row_y(5) - px(10.)), MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_move(point(px(80.), row_y(1)), MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_up(point(px(80.), row_y(1)), MouseButton::Left, Modifiers::none());
+        vcx.simulate_prompt_answer("Move");
+        vcx.run_until_parked();
+        assert_eq!(*moves.borrow(), [("src/main.rs".to_string(), "docs".to_string())]);
+    }
+
+    /// Files dragged in from Finder are copied into the folder they're dropped on (spec 7.2).
+    #[gpui::test]
+    fn dropping_files_from_finder_copies_them_in(cx: &mut TestAppContext) {
+        use gpui::{ExternalPaths, FileDropEvent, point};
+        cx.update(|cx| {
+            cx.set_global(Theme::dark_2026());
+            cx.set_global(crate::settings::Settings::defaults());
+        });
+        let (explorer, vcx) = cx.add_window_view(|_, cx| Explorer::new(Repository::new(std::env::temp_dir()), cx));
+        explorer.update(vcx, |e, cx| {
+            e.set_files(Ok(vec![entry("docs/readme.md", false, false), entry("main.rs", false, false)]), cx);
+            e.set_expanded("docs".into(), true, cx);
+        });
+        assert_eq!(explorer.read_with(vcx, |e, _| rows(e)), ["# root", "docs/", "  readme.md", "main.rs"]);
+        let copies = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = copies.clone();
+        vcx.update(|_, cx| {
+            cx.subscribe(&explorer, move |_, event: &ExplorerEvent, _| {
+                if let ExplorerEvent::CopyIn { paths, into } = event {
+                    seen.borrow_mut().push((paths.clone(), into.clone()));
+                }
+            })
+            .detach();
+        });
+        vcx.run_until_parked();
+
+        let row_y = |index: usize| px(index as f32 * ROW_HEIGHT + ROW_HEIGHT / 2.);
+        let photo = std::path::PathBuf::from("/Users/someone/Desktop/photo.png");
+        vcx.simulate_event(FileDropEvent::Entered {
+            position: point(px(80.), row_y(3)),
+            paths: ExternalPaths(vec![photo.clone()].into()),
+        });
+        // Over readme.md: into docs, which lights up.
+        vcx.simulate_event(FileDropEvent::Pending { position: point(px(80.), row_y(2)) });
+        explorer.read_with(vcx, |e, cx| {
+            assert_eq!(e.drop_target.as_deref(), Some("docs"));
+            assert!(e.in_drop_zone(&e.rows[1], cx));
+        });
+        vcx.simulate_event(FileDropEvent::Submit { position: point(px(80.), row_y(2)) });
+        assert_eq!(*copies.borrow(), [(vec![photo], "docs".to_string())], "no prompt for a copy");
+        assert_eq!(explorer.read_with(vcx, |e, _| e.drop_target.clone()), None);
+    }
+
+    #[gpui::test]
+    fn resting_a_drag_on_a_closed_folder_opens_it(cx: &mut TestAppContext) {
+        use gpui::{Modifiers, point};
+        cx.update(|cx| {
+            cx.set_global(Theme::dark_2026());
+            cx.set_global(crate::settings::Settings::defaults());
+        });
+        let (explorer, vcx) = cx.add_window_view(|_, cx| Explorer::new(Repository::new(std::env::temp_dir()), cx));
+        explorer.update(vcx, |e, cx| {
+            e.set_files(Ok(vec![entry("docs/readme.md", false, false), entry("main.rs", false, false)]), cx);
+        });
+        assert_eq!(explorer.read_with(vcx, |e, _| rows(e)), ["# root", "docs/", "main.rs"]);
+        vcx.run_until_parked();
+
+        let row_y = |index: usize| px(index as f32 * ROW_HEIGHT + ROW_HEIGHT / 2.);
+        vcx.simulate_mouse_down(point(px(80.), row_y(2)), MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_move(point(px(90.), row_y(2) - px(10.)), MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_move(point(px(80.), row_y(1)), MouseButton::Left, Modifiers::none());
+        assert!(!explorer.read_with(vcx, |e, _| e.expanded.contains("docs")), "not straight away");
+        vcx.executor().advance_clock(std::time::Duration::from_millis(700));
+        vcx.run_until_parked();
+        assert!(explorer.read_with(vcx, |e, _| e.expanded.contains("docs")), "opened after a moment");
+        vcx.simulate_mouse_up(point(px(80.), row_y(1)), MouseButton::Left, Modifiers::none());
     }
 }

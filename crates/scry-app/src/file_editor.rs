@@ -14,6 +14,7 @@ use crate::actions::{CancelRename, ConfirmRename, CopyLocation, FocusOtherPane, 
 use crate::completion::CompletionMenu;
 use crate::text_input::TextInput;
 use crate::lsp::LspManager;
+use crate::native_menu::MenuEntry;
 use crate::diff_view::decode;
 use crate::settings::Settings;
 use crate::theme::Theme;
@@ -45,30 +46,6 @@ pub enum Preview {
     Off,
     Side,
     Only,
-}
-
-/// A context menu row: label, action, disabled; `None` is a separator.
-type MenuEntry = Option<(&'static str, Box<dyn gpui::Action>, bool)>;
-
-/// The native menu's items, each with the shortcut bound to its action in the editor's context
-/// (single keystrokes only: a native menu can't show a chord).
-#[cfg(target_os = "macos")]
-fn native_menu_items(entries: Vec<MenuEntry>, focus: &gpui::FocusHandle, window: &Window) -> Vec<crate::native_menu::Item> {
-    use crate::native_menu::Item;
-    entries
-        .into_iter()
-        .map(|entry| match entry {
-            None => Item::Separator,
-            Some((label, action, disabled)) => {
-                let shortcut = window
-                    .bindings_for_action_in(action.as_ref(), focus)
-                    .into_iter()
-                    .find(|b| b.keystrokes().len() == 1)
-                    .map(|b| b.keystrokes()[0].inner().clone());
-                Item::Action { label, action, disabled, shortcut }
-            }
-        })
-        .collect()
 }
 
 /// The first and last line (0-based) a selection covers; one ending at the start of a line (a
@@ -363,6 +340,39 @@ impl FileEditor {
     #[cfg(test)]
     pub fn provider(&self) -> Option<std::rc::Rc<crate::lsp::LspProvider>> {
         self.provider.clone()
+    }
+
+    /// The file was renamed or moved on disk: keep the buffer and follow the new path (and its
+    /// language server document).
+    pub fn renamed(&mut self, root: &Path, path: String, cx: &mut Context<Self>) {
+        if path == self.path {
+            return;
+        }
+        let old_abs = std::mem::replace(&mut self.abs, root.join(&path));
+        if let Some(manager) = self.lsp.as_ref().and_then(|m| m.upgrade()) {
+            manager.update(cx, |manager, _| manager.close(&old_abs));
+        }
+        self.path = path.clone();
+        self.language = scry_core::highlight::language_name(&path);
+        self.provider = None;
+        self.completer = None;
+        // Drop the providers for the old document (they'd answer for the old path, and
+        // `connect_lsp` adds a code action provider rather than replacing it); a new extension
+        // also changes the highlighting.
+        if let Some(state) = self.state.clone() {
+            let language = self.language.unwrap_or("text");
+            state.update(cx, |s, cx| {
+                let lsp = s.lsp_mut();
+                lsp.definition_provider = None;
+                lsp.code_action_providers.clear();
+                lsp.show_document = None;
+                s.set_highlighter(language, cx);
+            });
+        }
+        self.connect_lsp(cx);
+        // The server now has the file's text as last saved; send any unsaved edits too.
+        self.send_text(cx);
+        cx.notify();
     }
 
     /// Opens the document on its server and plugs the providers into the editor.
@@ -1202,7 +1212,7 @@ impl FileEditor {
 
         #[cfg(target_os = "macos")]
         {
-            let items = native_menu_items(entries, &focus, window);
+            let items = crate::native_menu::menu_items(entries, &focus, window);
             crate::native_menu::show(items, focus, self.right_click_at, window, cx);
         }
 
@@ -1787,6 +1797,39 @@ impl FileEditor {
     }
 }
 
+impl FileEditor {
+    /// Outside Insert mode vim keeps the text read-only (spec 10.3), but its interceptor lets ⌘ /
+    /// ⌥ / ⌃ chords through, so the editor's own editing shortcuts (⌘X, ⌘V, ⌘⌫, ⌥⌫, ⌘] …) are
+    /// caught before the editor sees them. Undo / Redo stay: they're fine in Normal mode.
+    fn guard_vim_text(root: gpui::Stateful<gpui::Div>, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        use gpui_kit::component::input::{
+            Backspace, Cut, Delete, DeleteToBeginningOfLine, DeleteToEndOfLine, DeleteToNextWordEnd,
+            DeleteToPreviousWordStart, Indent, IndentInline, Outdent, OutdentInline, Paste,
+        };
+        fn guard<A: gpui::Action>(root: gpui::Stateful<gpui::Div>, cx: &mut Context<FileEditor>) -> gpui::Stateful<gpui::Div> {
+            root.capture_action(cx.listener(|this, _: &A, window, cx| {
+                // Only the text itself: the find bar is an input inside this view too.
+                let in_text = this.state.as_ref().is_some_and(|s| s.read(cx).focus_handle(cx).is_focused(window));
+                if in_text && this.vim.mode != Mode::Insert {
+                    cx.stop_propagation();
+                }
+            }))
+        }
+        let root = guard::<Cut>(root, cx);
+        let root = guard::<Paste>(root, cx);
+        let root = guard::<Backspace>(root, cx);
+        let root = guard::<Delete>(root, cx);
+        let root = guard::<DeleteToBeginningOfLine>(root, cx);
+        let root = guard::<DeleteToEndOfLine>(root, cx);
+        let root = guard::<DeleteToPreviousWordStart>(root, cx);
+        let root = guard::<DeleteToNextWordEnd>(root, cx);
+        let root = guard::<Indent>(root, cx);
+        let root = guard::<Outdent>(root, cx);
+        let root = guard::<IndentInline>(root, cx);
+        guard::<OutdentInline>(root, cx)
+    }
+}
+
 impl Render for FileEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx).clone();
@@ -1800,6 +1843,7 @@ impl Render for FileEditor {
             .min_h_0()
             .bg(theme.editor)
             .track_focus(&self.focus_handle)
+            .when(cx.global::<Settings>().config.vim_mode, |root| Self::guard_vim_text(root, cx))
             .on_action(cx.listener(Self::on_rename_symbol))
             .on_action(cx.listener(Self::on_trigger_suggest))
             .on_action(cx.listener(Self::on_copy_location))
@@ -1963,12 +2007,23 @@ mod tests {
             assert_eq!(language(&text).as_ref(), "text");
             assert!(!rust.read(cx).is_dirty(), "loading isn't an edit");
         });
+        // A rename that changes the extension changes the highlighting (spec 7.2).
+        std::fs::rename(dir.join("notes.txt"), dir.join("notes.rs")).unwrap();
+        vcx.update(|_, cx| text.update(cx, |e, cx| e.renamed(&dir, "notes.rs".into(), cx)));
+        vcx.update(|_, cx| {
+            let editor = text.read(cx);
+            assert_eq!(editor.path, "notes.rs");
+            assert_eq!(editor.state.as_ref().unwrap().read(cx).language_name().as_ref(), "rust");
+        });
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Opens `text` in a file tab with vim mode on, focuses it, and returns the tab and window.
     fn vim_editor(cx: &mut gpui::TestAppContext, text: &str) -> (Entity<FileEditor>, gpui::VisualTestContext) {
-        let dir = std::env::temp_dir().join(format!("scry-vim-{}-{}", std::process::id(), text.len()));
+        // A folder per call: tests run in parallel, and texts of the same length used to share one.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("scry-vim-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.rs"), text).unwrap();
         cx.update(|cx| {
@@ -2008,7 +2063,7 @@ mod tests {
         let (editor, mut vcx) = vim_editor(cx, "fn main() {}");
         let summary = vcx.update(|window, cx| {
             let (entries, focus) = editor.read(cx).context_menu_entries(cx).unwrap();
-            native_menu_items(entries, &focus, window)
+            crate::native_menu::menu_items(entries, &focus, window)
                 .into_iter()
                 .map(|item| match item {
                     Item::Separator => "---".to_string(),
@@ -2062,6 +2117,22 @@ mod tests {
         vcx.simulate_keystrokes("escape ctrl-d");
         assert_eq!(shown.get(), 2);
         let _ = editor;
+    }
+
+    /// Outside Insert mode the editor's own editing shortcuts don't change the text (spec 10.3);
+    /// in Insert mode they work, and Undo works in Normal mode.
+    #[gpui::test]
+    fn editing_shortcuts_respect_vim_modes(cx: &mut gpui::TestAppContext) {
+        let (editor, mut vcx) = vim_editor(cx, "one two");
+        vcx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("X".into())));
+        vcx.simulate_keystrokes("w cmd-v cmd-x cmd-backspace alt-backspace cmd-]");
+        assert_eq!(text_of(&editor, &mut vcx), "one two", "Normal mode");
+        vcx.simulate_keystrokes("v e cmd-x");
+        assert_eq!(text_of(&editor, &mut vcx), "one two", "Visual mode");
+        vcx.simulate_keystrokes("escape b i cmd-v");
+        assert_eq!(text_of(&editor, &mut vcx), "one Xtwo", "Insert mode pastes");
+        vcx.simulate_keystrokes("escape cmd-z");
+        assert_eq!(text_of(&editor, &mut vcx), "one two", "Undo still works in Normal mode");
     }
 
     #[gpui::test]

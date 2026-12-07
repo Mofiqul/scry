@@ -12,6 +12,29 @@ pub enum Item {
     Separator,
 }
 
+/// A context menu row: label, action, disabled; `None` is a separator.
+pub type MenuEntry = Option<(&'static str, Box<dyn Action>, bool)>;
+
+/// The native menu's items, each with the shortcut bound to its action in `focus`'s context
+/// (single keystrokes only: a native menu can't show a chord).
+#[cfg(target_os = "macos")]
+pub fn menu_items(entries: Vec<MenuEntry>, focus: &gpui::FocusHandle, window: &gpui::Window) -> Vec<Item> {
+    entries
+        .into_iter()
+        .map(|entry| match entry {
+            None => Item::Separator,
+            Some((label, action, disabled)) => {
+                let shortcut = window
+                    .bindings_for_action_in(action.as_ref(), focus)
+                    .into_iter()
+                    .find(|b| b.keystrokes().len() == 1)
+                    .map(|b| b.keystrokes()[0].inner().clone());
+                Item::Action { label, action, disabled, shortcut }
+            }
+        })
+        .collect()
+}
+
 /// AppKit's key equivalent for a keystroke: the key's character (lowercase; function keys are
 /// AppKit's private-use characters) and the modifiers. `None` for keys a menu can't show.
 pub fn key_equivalent(keystroke: &Keystroke) -> Option<(String, Modifiers)> {

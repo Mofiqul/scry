@@ -1,0 +1,320 @@
+//! The Explorer's file operations (spec 7.2): create, rename, copy, move and reveal, plus the
+//! Trash helper shared with the Source Control discard action.
+//!
+//! Paths are repo-relative, `/`-separated strings (like [`scry_core::FileEntry::path`]); the
+//! helpers reject names that would leave the repository.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// `parent/name`, with the root as the empty parent.
+pub fn join(parent: &str, name: &str) -> String {
+    if parent.is_empty() { name.to_string() } else { format!("{parent}/{name}") }
+}
+
+/// A new entry's name: no separators, nothing that could escape the parent folder.
+fn valid_name(name: &str) -> Result<&str, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        Err("Enter a name".into())
+    } else if name.contains('/') || name.contains('\\') {
+        Err("A name can't contain a path separator".into())
+    } else if name == "." || name == ".." {
+        Err(format!("“{name}” isn't a valid name"))
+    } else {
+        Ok(name)
+    }
+}
+
+fn parent_path(root: &Path, parent: &str) -> PathBuf {
+    if parent.is_empty() { root.to_path_buf() } else { root.join(parent) }
+}
+
+fn exists_error(path: &Path) -> String {
+    format!("{} already exists", path.display())
+}
+
+fn io_error(action: &str, path: &Path, error: std::io::Error) -> String {
+    format!("Couldn't {action} {}: {error}", path.display())
+}
+
+fn parent_of(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(parent, _)| parent)
+}
+
+fn name_of(path: &str) -> &str {
+    path.rsplit_once('/').map_or(path, |(_, name)| name)
+}
+
+/// Creates a new empty file; an existing path is never overwritten. Returns its relative path.
+pub fn create_file(root: &Path, parent: &str, name: &str) -> Result<String, String> {
+    let name = valid_name(name)?;
+    let parent_abs = parent_path(root, parent);
+    std::fs::create_dir_all(&parent_abs).map_err(|e| io_error("create the folder", &parent_abs, e))?;
+    let abs = parent_abs.join(name);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&abs)
+        .map_err(|e| if e.kind() == std::io::ErrorKind::AlreadyExists { exists_error(&abs) } else { io_error("create", &abs, e) })?;
+    Ok(join(parent, name))
+}
+
+/// Creates a new folder. Returns its relative path.
+pub fn create_folder(root: &Path, parent: &str, name: &str) -> Result<String, String> {
+    let name = valid_name(name)?;
+    let parent_abs = parent_path(root, parent);
+    std::fs::create_dir_all(&parent_abs).map_err(|e| io_error("create the folder", &parent_abs, e))?;
+    let abs = parent_abs.join(name);
+    std::fs::create_dir(&abs)
+        .map_err(|e| if e.kind() == std::io::ErrorKind::AlreadyExists { exists_error(&abs) } else { io_error("create", &abs, e) })?;
+    Ok(join(parent, name))
+}
+
+/// Renames an entry inside its folder. Returns its new relative path.
+pub fn rename_path(root: &Path, from: &str, name: &str) -> Result<String, String> {
+    let name = valid_name(name)?;
+    let parent = parent_of(from);
+    let abs = parent_path(root, parent);
+    let source = root.join(from);
+    let dest = abs.join(name);
+    if source == dest {
+        return Ok(from.to_string());
+    }
+    // On a case-insensitive disk, a rename that only changes case still "exists"; allow it when
+    // both paths are the same entry.
+    if dest.exists() && source.canonicalize().ok() != dest.canonicalize().ok() {
+        return Err(exists_error(&dest));
+    }
+    std::fs::rename(&source, &dest).map_err(|e| io_error("rename", &source, e))?;
+    Ok(join(parent, name))
+}
+
+/// Whether `path` is `dir` itself or inside it (on the relative path).
+pub fn is_within(path: &str, dir: &str) -> bool {
+    dir.is_empty() || path == dir || path.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// A destination name that isn't taken yet: `name copy`, `name copy 2`, … (keeping the extension).
+fn free_copy_name(parent: &Path, name: &str) -> String {
+    let (stem, extension) = match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => (stem, Some(ext)),
+        _ => (name, None),
+    };
+    let suffix = |n: u32| if n == 1 { " copy".to_string() } else { format!(" copy {n}") };
+    let candidate = |n: u32| match extension {
+        Some(ext) => format!("{stem}{}.{ext}", suffix(n)),
+        None => format!("{stem}{}", suffix(n)),
+    };
+    let mut n = 1;
+    while parent.join(candidate(n)).exists() {
+        n += 1;
+    }
+    candidate(n)
+}
+
+/// Copies a file or folder. Symlinks are copied as links, not followed: a link to a folder above
+/// would otherwise copy forever, and a link to a file would turn into a copy of its target.
+fn copy_recursively(source: &Path, dest: &Path) -> std::io::Result<()> {
+    let kind = std::fs::symlink_metadata(source)?.file_type();
+    if kind.is_symlink() {
+        copy_symlink(&std::fs::read_link(source)?, source, dest)
+    } else if kind.is_dir() {
+        std::fs::create_dir(dest)?;
+        for entry in std::fs::read_dir(source)? {
+            let entry = entry?;
+            copy_recursively(&entry.path(), &dest.join(entry.file_name()))?;
+        }
+        Ok(())
+    } else {
+        std::fs::copy(source, dest).map(|_| ())
+    }
+}
+
+#[cfg(unix)]
+fn copy_symlink(target: &Path, _source: &Path, dest: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, dest)
+}
+
+#[cfg(windows)]
+fn copy_symlink(target: &Path, source: &Path, dest: &Path) -> std::io::Result<()> {
+    if source.is_dir() {
+        std::os::windows::fs::symlink_dir(target, dest)
+    } else {
+        std::os::windows::fs::symlink_file(target, dest)
+    }
+}
+
+/// Copies `from` into the folder `into` (never into itself), giving it a free “copy” name when
+/// needed. Returns the new relative path.
+pub fn copy_path(root: &Path, from: &str, into: &str) -> Result<String, String> {
+    if is_within(into, from) {
+        return Err("Can't copy a folder into itself".into());
+    }
+    let target = parent_path(root, into);
+    std::fs::create_dir_all(&target).map_err(|e| io_error("create the folder", &target, e))?;
+    let name = free_copy_name(&target, name_of(from));
+    let dest = target.join(&name);
+    let source = root.join(from);
+    copy_recursively(&source, &dest).map_err(|e| io_error("copy", &source, e))?;
+    Ok(join(into, &name))
+}
+
+/// Copies a file or folder from anywhere on disk (a Finder drop) into the folder `into`, giving it
+/// a free “copy” name when the name is taken. Returns the new relative path.
+pub fn copy_external(root: &Path, source: &Path, into: &str) -> Result<String, String> {
+    let target = parent_path(root, into);
+    if target.starts_with(source) {
+        return Err("Can't copy a folder into itself".into());
+    }
+    let name = source.file_name().and_then(|n| n.to_str()).ok_or_else(|| format!("Can't copy {}", source.display()))?;
+    std::fs::create_dir_all(&target).map_err(|e| io_error("create the folder", &target, e))?;
+    let name = if target.join(name).symlink_metadata().is_ok() { free_copy_name(&target, name) } else { name.to_string() };
+    copy_recursively(source, &target.join(&name)).map_err(|e| io_error("copy", source, e))?;
+    Ok(join(into, &name))
+}
+
+/// Moves `from` into the folder `into`. Returns the new relative path.
+pub fn move_path(root: &Path, from: &str, into: &str) -> Result<String, String> {
+    if is_within(into, from) {
+        return Err("Can't move a folder into itself".into());
+    }
+    let name = name_of(from);
+    let dest = parent_path(root, into).join(name);
+    let source = root.join(from);
+    if source == dest {
+        return Ok(from.to_string());
+    }
+    if dest.exists() {
+        return Err(exists_error(&dest));
+    }
+    std::fs::create_dir_all(parent_path(root, into)).map_err(|e| io_error("create the folder", &parent_path(root, into), e))?;
+    std::fs::rename(&source, &dest).map_err(|e| io_error("move", &source, e))?;
+    Ok(join(into, name))
+}
+
+/// Shows `path` in the system's file manager (selecting it where the platform allows).
+pub fn reveal(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut command = Command::new("open");
+        command.arg("-R").arg(path);
+        command
+    };
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        let mut command = Command::new("explorer");
+        command.arg(format!("/select,{}", path.display()));
+        command
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut command = {
+        let mut command = Command::new("xdg-open");
+        command.arg(path.parent().unwrap_or(path));
+        command
+    };
+    command.spawn().map(|_| ()).map_err(|e| format!("Couldn't reveal {}: {e}", path.display()))
+}
+
+/// Moves a file or folder to the Trash (spec 6.6). Uses the system's file manager call rather
+/// than scripting Finder, which would ask for automation permission and can leave `.DS_Store`
+/// files in the repo.
+#[cfg(target_os = "macos")]
+pub fn move_to_trash(path: &Path) -> std::io::Result<()> {
+    use trash::macos::{DeleteMethod, TrashContextExtMacos};
+    let mut context = trash::TrashContext::default();
+    context.set_delete_method(DeleteMethod::NsFileManager);
+    context.delete(path).map_err(|e| std::io::Error::other(e.to_string()))
+}
+
+/// Moves a file or folder to the system's trash / Recycle Bin (spec 6.6).
+#[cfg(not(target_os = "macos"))]
+pub fn move_to_trash(path: &Path) -> std::io::Result<()> {
+    trash::delete(path).map_err(|e| std::io::Error::other(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(prefix: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("scry-file-ops-{prefix}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn creates_files_and_folders_without_overwriting() {
+        let root = temp("create");
+        assert_eq!(create_file(&root, "src", "main.rs").unwrap(), "src/main.rs");
+        assert!(root.join("src/main.rs").is_file());
+        assert!(create_file(&root, "src", "main.rs").unwrap_err().contains("already exists"));
+        assert_eq!(create_folder(&root, "", "empty").unwrap(), "empty");
+        assert!(root.join("empty").is_dir());
+        assert!(create_folder(&root, "", "empty").unwrap_err().contains("already exists"));
+        assert!(create_file(&root, "", "../escape").is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn renames_inside_the_same_folder() {
+        let root = temp("rename");
+        create_file(&root, "", "a.txt").unwrap();
+        create_file(&root, "", "b.txt").unwrap();
+        assert_eq!(rename_path(&root, "a.txt", "c.txt").unwrap(), "c.txt");
+        assert!(root.join("c.txt").is_file());
+        assert!(rename_path(&root, "c.txt", "b.txt").unwrap_err().contains("already exists"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copies_with_a_free_name() {
+        let root = temp("copy");
+        create_file(&root, "", "note.md").unwrap();
+        assert_eq!(copy_path(&root, "note.md", "").unwrap(), "note copy.md");
+        assert_eq!(copy_path(&root, "note.md", "").unwrap(), "note copy 2.md");
+        create_folder(&root, "", "src").unwrap();
+        assert!(copy_path(&root, "src", "src").unwrap_err().contains("itself"));
+
+        // A link back up the tree is copied as a link, not followed forever.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("..", root.join("src/up")).unwrap();
+            assert_eq!(copy_path(&root, "src", "").unwrap(), "src copy");
+            let link = root.join("src copy/up");
+            assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+            assert_eq!(std::fs::read_link(&link).unwrap(), Path::new(".."));
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copies_in_from_outside_the_repository() {
+        let root = temp("external");
+        let outside = temp("external-src");
+        std::fs::write(outside.join("photo.png"), "png").unwrap();
+        std::fs::create_dir_all(outside.join("assets/icons")).unwrap();
+        std::fs::write(outside.join("assets/icons/a.svg"), "svg").unwrap();
+        create_folder(&root, "", "docs").unwrap();
+
+        assert_eq!(copy_external(&root, &outside.join("photo.png"), "docs").unwrap(), "docs/photo.png");
+        assert_eq!(copy_external(&root, &outside.join("photo.png"), "docs").unwrap(), "docs/photo copy.png", "a taken name");
+        assert_eq!(copy_external(&root, &outside.join("assets"), "").unwrap(), "assets");
+        assert!(root.join("assets/icons/a.svg").is_file(), "folders copy whole");
+        assert!(copy_external(&root, &root.join("docs"), "docs").unwrap_err().contains("itself"));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn moves_and_refuses_unknown_destinations() {
+        let root = temp("move");
+        create_folder(&root, "", "a").unwrap();
+        create_folder(&root, "", "b").unwrap();
+        assert_eq!(move_path(&root, "a", "b").unwrap(), "b/a");
+        assert!(root.join("b/a").is_dir());
+        assert!(move_path(&root, "b/a", "b/a").unwrap_err().contains("itself"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

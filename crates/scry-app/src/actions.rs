@@ -67,6 +67,26 @@ actions!(commit_box, [CommitChanges, LeaveCommitBox]);
 // Source control keys in the file list.
 actions!(file_list_scm, [DiscardSelected]);
 
+// Explorer context-menu operations (spec 7.2), plus the inline name row's keys.
+actions!(
+    explorer,
+    [
+        NewFile,
+        NewFolder,
+        OpenToSide,
+        RevealInFinder,
+        CutFile,
+        CopyFile,
+        PasteFile,
+        CopyFilePath,
+        CopyRelativePath,
+        RenameFile,
+        DeleteFile,
+        ConfirmName,
+        CancelName,
+    ]
+);
+
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
@@ -141,6 +161,24 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("space", ToggleGroup, Some("Explorer")),
         KeyBinding::new("enter", OpenSelected, Some("Explorer")),
         KeyBinding::new("o", OpenSelected, Some("Explorer && vim")),
+        // Explorer context-menu operations (spec 7.2). While the inline name row is open the tree
+        // uses the "ExplorerEditing" context instead, so these letters reach the text field.
+        KeyBinding::new("a", NewFile, Some("Explorer")),
+        KeyBinding::new("shift-a", NewFolder, Some("Explorer")),
+        KeyBinding::new("v", OpenToSide, Some("Explorer")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("alt-cmd-r", RevealInFinder, Some("Explorer")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("alt-ctrl-v", RevealInFinder, Some("Explorer")),
+        KeyBinding::new("x", CutFile, Some("Explorer")),
+        KeyBinding::new("y", CopyFile, Some("Explorer")),
+        KeyBinding::new("cmd-v", PasteFile, Some("Explorer")),
+        KeyBinding::new("alt-cmd-c", CopyFilePath, Some("Explorer")),
+        KeyBinding::new("alt-shift-cmd-r", CopyRelativePath, Some("Explorer")),
+        KeyBinding::new("r", RenameFile, Some("Explorer")),
+        KeyBinding::new("cmd-backspace", DeleteFile, Some("Explorer")),
+        KeyBinding::new("enter", ConfirmName, Some("ExplorerInput")),
+        KeyBinding::new("escape", CancelName, Some("ExplorerInput")),
         KeyBinding::new("down", SelectNext, Some("FileList")),
         KeyBinding::new("j", SelectNext, Some("FileList && vim")),
         KeyBinding::new("up", SelectPrevious, Some("FileList")),

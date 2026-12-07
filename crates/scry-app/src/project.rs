@@ -212,7 +212,7 @@ impl Project {
             }
             FileListEvent::Stage(changes) => this.run_git_action(changes.clone(), |repo, changes| repo.stage(changes), cx),
             FileListEvent::Unstage(changes) => this.run_git_action(changes.clone(), |repo, changes| repo.unstage(changes), cx),
-            FileListEvent::Discard(changes) => this.run_git_action(changes.clone(), |repo, changes| repo.discard(changes, move_to_trash), cx),
+            FileListEvent::Discard(changes) => this.run_git_action(changes.clone(), |repo, changes| repo.discard(changes, crate::file_ops::move_to_trash), cx),
             FileListEvent::Commit { message, stage_all, mode } => this.commit(message.clone(), *stage_all, *mode, cx),
             FileListEvent::Notice(text) => this.show_message(text.clone(), false, cx),
             FileListEvent::GenerateMessage => this.generate_commit_message(cx),
@@ -235,6 +235,108 @@ impl Project {
         cx.subscribe_in(&project.explorer, window, |this, _, event, window, cx| match event {
             ExplorerEvent::Selected(path) => this.open_file_tab(path.clone(), true, None, false, window, cx),
             ExplorerEvent::Open(path) => this.open_file_tab(path.clone(), false, None, true, window, cx),
+            // A kept tab for now; a real side group comes with split editors (spec 9.8).
+            ExplorerEvent::OpenToSide(path) => this.open_file_tab(path.clone(), false, None, true, window, cx),
+            ExplorerEvent::Reveal(path) => {
+                let root = this.repository.root();
+                let target = if path.is_empty() { root.to_path_buf() } else { root.join(path) };
+                if let Err(error) = crate::file_ops::reveal(&target) {
+                    this.show_message(error, true, cx);
+                }
+            }
+            ExplorerEvent::Create { parent, name, folder } => {
+                let (parent, name, folder) = (parent.clone(), name.clone(), *folder);
+                let root = this.repository.root().to_path_buf();
+                let handle = this.window;
+                let task = cx.background_executor().spawn(async move {
+                    if folder {
+                        crate::file_ops::create_folder(&root, &parent, &name)
+                    } else {
+                        crate::file_ops::create_file(&root, &parent, &name)
+                    }
+                });
+                cx.spawn(async move |this, cx| {
+                    let result = task.await;
+                    cx.update_window(handle, |_, window, cx| {
+                        this.update(cx, |this, cx| match result {
+                            Ok(path) => {
+                                this.explorer.update(cx, |explorer, cx| explorer.note_created(&path, folder, cx));
+                                this.refresh(cx);
+                                if folder {
+                                    this.explorer.update(cx, |explorer, cx| explorer.reveal(&path, cx));
+                                } else {
+                                    this.open_file_tab(path.clone(), false, None, true, window, cx);
+                                }
+                                this.show_message(format!("Created {path}"), false, cx);
+                            }
+                            Err(error) => this.show_message(error, true, cx),
+                        })
+                        .ok();
+                    })
+                    .ok();
+                })
+                .detach();
+            }
+            ExplorerEvent::Rename { path, name } => {
+                let (path, name) = (path.clone(), name.clone());
+                let root = this.repository.root().to_path_buf();
+                let (task_path, task_name) = (path.clone(), name.clone());
+                let task = cx.background_executor().spawn(async move { crate::file_ops::rename_path(&root, &task_path, &task_name) });
+                cx.spawn(async move |this, cx| {
+                    let result = task.await;
+                    this.update(cx, |this, cx| match result {
+                        Ok(to) => {
+                            this.apply_move(&path, &to, cx);
+                            this.show_message(format!("Renamed to {to}"), false, cx);
+                        }
+                        Err(error) => this.show_message(error, true, cx),
+                    })
+                    .ok();
+                })
+                .detach();
+            }
+            ExplorerEvent::Delete(path) => {
+                let path = path.clone();
+                let root = this.repository.root().to_path_buf();
+                let target = root.join(&path);
+                let task = cx.background_executor().spawn(async move { crate::file_ops::move_to_trash(&target) });
+                cx.spawn(async move |this, cx| {
+                    let result = task.await;
+                    this.update(cx, |this, cx| match result {
+                        Ok(()) => {
+                            this.explorer.update(cx, |explorer, cx| explorer.note_deleted(&path, cx));
+                            this.refresh(cx);
+                            this.show_message(format!("Moved {path} to the Trash"), false, cx);
+                        }
+                        Err(error) => this.show_message(format!("Couldn't delete {path}: {error}"), true, cx),
+                    })
+                    .ok();
+                })
+                .detach();
+            }
+            ExplorerEvent::Move { from, into } => this.move_entry(from.clone(), into.clone(), cx),
+            ExplorerEvent::CopyIn { paths, into } => this.copy_in(paths.clone(), into.clone(), cx),
+            ExplorerEvent::Paste { from, into, cut: true } => this.move_entry(from.clone(), into.clone(), cx),
+            ExplorerEvent::Paste { from, into, cut: false } => {
+                let (from, into) = (from.clone(), into.clone());
+                let root = this.repository.root().to_path_buf();
+                let task = cx.background_executor().spawn(async move { crate::file_ops::copy_path(&root, &from, &into) });
+                cx.spawn(async move |this, cx| {
+                    let result = task.await;
+                    this.update(cx, |this, cx| match result {
+                        Ok(path) => {
+                            let is_dir = this.repository.root().join(&path).is_dir();
+                            this.explorer.update(cx, |explorer, cx| explorer.note_created(&path, is_dir, cx));
+                            this.refresh(cx);
+                            this.explorer.update(cx, |explorer, cx| explorer.reveal(&path, cx));
+                            this.show_message(format!("Copied to {path}"), false, cx);
+                        }
+                        Err(error) => this.show_message(error, true, cx),
+                    })
+                    .ok();
+                })
+                .detach();
+            }
         })
         .detach();
         cx.subscribe_in(&project.diff_view, window, |this, _, event, window, cx| match event {
@@ -453,6 +555,110 @@ impl Project {
 
     fn tab_of(&self, editor: &Entity<FileEditor>) -> Option<usize> {
         self.editor_tabs.tabs.iter().position(|t| matches!(&t.item, EditorItem::File(e) if e == editor))
+    }
+
+    /// Moves a file or folder into the folder `into` (a cut's Paste, or a drag and drop in the
+    /// Explorer, spec 7.2), then follows it everywhere.
+    fn move_entry(&mut self, from: String, into: String, cx: &mut Context<Self>) {
+        let root = self.repository.root().to_path_buf();
+        let task_from = from.clone();
+        let task = cx.background_executor().spawn(async move { crate::file_ops::move_path(&root, &task_from, &into) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| match result {
+                Ok(path) => {
+                    this.apply_move(&from, &path, cx);
+                    // A cut is spent once it's pasted.
+                    this.explorer.update(cx, |explorer, cx| explorer.note_pasted(&path, cx));
+                    this.show_message(format!("Moved to {path}"), false, cx);
+                }
+                Err(error) => this.show_message(error, true, cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Copies files and folders dropped from Finder into the folder `into` (spec 7.2) and shows
+    /// them in the Explorer; every item is tried, and the first failure is reported.
+    fn copy_in(&mut self, paths: Vec<std::path::PathBuf>, into: String, cx: &mut Context<Self>) {
+        let root = self.repository.root().to_path_buf();
+        let task = cx.background_executor().spawn(async move {
+            paths
+                .iter()
+                .map(|source| crate::file_ops::copy_external(&root, source, &into).map(|path| (path, source.is_dir())))
+                .collect::<Vec<_>>()
+        });
+        cx.spawn(async move |this, cx| {
+            let results = task.await;
+            this.update(cx, |this, cx| {
+                let copied: Vec<(String, bool)> = results.iter().filter_map(|r| r.as_ref().ok().cloned()).collect();
+                for (path, is_dir) in &copied {
+                    this.explorer.update(cx, |explorer, cx| explorer.note_created(path, *is_dir, cx));
+                }
+                if !copied.is_empty() {
+                    this.refresh(cx);
+                }
+                if let Some((last, _)) = copied.last() {
+                    this.explorer.update(cx, |explorer, cx| explorer.reveal(last, cx));
+                }
+                match results.iter().find_map(|r| r.as_ref().err()) {
+                    Some(error) => this.show_message(error.clone(), true, cx),
+                    None if copied.len() == 1 => this.show_message(format!("Copied to {}", copied[0].0), false, cx),
+                    None => this.show_message(format!("Copied {} items", copied.len()), false, cx),
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// A file or folder was renamed or moved on disk: follow it in the open tabs, the diff
+    /// selection, the recent files and the Explorer (commit diffs stay pinned to their commit).
+    fn apply_move(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
+        if from == to {
+            return;
+        }
+        let moved = |path: &str| -> Option<String> {
+            if path == from {
+                Some(to.to_string())
+            } else {
+                path.strip_prefix(from).filter(|rest| rest.starts_with('/')).map(|rest| format!("{to}{rest}"))
+            }
+        };
+        for path in &mut self.recent_files {
+            if let Some(new) = moved(path) {
+                *path = new;
+            }
+        }
+        if let Some(change) = &mut self.selected
+            && let Some(path) = moved(&change.path)
+        {
+            change.path = path;
+        }
+        let root = self.repository.root().to_path_buf();
+        for tab in &mut self.editor_tabs.tabs {
+            match &mut tab.item {
+                EditorItem::File(editor) => {
+                    let path = editor.read(cx).path.clone();
+                    if let Some(new) = moved(&path) {
+                        editor.update(cx, |editor, cx| editor.renamed(&root, new.clone(), cx));
+                        tab.key = format!("file:{new}");
+                    }
+                }
+                EditorItem::Diff(change) => {
+                    if let Some(new) = moved(&change.path) {
+                        change.path = new.clone();
+                        tab.key = format!("diff:{:?}:{new}", change.group);
+                    }
+                }
+                EditorItem::Commit { .. } => {}
+            }
+        }
+        self.explorer.update(cx, |explorer, cx| explorer.note_moved(from, to, cx));
+        self.explorer.update(cx, |explorer, cx| explorer.reveal(to, cx));
+        self.refresh(cx);
+        cx.notify();
     }
 
     /// The active tab changed: load a diff tab's change, or reveal a file tab's file.
@@ -1932,17 +2138,6 @@ fn cached<V: Render>(view: Entity<V>) -> impl IntoElement {
     gpui::AnyView::from(view).cached(gpui::StyleRefinement::default().flex().flex_col().flex_1().min_h_0().min_w_0())
 }
 
-
-/// Discarded untracked files go to the Trash (spec 6.6). Uses the system's
-/// file manager call rather than scripting Finder, which would ask for automation permission and
-/// can leave `.DS_Store` files in the repo.
-fn move_to_trash(path: &std::path::Path) -> std::io::Result<()> {
-    use trash::macos::{DeleteMethod, TrashContextExtMacos};
-    let mut context = trash::TrashContext::default();
-    context.set_delete_method(DeleteMethod::NsFileManager);
-    context.delete(path).map_err(|e| std::io::Error::other(e.to_string()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2012,6 +2207,39 @@ mod tests {
             p.apply_tab_state(&restored, window, cx);
         }));
         assert!(!vcx.update(|_, cx| project.read(cx).show_agent), "hidden again after the restart");
+        drop(vcx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn renaming_a_file_follows_its_tab_and_recent_entry(cx: &mut TestAppContext) {
+        let (project, mut vcx, dir) = project(cx, "rename-tab");
+        std::fs::write(dir.join("a.rs"), "fn main() {}\n").unwrap();
+        vcx.update(|window, cx| {
+            project.update(cx, |p, cx| p.open_file_tab("a.rs".into(), false, None, true, window, cx));
+        });
+        assert!(vcx.update(|_, cx| project.read(cx).recent_files.first().is_some_and(|p| p == "a.rs")));
+
+        std::fs::rename(dir.join("a.rs"), dir.join("b.rs")).unwrap();
+        vcx.update(|_, cx| project.update(cx, |p, cx| p.apply_move("a.rs", "b.rs", cx)));
+
+        let (keys, paths, recent) = vcx.update(|_, cx| {
+            let p = project.read(cx);
+            let keys = p.editor_tabs.tabs.iter().map(|tab| tab.key.clone()).collect::<Vec<_>>();
+            let paths = p
+                .editor_tabs
+                .tabs
+                .iter()
+                .filter_map(|tab| match &tab.item {
+                    EditorItem::File(editor) => Some(editor.read(cx).path.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            (keys, paths, p.recent_files.clone())
+        });
+        assert_eq!(keys, ["file:b.rs"], "the tab key follows the file");
+        assert_eq!(paths, ["b.rs"], "the editor follows the file");
+        assert_eq!(recent, ["b.rs"], "Quick Open's recent list follows the file");
         drop(vcx);
         let _ = std::fs::remove_dir_all(&dir);
     }

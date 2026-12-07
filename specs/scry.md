@@ -108,6 +108,9 @@ Extensions will be supported (Article 13, **Planned**). Until then the features 
 are built in, and language servers bundled inside installed VS Code extensions are already used
 (11.1).
 
+Scry will split into a client and a server, so you can detach and reattach later and work on remote
+machines. The design is in [`client-server.md`](client-server.md) (**Planned**).
+
 ### 1.2 Goals
 
 - Look and feel like VS Code: its themes, icons, editor, Explorer and Source Control view

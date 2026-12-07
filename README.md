@@ -363,6 +363,7 @@ GPUI Kit's editor.
 Cargo.toml               workspace, pinned GPUI / GPUI Kit, build profiles
 rust-toolchain.toml      Rust 1.100.1
 specs/scry.md            the specification (the source of truth)
+specs/client-server.md   client / server split: detach, attach, remote (Planned)
 scripts/
   bundle.sh              build/Scry.app (--install copies it to /Applications)
   install-cli.sh         link `scry` onto PATH

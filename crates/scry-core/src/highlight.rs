@@ -1,5 +1,4 @@
-//! Syntax highlighting with tree-sitter (spec: "View inline and side-by-side diffs … with syntax
-//! and word-level highlights"). Whole files are highlighted (so multi-line strings and comments
+//! Syntax highlighting with tree-sitter (spec 2.6). Whole files are highlighted (so multi-line strings and comments
 //! are right), then split into per-line spans matching `FileDiff`'s lines.
 
 use std::ops::Range;

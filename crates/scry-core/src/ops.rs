@@ -1,4 +1,4 @@
-//! Source control actions (spec: Source control actions): stage, unstage, discard and commit,
+//! Source control actions (spec 6.4, 6.6): stage, unstage, discard and commit,
 //! run through the `git` CLI. Paths are passed with `--literal-pathspecs`, so names like `*.rs`
 //! or `:(top)x` mean exactly that file.
 

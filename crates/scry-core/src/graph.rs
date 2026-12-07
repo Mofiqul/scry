@@ -1,4 +1,4 @@
-//! The Source Control Graph (spec: Graph): commit history with ref labels, the lanes to draw it
+//! The Source Control Graph (spec 6.7): commit history with ref labels, the lanes to draw it
 //! with, and a commit's changed files.
 
 use std::path::Path;

@@ -1,13 +1,13 @@
-//! Vim keys for the read-only diff view (spec: Vim mode). UI-free: the view feeds keys in and
+//! Vim keys for the read-only diff view (spec 10.2). UI-free: the view feeds keys in and
 //! applies the returned [`Effect`]s; the text comes from a [`Buffer`] (one side of the diff).
 //!
 //! Normal: counts, `h j k l`, `w b e`, `0 ^ $`, `gg G`, `{ }`, `Ctrl-d/u/f/b`, `/ ? n N * #`,
-//! `v V ⌃v`, `yy`, `]c [c`, `zo zc za zR zM`, `Enter`/`o` (open in editor), `:` commands,
+//! `v V ⌃v`, `yy`, `]c [c`, `zo zc za zR zM`, `Enter`/`o` (open the file in a tab), `:` commands,
 //! `Ctrl-w h/l/w` (switch side), `Tab` (other pane), `Esc` (file list).
 //! Visual (characters, lines or a block): motions extend the selection, `o` swaps ends (`O` the
 //! block's sides), `y` copies, `Esc` leaves.
 //!
-//! With [`Vim::editable`] (file tabs, spec: section 2) it also edits: Insert mode, operators with
+//! With [`Vim::editable`] (file tabs, spec 10.3) it also edits: Insert mode, operators with
 //! motions and text objects, registers, `.` repeat and `:w`-style commands — see `edit.rs`.
 
 use std::collections::HashMap;
@@ -153,7 +153,8 @@ pub enum Effect {
     CloseFolds,
     ToggleFold,
     OpenAllFolds,
-    OpenInEditor,
+    /// Open the file at the cursor line in a file tab (diff view).
+    OpenFile,
     SwitchSide,
     FocusOtherPane,
     FocusFileList,
@@ -480,7 +481,7 @@ impl Vim {
                 Effect::Moved
             }
             Key::Escape => Effect::FocusFileList,
-            Key::Enter | Key::Char('o') => Effect::OpenInEditor,
+            Key::Enter | Key::Char('o') => Effect::OpenFile,
             Key::Tab => Effect::FocusOtherPane,
             Key::Char(c @ ('g' | 'z' | ']' | '[' | 'y' | 'f' | 't' | 'F' | 'T')) => {
                 self.pending = Some(c);
@@ -1276,8 +1277,8 @@ mod tests {
         assert_eq!(keys(&mut v, &b, "zc").last(), Some(&Effect::CloseFolds));
         assert_eq!(keys(&mut v, &b, "zR").last(), Some(&Effect::OpenAllFolds));
         assert_eq!(keys(&mut v, &b, "<c-w>l").last(), Some(&Effect::SwitchSide));
-        assert_eq!(keys(&mut v, &b, "<cr>").last(), Some(&Effect::OpenInEditor));
-        assert_eq!(keys(&mut v, &b, "o").last(), Some(&Effect::OpenInEditor));
+        assert_eq!(keys(&mut v, &b, "<cr>").last(), Some(&Effect::OpenFile));
+        assert_eq!(keys(&mut v, &b, "o").last(), Some(&Effect::OpenFile));
         assert_eq!(keys(&mut v, &b, "<tab>").last(), Some(&Effect::FocusOtherPane));
         assert_eq!(keys(&mut v, &b, "<esc>").last(), Some(&Effect::FocusFileList));
     }

@@ -1,4 +1,4 @@
-//! The completion list (spec: section 2, LSP), drawn like VS Code's suggest widget: a kind icon in
+//! The completion list (spec 11.4), drawn like VS Code's suggest widget: a kind icon in
 //! its symbol color, the label in the code font with the typed letters in the accent color, the
 //! signature dimmed after it, and the module / type right-aligned. Matching and ordering live
 //! here too.

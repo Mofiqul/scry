@@ -1,4 +1,4 @@
-//! The Explorer's file list (spec: section 2, Explorer): every file in the work tree, with
+//! The Explorer's file list (spec 7.1): every file in the work tree, with
 //! gitignored ones marked so the tree can dim them.
 //!
 //! Tracked and untracked files come from `git ls-files`; gitignored paths come from

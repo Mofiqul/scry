@@ -1,4 +1,4 @@
-//! Markdown structure for the preview (spec: section 2, Markdown preview): the document's
+//! Markdown structure for the preview (spec 9.6): the document's
 //! top-level blocks with their source lines, so the preview can follow the editor's scrolling.
 
 use std::ops::Range;

@@ -1,4 +1,4 @@
-//! The AI agent panel's terminal (spec: AI agent panel). A login shell runs in a PTY
+//! The AI agent panel's terminal (spec Article 12). A login shell runs in a PTY
 //! (`portable-pty`) in the repository root; libghostty-vt (`ghostty-vt`) parses its output, keeps
 //! the screen and scrollback, and encodes keys (legacy and Kitty keyboard protocol). Scry draws the
 //! screen with GPUI. libghostty handles are `!Send`, so the terminal lives on the UI thread and a
@@ -48,9 +48,7 @@ impl Drop for Session {
 
 /// Something the project should react to.
 pub enum TerminalEvent {
-    /// A one-off command terminal (e.g. nvim opened as the editor) finished.
-    Exited,
-    /// The running program set a new window title (shown in the panel header).
+    /// The tab title changed (the foreground process or the program's window title).
     TitleChanged,
 }
 
@@ -58,15 +56,11 @@ impl EventEmitter<TerminalEvent> for TerminalView {}
 
 pub struct TerminalView {
     root: PathBuf,
-    /// Run when the shell starts: the agent (then a normal shell), or a one-off command.
+    /// Run when the shell starts (the agent), then the shell stays open.
     agent_command: Option<String>,
-    /// One-off command terminals close when the command exits instead of offering a restart.
-    close_on_exit: bool,
-    /// Take keyboard focus the first time it's drawn (editor terminals).
+    /// Take keyboard focus the first time it's drawn (new shells, replacement tabs).
     focus_on_start: bool,
-    /// Short name for the tab (e.g. the file being edited).
-    pub label: Option<String>,
-    /// Shown in the tab when neither a label nor the running program's title is set.
+    /// Shown in the tab when there's neither a foreground process nor a window title.
     default_title: String,
     /// Top-left of the text area in window coordinates (from the last layout), for mouse events.
     content_origin: Rc<Cell<gpui::Point<Pixels>>>,
@@ -115,25 +109,11 @@ impl TerminalView {
         view
     }
 
-    /// A terminal that runs one command (like a terminal editor) and closes when it exits.
-    pub fn new_command(root: PathBuf, command: String, label: String, cx: &mut Context<Self>) -> Self {
-        let mut view = Self::new_idle(root, cx);
-        view.agent_command = Some(command);
-        view.close_on_exit = true;
-        view.focus_on_start = true;
-        view.default_title = label.clone();
-        view.label = Some(label);
-        view.start(true, cx);
-        view
-    }
-
     fn new_idle(root: PathBuf, cx: &mut Context<Self>) -> Self {
         Self {
             root,
             agent_command: None,
-            close_on_exit: false,
             focus_on_start: false,
-            label: None,
             default_title: shell_name(),
             content_origin: Rc::new(Cell::new(gpui::Point::default())),
             mouse_encoder: mouse::Encoder::new().expect("libghostty mouse encoder"),
@@ -176,10 +156,10 @@ impl TerminalView {
         cx.notify();
     }
 
-    /// The tab title: an editor's file label, else the foreground process, else the running
-    /// program's title, else the shell's name.
+    /// The tab title: the foreground process, else the running program's title, else the shell's
+    /// name.
     pub fn display_title(&self) -> String {
-        title_of(self.label.as_deref(), self.process.as_deref(), self.title.as_deref(), &self.default_title)
+        title_of(self.process.as_deref(), self.title.as_deref(), &self.default_title)
     }
 
     /// Re-reads the foreground process; a change retitles the tab.
@@ -205,7 +185,7 @@ impl TerminalView {
         self.process = None;
         self.palette_dark = None;
         let agent = if run_agent { self.agent_command.clone().filter(|c| !c.trim().is_empty()) } else { None };
-        match spawn(&self.root, self.size, agent.as_deref(), !self.close_on_exit) {
+        match spawn(&self.root, self.size, agent.as_deref()) {
             Ok((session, mut output)) => {
                 self.session = Some(session);
                 self.error = None;
@@ -273,11 +253,7 @@ impl TerminalView {
         }
         if exited && !session.exited {
             session.exited = true;
-            if self.close_on_exit {
-                cx.emit(TerminalEvent::Exited);
-            } else {
-                session.terminal.vt_write(b"\r\n\x1b[2m[Process exited. Press Enter to restart.]\x1b[0m\r\n");
-            }
+            session.terminal.vt_write(b"\r\n\x1b[2m[Process exited. Press Enter to restart.]\x1b[0m\r\n");
         }
         cx.notify();
     }
@@ -338,6 +314,11 @@ impl TerminalView {
                 }
                 _ => {}
             }
+            return;
+        }
+        // ⌃⇧ letter chords belong to the app too (⌃⇧G Source Control), like VS Code's terminal;
+        // a terminal can't tell them from the ⌃ letter anyway (spec 5.3).
+        if mods.control && mods.shift && !mods.alt && keystroke.key.len() == 1 && keystroke.key.chars().all(|c| c.is_ascii_alphabetic()) {
             return;
         }
         let Some(session) = &self.session else { return };
@@ -602,7 +583,6 @@ fn spawn(
     root: &PathBuf,
     (cols, rows): (u16, u16),
     agent: Option<&str>,
-    keep_shell: bool,
 ) -> Result<(Session, futures::channel::mpsc::UnboundedReceiver<Vec<u8>>), String> {
     let terminal = Terminal::new(TerminalOptions { cols, rows, ..Default::default() })
         .map_err(|e| format!("couldn't create the terminal: {e:?}"))?;
@@ -615,7 +595,7 @@ fn spawn(
     command.arg("-l");
     if let Some(agent) = agent {
         let quoted_shell = shlex::try_quote(&shell).map(|q| q.into_owned()).unwrap_or_else(|_| shell.clone());
-        let script = if keep_shell { format!("{agent}; exec {quoted_shell} -l") } else { agent.to_string() };
+        let script = format!("{agent}; exec {quoted_shell} -l");
         command.args(["-i", "-c", &script]);
     }
     command.cwd(root);
@@ -699,10 +679,10 @@ fn key_code(name: &str) -> Option<key::Key> {
     })
 }
 
-/// The tab title: an editor's file label, else the foreground process, else the running
-/// program's title, else the default (the shell's name).
-fn title_of(label: Option<&str>, process: Option<&str>, title: Option<&str>, default: &str) -> String {
-    label.or(process).or(title).unwrap_or(default).to_string()
+/// The tab title: the foreground process, else the running program's title, else the default (the
+/// shell's name).
+fn title_of(process: Option<&str>, title: Option<&str>, default: &str) -> String {
+    process.or(title).unwrap_or(default).to_string()
 }
 
 /// The login shell's name (`zsh`), from `$SHELL`.
@@ -1005,11 +985,10 @@ mod tests {
     }
 
     #[test]
-    fn tab_titles_prefer_label_then_program_title_then_default() {
-        assert_eq!(title_of(Some("main.rs:12"), Some("nvim"), None, "zsh"), "main.rs:12");
-        assert_eq!(title_of(None, Some("claude"), Some("✳ Claude Code"), "zsh"), "claude", "the process before the window title");
-        assert_eq!(title_of(None, None, Some("htop"), "zsh"), "htop");
-        assert_eq!(title_of(None, None, None, "zsh"), "zsh");
+    fn tab_titles_prefer_the_process_then_the_window_title_then_the_shell() {
+        assert_eq!(title_of(Some("claude"), Some("✳ Claude Code"), "zsh"), "claude", "the process before the window title");
+        assert_eq!(title_of(None, Some("htop"), "zsh"), "htop");
+        assert_eq!(title_of(None, None, "zsh"), "zsh");
     }
 
     /// The tab follows the foreground process: the startup command while it runs, then the shell.
@@ -1076,7 +1055,7 @@ mod tests {
     fn quiet_terminal(cx: &mut TestAppContext) -> (gpui::Entity<TerminalView>, VisualTestContext) {
         setup(cx);
         let root = std::env::temp_dir();
-        let window = cx.add_window(|_, cx| TerminalView::new_command(root, "sleep 30".into(), "quiet".into(), cx));
+        let window = cx.add_window(|_, cx| TerminalView::new(root, Some("sleep 30".into()), cx));
         let view = window.root(cx).unwrap();
         let vcx = VisualTestContext::from_window(window.into(), cx);
         (view, vcx)
@@ -1113,33 +1092,6 @@ mod tests {
             v.encode_mouse(mouse::Action::Press, Some(mouse::Button::Left), at, &modifiers)
         });
         assert_eq!(String::from_utf8_lossy(&bytes), "\x1b[<0;3;2M");
-    }
-
-    #[gpui::test]
-    fn one_off_command_terminals_report_exit(cx: &mut TestAppContext) {
-        setup(cx);
-        let root = std::env::temp_dir();
-        let window = cx.add_window(|_, cx| TerminalView::new_command(root, "echo done".into(), "editor".into(), cx));
-        let view = window.root(cx).unwrap();
-        let mut cx = VisualTestContext::from_window(window.into(), cx);
-        let exited = std::rc::Rc::new(std::cell::Cell::new(false));
-        let flag = exited.clone();
-        cx.update(|_, cx| {
-            cx.subscribe(&view, move |_, event: &TerminalEvent, _| {
-                if matches!(event, TerminalEvent::Exited) {
-                    flag.set(true);
-                }
-            })
-            .detach();
-        });
-        for _ in 0..100 {
-            cx.run_until_parked();
-            if exited.get() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        assert!(exited.get(), "the editor terminal should close when its command ends");
     }
 }
 

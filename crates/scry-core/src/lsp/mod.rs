@@ -1,4 +1,4 @@
-//! Language servers (spec: section 2, LSP): a small client for the Language Server Protocol, the
+//! Language servers (spec Article 11): a small client for the Language Server Protocol, the
 //! table of servers per language and how they're found, and position conversions. UI-free; the
 //! app connects it to the editor.
 

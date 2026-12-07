@@ -1,4 +1,4 @@
-//! The two sides of a change, ready to diff (spec: Diff content).
+//! The two sides of a change, ready to diff (spec 8.1).
 //!
 //! - Staged:  HEAD (original path for renames) → index
 //! - Changes: index → working tree (untracked: nothing → working tree)
@@ -9,7 +9,7 @@ use std::path::Path;
 use crate::git;
 use crate::status::{Change, FileStatus, Group};
 
-/// Files larger than this aren't diffed (spec: large-file placeholder).
+/// Files larger than this aren't diffed (spec 8.1).
 pub const MAX_DIFF_BYTES: usize = 2 * 1024 * 1024;
 
 /// One side of a diff.

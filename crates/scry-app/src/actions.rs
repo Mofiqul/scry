@@ -1,4 +1,4 @@
-//! App-wide actions and their default key bindings (spec: Keys and layout behavior).
+//! App-wide actions and their default key bindings (spec Article 5).
 
 use gpui::{App, KeyBinding, actions};
 
@@ -29,7 +29,7 @@ actions!(
         ShowSideBySide,
         ShowInline,
         ToggleDiffMode,
-        OpenInEditor,
+        OpenFile,
         FocusOtherPane,
         FocusFileList,
         FocusTerminal,
@@ -40,7 +40,7 @@ actions!(
 // Quick Open's box (key context "QuickOpen").
 actions!(quick_open, [SelectNextResult, SelectPreviousResult, ConfirmResult, DismissQuickOpen]);
 
-// File list (key context "FileList"; spec: Vim mode › File list).
+// File list (key context "FileList"; spec 10.2).
 actions!(
     file_list,
     [SelectNext, SelectPrevious, SelectFirst, SelectLast, Collapse, Expand, ToggleGroup, OpenSelected, FocusFilter]
@@ -52,10 +52,10 @@ actions!(diff_view, [NextChange, PreviousChange]);
 // Filter field (key context "FileFilter").
 actions!(file_filter, [ClearFilter, AcceptFilter]);
 
-// Rename symbol (spec: section 2, LSP): F2 in the editor, Enter / Esc in the rename box.
+// Rename symbol (spec 11.7): F2 in the editor, Enter / Esc in the rename box.
 actions!(rename, [RenameSymbol, ConfirmRename, CancelRename]);
 
-// ⌃Space: Scry's completion list (spec: section 2, LSP).
+// ⌃Space: Scry's completion list (spec 11.4).
 actions!(completion, [TriggerSuggest]);
 
 // ⌥⌘C in a file tab: copy `name.rs:10` / `name.rs:10-14`.
@@ -73,7 +73,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-o", OpenProject, None),
         KeyBinding::new("cmd-t", OpenProject, None),
         KeyBinding::new("cmd-w", CloseTab, None),
-        // ⌃Tab cycles editor tabs (spec: section 2); project tabs keep ⌘⇧] / ⌘⇧[.
+        // ⌃Tab cycles editor tabs (spec 9.1); project tabs keep ⌘⇧] / ⌘⇧[.
         KeyBinding::new("ctrl-tab", NextEditorTab, None),
         KeyBinding::new("ctrl-shift-tab", PreviousEditorTab, None),
         KeyBinding::new("cmd-s", SaveFile, None),
@@ -98,11 +98,17 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-9", ActivateLastTab, None),
         KeyBinding::new("cmd-b", ToggleFileList, None),
         KeyBinding::new("cmd-alt-b", ToggleAgentPanel, None),
+        // VS Code's keys elsewhere; the terminal keeps ⌃B (tmux, shells).
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-b", ToggleFileList, Some("!Terminal")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-alt-b", ToggleAgentPanel, Some("!Terminal")),
         KeyBinding::new("cmd-shift-e", ShowExplorer, None),
         KeyBinding::new("ctrl-shift-g", ShowSourceControl, None),
         KeyBinding::new("ctrl-cmd-1", ShowSideBySide, None),
         KeyBinding::new("ctrl-cmd-2", ShowInline, None),
-        KeyBinding::new("cmd-e", OpenInEditor, None),
+        // The selected change's file in a file tab at the diff's line (spec 9.1).
+        KeyBinding::new("cmd-e", OpenFile, None),
         KeyBinding::new("cmd-`", FocusTerminal, None),
         KeyBinding::new("cmd-p", GoToFile, None),
         KeyBinding::new("down", SelectNextResult, Some("QuickOpen")),
@@ -115,8 +121,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("tab", FocusOtherPane, Some("FileList")),
         KeyBinding::new("tab", FocusOtherPane, Some("DiffView && !vim")),
         KeyBinding::new("escape", FocusFileList, Some("DiffView && !vim")),
-        KeyBinding::new("enter", OpenInEditor, Some("DiffView && !vim")),
-        KeyBinding::new("o", OpenInEditor, Some("DiffView && !vim")),
+        KeyBinding::new("enter", OpenFile, Some("DiffView && !vim")),
+        KeyBinding::new("o", OpenFile, Some("DiffView && !vim")),
         // File list: arrows plus vim keys.
         // The Explorer uses the same list keys as the file list.
         KeyBinding::new("tab", FocusOtherPane, Some("Explorer")),

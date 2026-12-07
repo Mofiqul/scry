@@ -1,4 +1,4 @@
-//! VS Code's "2026 Dark" / "2026 Light" theme colors (spec: Look and feel), chosen from the
+//! VS Code's "2026 Dark" / "2026 Light" theme colors (spec 4.2), chosen from the
 //! OS appearance and kept as a GPUI global.
 
 use gpui::{App, Global, Rgba, WindowAppearance, rgb, rgba};

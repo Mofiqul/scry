@@ -1,4 +1,4 @@
-//! Editing for [`Vim::editable`] engines (spec: section 2, vim mode in file tabs).
+//! Editing for [`Vim::editable`] engines (spec 10.3).
 //!
 //! Every change is computed on the whole text (lines joined with `\n`) and returned as a single
 //! [`Effect::Edit`] (one undo step in the editor) or [`Effect::Insert`]. Typing in Insert mode

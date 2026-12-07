@@ -1,4 +1,4 @@
-//! The window: title bar with the project tabs, above the active project (spec: Window / Title bar).
+//! The window: title bar with the project tabs, above the active project (spec 4.3, 4.4).
 
 use std::path::{Path, PathBuf};
 
@@ -76,7 +76,7 @@ impl Workspace {
         }
     }
 
-    // MARK: Session (spec: open tabs are restored on relaunch)
+    // MARK: Session (spec 3.4)
 
     /// Reopens the saved tabs (skipping folders that are gone) with their layouts.
     pub fn restore(&mut self, session: &Session, window: &mut Window, cx: &mut Context<Self>) {
@@ -314,8 +314,8 @@ impl Workspace {
             self.activate((self.active + self.projects.len() - 1) % self.projects.len(), cx);
         }
     }
-    fn on_toggle_files(&mut self, _: &ToggleFileList, _: &mut Window, cx: &mut Context<Self>) {
-        self.with_active(cx, |p, cx| p.toggle_files(cx));
+    fn on_toggle_files(&mut self, _: &ToggleFileList, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_active(cx, |p, cx| p.toggle_files(window, cx));
     }
     fn on_show_explorer(&mut self, _: &ShowExplorer, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(project) = self.active_project().cloned() {
@@ -327,8 +327,8 @@ impl Workspace {
             project.update(cx, |p, cx| p.show_left_view(crate::project::LeftView::SourceControl, window, cx));
         }
     }
-    fn on_toggle_agent(&mut self, _: &ToggleAgentPanel, _: &mut Window, cx: &mut Context<Self>) {
-        self.with_active(cx, |p, cx| p.toggle_agent(cx));
+    fn on_toggle_agent(&mut self, _: &ToggleAgentPanel, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_active(cx, |p, cx| p.toggle_agent(window, cx));
     }
     fn on_side_by_side(&mut self, _: &ShowSideBySide, _: &mut Window, cx: &mut Context<Self>) {
         self.with_active(cx, |p, cx| p.set_diff_mode(DiffMode::SideBySide, cx));
@@ -389,7 +389,11 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_side_by_side))
             .on_action(cx.listener(Self::on_inline))
             .on_action(cx.listener(Self::on_toggle_diff_mode))
-            .on_action(cx.listener(|this, _: &OpenInEditor, _, cx| this.with_active(cx, |p, cx| p.open_selected(cx))))
+            .on_action(cx.listener(|this, _: &OpenFile, window, cx| {
+                if let Some(project) = this.active_project().cloned() {
+                    project.update(cx, |p, cx| p.open_selected(window, cx));
+                }
+            }))
             .on_action(cx.listener(|this, _: &FocusOtherPane, window, cx| {
                 if let Some(project) = this.active_project().cloned() {
                     project.update(cx, |p, cx| p.focus_other_pane(window, cx));
@@ -480,7 +484,7 @@ impl Workspace {
                     .pr_2()
                     .child(title_button(theme, "toggle-files",
                         if files_on { icons::LAYOUT_SIDEBAR_LEFT } else { icons::LAYOUT_SIDEBAR_LEFT_OFF }, files_on,
-                        cx.listener(|this, _, _, cx| this.with_active(cx, |p, cx| p.toggle_files(cx)))))
+                        cx.listener(|this, _, window, cx| this.with_active(cx, |p, cx| p.toggle_files(window, cx)))))
                     .child(title_button(theme, "diff-mode",
                         if mode == DiffMode::SideBySide { icons::SPLIT_HORIZONTAL } else { icons::DIFF_SINGLE }, true,
                         cx.listener(|this, _, _, cx| this.with_active(cx, |p, cx| {
@@ -489,7 +493,7 @@ impl Workspace {
                         }))))
                     .child(title_button(theme, "toggle-agent",
                         if agent_on { icons::LAYOUT_SIDEBAR_RIGHT } else { icons::LAYOUT_SIDEBAR_RIGHT_OFF }, agent_on,
-                        cx.listener(|this, _, _, cx| this.with_active(cx, |p, cx| p.toggle_agent(cx))))),
+                        cx.listener(|this, _, window, cx| this.with_active(cx, |p, cx| p.toggle_agent(window, cx))))),
             )
     }
 

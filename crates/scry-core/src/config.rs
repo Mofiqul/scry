@@ -1,8 +1,6 @@
-//! `~/.config/scry/config.toml` (spec: Config). Every key is optional:
+//! `~/.config/scry/config.toml` (spec 3.5). Every key is optional:
 //!
 //! ```toml
-//! editor = "code"            # a preset (code, cursor, zed, subl, idea, nvim, vim, hx, nano, open)
-//! # editor = "code -g {file}:{line}:{column}"   # or a command template
 //! vim_mode = true
 //! agent_command = "claude"   # run in the agent terminal when a project opens
 //! ui_font = "SF Pro"         # sidebar, tabs, status bar (default: the system font)
@@ -10,7 +8,7 @@
 //! code_font_size = 13        # diff text, 8–32 (default 12)
 //! terminal_font_size = 13    # agent terminal, 8–32 (default 12)
 //!
-//! [lsp.rust]                 # language servers, per language (spec: section 2, LSP)
+//! [lsp.rust]                 # language servers, per language (spec 11.1)
 //! command = "rust-analyzer"  # a name on PATH, a path, or a command line
 //! args = []
 //! enabled = true
@@ -24,8 +22,10 @@ use serde::Deserialize;
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
-    /// Editor preset name or command template; `None` means auto-detect.
-    pub editor: Option<String>,
+    /// The old external-editor setting: still accepted so existing configs load, but ignored
+    /// (files open in Scry's own editor, spec 3.5).
+    #[serde(rename = "editor")]
+    pub ignored_editor: Option<toml::Value>,
     pub vim_mode: bool,
     /// File tabs wrap long lines at the editor's width.
     pub soft_wrap: bool,
@@ -62,7 +62,7 @@ pub const FONT_SIZES: std::ops::RangeInclusive<f32> = 8.0..=32.0;
 impl Default for Config {
     fn default() -> Self {
         Self {
-            editor: None,
+            ignored_editor: None,
             vim_mode: true,
             soft_wrap: true,
             agent_command: None,
@@ -190,8 +190,9 @@ mod tests {
 
     #[test]
     fn reads_all_keys() {
+        // An old `editor` key still loads (and is ignored).
         let config = Config::parse("editor = \"zed\"\nvim_mode = false\nagent_command = \"claude\"\n").unwrap();
-        assert_eq!(config.editor.as_deref(), Some("zed"));
+        assert!(config.ignored_editor.is_some());
         assert!(!config.vim_mode);
         assert_eq!(config.agent_command.as_deref(), Some("claude"));
     }

@@ -1,4 +1,4 @@
-//! The loaded `config.toml`, kept as a GPUI global (spec: Config).
+//! The loaded `config.toml`, kept as a GPUI global (spec 3.5).
 
 use gpui::{App, Global, SharedString};
 use scry_core::Config;
@@ -34,7 +34,7 @@ impl Settings {
     }
 }
 
-/// Font families and sizes (spec: Config → fonts).
+/// Font families and sizes (spec 3.5 → fonts).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Fonts {
     /// Sidebar, tabs, status bar.

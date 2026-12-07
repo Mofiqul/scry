@@ -1,4 +1,4 @@
-//! A file tab (spec: section 2, editor area): GPUI Kit's code editor on one file, with dirty
+//! A file tab (spec 9.2): GPUI Kit's code editor on one file, with dirty
 //! tracking, atomic saves and reloading when the file changes on disk.
 
 use std::path::{Path, PathBuf};
@@ -122,7 +122,7 @@ pub struct FileEditor {
     applying: bool,
     /// The disk version we already asked about (keeps the prompt from repeating).
     conflict: Option<String>,
-    /// Vim keys (spec: section 2, vim mode in file tabs), when `vim_mode` is on.
+    /// Vim keys (spec 10.3), when `vim_mode` is on.
     vim: Vim,
     /// Where we last put the cursor, to notice when the mouse moved it.
     applied_caret: Option<usize>,
@@ -141,7 +141,7 @@ pub struct FileEditor {
     /// The rename box: its input and where the symbol starts.
     rename: Option<(Entity<TextInput>, usize)>,
     _rename_task: Option<gpui::Task<()>>,
-    /// Scry's completion list (spec: section 2, LSP) and the provider behind it.
+    /// Scry's completion list (spec 11.4) and the provider behind it.
     completion: Option<CompletionMenu>,
     completer: Option<std::rc::Rc<crate::lsp::LspProvider>>,
     _completion_task: Option<gpui::Task<()>>,
@@ -153,13 +153,13 @@ pub struct FileEditor {
     hover_pending: Option<std::ops::Range<usize>>,
     /// Closes the card shortly after the mouse leaves its word, so there's time to reach it.
     _hover_close: Option<gpui::Task<()>>,
-    /// Git gutter (spec: section 2): the repository root, the file's index version, and the marks.
+    /// Git gutter (spec 9.7): the repository root, the file's index version, and the marks.
     root: std::path::PathBuf,
     git_base: Option<String>,
     gutter: Option<(gpui_kit::base::input::GutterDecorationCollection, gpui_kit::base::input::OverviewRulerDecorationCollection)>,
     _gutter_task: Option<gpui::Task<()>>,
     _git_base_task: Option<gpui::Task<()>>,
-    /// Markdown preview (spec: section 2): off, beside the editor (⌘K V), or alone (⌘⇧V).
+    /// Markdown preview (spec 9.6): off, beside the editor (⌘K V), or alone (⌘⇧V).
     preview: Preview,
     /// The tab's own focus (the preview alone has no editor to hold it).
     focus_handle: gpui::FocusHandle,
@@ -1262,7 +1262,7 @@ impl FileEditor {
         }
     }
 
-    /// Writes the buffer to disk (spec: ⌘S, atomic).
+    /// Writes the buffer to disk (spec 9.2: ⌘S, atomic).
     pub fn save(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
         let Some(state) = &self.state else { return Ok(()) };
         let text = state.read(cx).value().to_string();
@@ -1891,6 +1891,26 @@ mod tests {
         assert_eq!(location_label("x.rs", selection_rows(text, 2..5)), "x.rs:2-3");
         assert_eq!(location_label("x.rs", selection_rows(text, 2..6)), "x.rs:2-3", "ending at a line start");
         assert_eq!(location_label("x.rs", selection_rows(text, 0..7)), "x.rs:1-4");
+    }
+
+    /// ⌃⇧G (and other ⌃⇧ chords) aren't vim's: they reach the app's bindings (spec 5.3).
+    #[gpui::test]
+    fn ctrl_shift_chords_reach_the_app(cx: &mut gpui::TestAppContext) {
+        let (editor, mut vcx) = vim_editor(cx, "one\ntwo");
+        let shown = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = shown.clone();
+        vcx.update(|_, cx| {
+            cx.on_action(move |_: &crate::actions::ShowSourceControl, _| count.set(count.get() + 1));
+        });
+        vcx.simulate_keystrokes("ctrl-shift-g");
+        assert_eq!(shown.get(), 1, "Normal mode");
+        vcx.simulate_keystrokes("i");
+        vcx.simulate_keystrokes("ctrl-shift-g");
+        assert_eq!(shown.get(), 2, "Insert mode");
+        // Plain ⌃ keys are still vim's: ⌃d doesn't go anywhere else.
+        vcx.simulate_keystrokes("escape ctrl-d");
+        assert_eq!(shown.get(), 2);
+        let _ = editor;
     }
 
     #[gpui::test]

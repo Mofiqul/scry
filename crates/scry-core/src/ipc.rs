@@ -1,4 +1,4 @@
-//! Single instance (spec: "`scry <path>` while running adds a tab to the open window"). The first
+//! Single instance (spec 3.2). The first
 //! Scry listens on a Unix socket; a later `scry <path>…` connects, sends its paths (one per line)
 //! and exits, and the running one opens them.
 

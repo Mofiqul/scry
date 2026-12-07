@@ -1,4 +1,4 @@
-//! Language servers in file tabs (spec: section 2, LSP): one server per project and command,
+//! Language servers in file tabs (spec Article 11): one server per project and command,
 //! started lazily; documents kept in sync (full text); diagnostics collected per file; and the
 //! providers GPUI Kit's editor calls for completion, hover and go to definition.
 

@@ -1,4 +1,4 @@
-//! The hover card (spec: section 2, LSP), drawn like VS Code's: the server's markdown as code
+//! The hover card (spec 11.5), drawn like VS Code's: the server's markdown as code
 //! blocks with syntax colors (the signature), dividers, and documentation with inline code and
 //! links.
 

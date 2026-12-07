@@ -232,7 +232,7 @@ fn set_menus(cx: &mut App) {
                 MenuItem::action("New Tab", OpenProject),
                 MenuItem::action("Open Folder…", OpenProject),
                 MenuItem::separator(),
-                MenuItem::action("Open in Editor", OpenInEditor),
+                MenuItem::action("Open File", OpenFile),
                 MenuItem::separator(),
                 MenuItem::action("Close Tab", CloseTab),
             ],

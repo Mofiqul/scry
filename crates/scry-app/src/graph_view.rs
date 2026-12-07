@@ -1,4 +1,4 @@
-//! Drawing the Source Control Graph (spec: Graph): a commit row's lanes, dot and ref badges.
+//! Drawing the Source Control Graph (spec 6.7): a commit row's lanes, dot and ref badges.
 
 use gpui::{AnyElement, Bounds, Hsla, IntoElement, PathBuilder, Pixels, canvas, div, fill, point, prelude::*, px, size};
 use scry_core::graph::{Commit, Half, RefKind, Row};
@@ -94,7 +94,7 @@ pub fn badges(commit: &Commit, theme: &Theme) -> Vec<AnyElement> {
                 .max_w(px(140.))
                 .px_1()
                 .rounded_full()
-                .text_size(px(11.))
+                .text_size(px(10.))
                 .text_color(fg)
                 .when(filled, |d| d.bg(theme.badge_bg))
                 .when(!filled, |d| d.border_1().border_color(theme.border))

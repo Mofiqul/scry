@@ -1,4 +1,4 @@
-//! Project tabs in the title bar (spec: Project tabs). Reads the tab list from the workspace;
+//! Project tabs in the title bar (spec 4.5). Reads the tab list from the workspace;
 //! each tab holds a whole project.
 //!
 //! The active tab has the body's (darker) color and flows into it: rounded top corners on the

@@ -1,5 +1,5 @@
 //! Line diff (imara-diff, histogram) plus word-level highlights inside changed lines (similar),
-//! laid out as rows for the side-by-side and inline views (spec: Diff view).
+//! laid out as rows for the side-by-side and inline views (spec Article 8).
 
 use std::ops::Range;
 

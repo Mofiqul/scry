@@ -1,4 +1,4 @@
-//! Which language server runs for a language, and where it's found (spec: section 2, LSP):
+//! Which language server runs for a language, and where it's found (spec 11.1):
 //! `config.toml` first, then PATH (only binaries that actually run, so a rustup proxy without
 //! the component is skipped), then the native servers bundled inside installed VS Code / Cursor
 //! extensions. Nothing is downloaded.

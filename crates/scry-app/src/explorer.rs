@@ -1,4 +1,4 @@
-//! VS Code's file explorer (spec: section 2, Explorer): every file in the repo as a tree with a
+//! VS Code's file explorer (spec Article 7): every file in the repo as a tree with a
 //! root row, folders first, single-folder chains compacted (`src/ui`), gitignored entries dimmed,
 //! git decorations (colored names, status letters, a dot on folders holding changes) and indent
 //! guides. Ignored folders are read from disk only when opened.
@@ -180,6 +180,10 @@ impl Explorer {
 
     pub fn focus(&self, window: &mut Window, cx: &mut gpui::App) {
         window.focus(&self.focus, cx);
+    }
+
+    pub fn is_focused(&self, window: &Window) -> bool {
+        self.focus.is_focused(window)
     }
 
     fn lazy_is_ignored(&self, path: &str) -> bool {
@@ -452,7 +456,7 @@ impl Explorer {
                         d.child(
                             div()
                                 .flex_none()
-                                .text_size(px(12.))
+                                .text_size(px(11.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(status_color(theme, status))
                                 .child(status.letter().to_string()),

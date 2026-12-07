@@ -1,4 +1,4 @@
-//! Live updates (spec: "Update live (within ~200 ms) as files change on disk or in the git index").
+//! Live updates (spec 6.3, 2.4).
 //!
 //! Watches the work tree and the git directory with `notify` (FSEvents on macOS), debounced to
 //! ~100 ms, and reports a change only when it can affect `git status` or the branch:

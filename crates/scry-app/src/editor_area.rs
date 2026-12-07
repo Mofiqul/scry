@@ -1,4 +1,4 @@
-//! The editor area's tabs (spec: section 2, editor area): VS Code's preview tabs (a single click
+//! The editor area's tabs (spec 9.1): VS Code's preview tabs (a single click
 //! opens a tab the next single click replaces; a double-click, Enter or an edit keeps it), opening
 //! an already-open file focuses its tab, and closing picks the neighbour.
 //!

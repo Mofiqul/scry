@@ -1,5 +1,4 @@
-//! Open tabs are restored on relaunch (spec: Support tabs › restored on relaunch; pane sizes are
-//! saved per project). Stored as `~/.config/scry/session.toml`.
+//! Open tabs are restored on relaunch (spec 3.4). Stored as `~/.config/scry/session.toml`.
 
 use std::path::{Path, PathBuf};
 

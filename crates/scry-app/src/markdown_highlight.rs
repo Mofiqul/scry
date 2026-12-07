@@ -1,4 +1,4 @@
-//! Markdown highlighting for file tabs (spec: section 2, syntax highlighting).
+//! Markdown highlighting for file tabs (spec 9.5).
 //!
 //! GPUI Kit's own highlighter gives each injection layer a fixed ~20 ms budget, even when it
 //! reparses in the background. Markdown's inline grammar (code spans, links, emphasis) is one

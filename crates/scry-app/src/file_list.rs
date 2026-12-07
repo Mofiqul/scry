@@ -1,4 +1,4 @@
-//! VS Code's Source Control file list (spec: File list): collapsible groups with counts, rows with
+//! VS Code's Source Control file list (spec 6.2): collapsible groups with counts, rows with
 //! icon / name / dimmed folder / colored status letter, keyboard selection (arrows + vim keys),
 //! and the filter field at the bottom.
 
@@ -21,7 +21,7 @@ const ROW_HEIGHT: f32 = 22.0;
 const FLASH_DURATION: Duration = Duration::from_millis(1200);
 const GROUPS: [Group; 3] = [Group::Merge, Group::Staged, Group::Changes];
 
-/// The Commit button's menu (spec: split button).
+/// The Commit button's menu (spec 6.4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommitMode {
     Commit,
@@ -40,7 +40,7 @@ pub enum FileListEvent {
     Open(Change),
     /// The row's "open file" button: open the file itself in a tab.
     OpenFile(Change),
-    /// Source control actions (spec: Source control actions). Discards are already confirmed.
+    /// Source control actions (spec 6.6). Discards are already confirmed.
     Stage(Vec<Change>),
     Unstage(Vec<Change>),
     Discard(Vec<Change>),
@@ -158,7 +158,7 @@ pub struct FileList {
     /// Paths flashing because they just changed, with a generation number (restarts the fade).
     flashing: HashMap<String, u64>,
     flash_generation: u64,
-    /// The Graph (spec: Graph): the history, its lanes, whether the section is open, expanded
+    /// The Graph (spec 6.7): the history, its lanes, whether the section is open, expanded
     /// commits' files (`None` while loading).
     graph: Vec<scry_core::graph::Commit>,
     graph_rows: Vec<scry_core::graph::Row>,
@@ -273,7 +273,7 @@ impl FileList {
             .border_t_1()
             .border_color(theme.card_border)
             .cursor_pointer()
-            .text_size(px(11.))
+            .text_size(px(10.))
             .font_weight(FontWeight::BOLD)
             .text_color(theme.side_bar_title)
             .child(icon(if self.graph_open { icons::CHEVRON_DOWN } else { icons::CHEVRON_RIGHT }, 16.).text_color(theme.foreground))
@@ -331,7 +331,7 @@ impl FileList {
                 .h(px(crate::graph_view::ROW_HEIGHT))
                 .pl_2()
                 .pr_2()
-                .text_size(px(13.))
+                .text_size(px(12.))
                 .cursor_pointer()
                 .hover(|s| s.bg(theme.list_hover_bg))
         };
@@ -359,8 +359,8 @@ impl FileList {
                     .pl(px(8. + width + 6.))
                     .child(icon(icons::for_file(&change.path), 16.).text_color(theme.foreground))
                     .child(div().flex_none().text_color(theme.foreground).when(change.status == FileStatus::Deleted, |d| d.line_through()).child(name))
-                    .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(theme.description).child(dir))
-                    .child(div().flex_none().w(px(14.)).text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(status_color(theme, change.status)).child(change.status.letter().to_string()))
+                    .child(div().flex_1().min_w_0().truncate().text_size(px(11.)).text_color(theme.description).child(dir))
+                    .child(div().flex_none().w(px(14.)).text_size(px(11.)).font_weight(FontWeight::MEDIUM).text_color(status_color(theme, change.status)).child(change.status.letter().to_string()))
                     .on_click(cx.listener(move |_, _, _, cx| cx.emit(FileListEvent::OpenCommitFile { commit: commit.clone(), change: open.clone() })))
                     .into_any_element()
             }
@@ -410,7 +410,7 @@ impl FileList {
         }
     }
 
-    /// Asks before discarding (spec: discard always asks first), then emits `Discard`.
+    /// Asks before discarding (spec 6.6), then emits `Discard`.
     fn request_discard(&mut self, changes: Vec<Change>, window: &mut Window, cx: &mut Context<Self>) {
         if changes.is_empty() {
             return;
@@ -568,7 +568,7 @@ impl FileList {
         self.tree
     }
 
-    /// Switches between the flat list and the folder tree (spec: list / tree view toggle).
+    /// Switches between the flat list and the folder tree (spec 6.2).
     pub fn set_tree(&mut self, tree: bool, cx: &mut Context<Self>) {
         if tree != self.tree {
             self.tree = tree;
@@ -595,7 +595,7 @@ impl FileList {
         (0..index).rev().find(|&i| matches!(&self.rows[i], Row::Folder { depth: d, .. } if *d + 1 == *depth))
     }
 
-    /// Briefly highlights the rows of files that just changed (spec: changed rows flash), so agent
+    /// Briefly highlights the rows of files that just changed (spec 6.3), so agent
     /// activity is easy to follow.
     pub fn flash(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
         if paths.is_empty() {
@@ -625,6 +625,11 @@ impl FileList {
 
     pub fn focus_list(&self, window: &mut Window, cx: &mut gpui::App) {
         window.focus(&self.list_focus, cx);
+    }
+
+    /// Keyboard focus is in the list, its filter or the commit message.
+    pub fn contains_focus(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.list_focus.is_focused(window) || self.filter_input.read(cx).is_focused(window) || self.commit_input.read(cx).is_focused(window)
     }
 
     pub fn focus_filter(&self, window: &mut Window, cx: &mut gpui::App) {
@@ -919,7 +924,7 @@ impl FileList {
                         div()
                             .flex_1()
                             .truncate()
-                            .text_size(px(12.))
+                            .text_size(px(11.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(group_title(group)),
                     )
@@ -928,7 +933,7 @@ impl FileList {
                         div()
                             .px_1p5()
                             .rounded_full()
-                            .text_size(px(11.))
+                            .text_size(px(10.))
                             .bg(theme.badge_bg)
                             .text_color(theme.badge_fg)
                             .child(count.to_string()),
@@ -949,7 +954,7 @@ impl FileList {
                     .child(icon(icons::for_folder(!collapsed), 16.).text_color(theme.description))
                     .child(div().flex_1().min_w_0().truncate().child(name.clone()))
                     .child(self.row_actions(index, None, is_selected, theme, cx))
-                    .child(div().text_size(px(11.)).text_color(theme.description).child(count.to_string()))
+                    .child(div().text_size(px(10.)).text_color(theme.description).child(count.to_string()))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.focus_list(window, cx);
                         this.select(index, cx);
@@ -975,13 +980,13 @@ impl FileList {
                     .child(icon(icons::for_file(&change.path), 16.).text_color(theme.foreground))
                     .child(div().flex_none().text_color(theme.foreground).when(deleted, |d| d.line_through()).child(name))
                     // The tree already shows the folder.
-                    .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(theme.description).child(if self.tree { String::new() } else { dir }))
+                    .child(div().flex_1().min_w_0().truncate().text_size(px(11.)).text_color(theme.description).child(if self.tree { String::new() } else { dir }))
                     .child(self.row_actions(index, Some(change.clone()), is_selected, theme, cx))
                     .child(
                         div()
                             .flex_none()
                             .w(px(14.))
-                            .text_size(px(12.))
+                            .text_size(px(11.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(color)
                             .child(change.status.letter().to_string()),
@@ -1008,7 +1013,7 @@ impl FileList {
         }
     }
 
-    /// The hover actions of a row (spec: row actions): open file (file rows), then discard and
+    /// The hover actions of a row (spec 6.6): open file (file rows), then discard and
     /// stage for Changes, unstage for Staged Changes, stage for Merge Changes. Always shown on the
     /// selected row; on the others when hovered.
     fn row_actions(&self, index: usize, open: Option<Change>, selected: bool, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1056,7 +1061,7 @@ impl FileList {
         actions.when(!selected, |d| d.invisible().group_hover(row_group(index), |s| s.visible()))
     }
 
-    /// The commit message field and the Commit button (spec: commit box).
+    /// The commit message field and the Commit button (spec 6.4).
     fn render_commit_box(&self, theme: &Theme, focused: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let can_commit = !self.committing;
         div()
@@ -1126,7 +1131,7 @@ impl FileList {
                     .rounded_md()
                     .bg(theme.button_bg)
                     .text_color(theme.button_fg)
-                    .text_size(px(13.))
+                    .text_size(px(12.))
                     .when(!can_commit, |d| d.opacity(0.6))
                     .child(
                         div()
@@ -1194,7 +1199,7 @@ impl FileList {
             .border_color(theme.border)
             .bg(theme.side_bar)
             .text_color(theme.foreground)
-            .text_size(px(13.))
+            .text_size(px(12.))
             .shadow_md()
             .child(item("commit-plain", "Commit", CommitMode::Commit))
             .child(item("commit-amend", "Commit (Amend)", CommitMode::Amend))

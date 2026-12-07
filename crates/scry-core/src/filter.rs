@@ -1,6 +1,6 @@
 //! The Source Control filter field: plain text matches anywhere in the path (case-insensitive);
 //! a query with `*` or `?` is a glob, matched against the file name, or against the whole path
-//! when the glob contains `/` (spec: "Filter (e.g. text, *.rs)").
+//! when the glob contains `/` (spec 6.2).
 
 /// Whether `path` (repo-relative, `/`-separated) matches the filter `query`.
 /// An empty query matches everything. Several space-separated terms must all match.

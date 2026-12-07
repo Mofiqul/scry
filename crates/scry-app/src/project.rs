@@ -1,4 +1,4 @@
-//! One project tab: three pane cards (files | diff | agent) and the status bar (spec: UI mockup).
+//! One project tab: three pane cards (files | diff | agent) and the status bar (spec 4.1).
 //! Stays alive while its tab is in the background.
 
 use gpui::{
@@ -8,7 +8,7 @@ use gpui::{
 use std::sync::Arc;
 
 use futures::StreamExt as _;
-use scry_core::{Change, Editor, FileDiff, FileStatus, Head, RepoWatcher, Repository, Side, Status, TabState, WatchEvent};
+use scry_core::{Change, FileDiff, FileStatus, Head, RepoWatcher, Repository, Side, Status, TabState, WatchEvent};
 
 use crate::diff_view::{DiffContent, DiffData, DiffView, DiffViewEvent};
 use crate::settings::Settings;
@@ -65,7 +65,7 @@ const STATUS_BAR_HEIGHT: f32 = 24.0;
 const TERMINAL_TAB_HEIGHT: f32 = 30.0;
 const TITLE_ROW_HEIGHT: f32 = 30.0;
 
-/// What an editor tab holds (spec: section 2, editor area).
+/// What an editor tab holds (spec 9.1).
 pub enum EditorItem {
     File(Entity<FileEditor>),
     /// Diff tabs share the project's one diff view; activating one loads its change.
@@ -74,7 +74,7 @@ pub enum EditorItem {
     Commit { commit: String, change: Change },
 }
 
-/// What the left pane shows (spec: section 2, left pane tabs).
+/// What the left pane shows (spec 6.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LeftView {
     Explorer,
@@ -262,7 +262,7 @@ impl Project {
         self.head.as_ref().map(|h| h.display_name().to_string()).unwrap_or_default()
     }
 
-    /// Starts the file watcher; each relevant change triggers a refresh (spec: update live).
+    /// Starts the file watcher; each relevant change triggers a refresh (spec 6.3).
     fn start_watching(&mut self, cx: &mut Context<Self>) {
         let (tx, mut rx) = futures::channel::mpsc::unbounded::<WatchEvent>();
         match RepoWatcher::start(&self.repository, move |event| {
@@ -310,9 +310,9 @@ impl Project {
 
     /// Reloads the branch, `git status` and the selected file's diff on a background thread.
     /// Requests that arrive while a refresh runs are merged into one follow-up refresh.
-    // MARK: Editor tabs (spec: section 2, editor area)
+    // MARK: Editor tabs (spec 9.1)
 
-    // MARK: Graph and Generate Commit Message (spec: Source Control)
+    // MARK: Graph and Generate Commit Message (spec 6.5, 6.7)
 
     /// A file's change in a commit, in a preview tab.
     fn open_commit_tab(&mut self, commit: String, change: Change, cx: &mut Context<Self>) {
@@ -623,7 +623,7 @@ impl Project {
         }
     }
 
-    // MARK: Source control actions (spec: Source control actions)
+    // MARK: Source control actions (spec 6.4, 6.6)
 
     /// Runs a stage / unstage / discard off the UI thread, then refreshes the list straight away
     /// (the watcher would notice too, a little later). Failures show git's message.
@@ -835,67 +835,21 @@ impl Project {
         }));
     }
 
-    /// Opens the selected file in the editor at the current change (⌘E, Enter / o in the diff).
-    pub fn open_selected(&mut self, cx: &mut Context<Self>) {
-        match self.selected.clone() {
-            Some(change) => {
-                let line = self.diff_view.read(cx).current_line().unwrap_or(1);
-                self.open_in_editor(change, line, cx);
+    /// ⌘E (Enter / o in the diff): the selected change's file in a kept file tab at the diff's
+    /// current line, focused (spec 9.1).
+    pub fn open_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(change) = self.selected.clone() else {
+            if !matches!(self.editor_tabs.active_tab().map(|t| &t.item), Some(EditorItem::File(_))) {
+                self.show_message("Select a file to open it".into(), true, cx);
             }
-            None => match self.editor_tabs.active_tab().map(|t| &t.item) {
-                Some(EditorItem::File(editor)) => {
-                    let (path, line) = (editor.read(cx).path.clone(), editor.read(cx).cursor(cx).map_or(1, |c| c.0));
-                    self.open_path_in_editor(path, line, cx);
-                }
-                _ => self.show_message("Select a file to open it".into(), true, cx),
-            },
-        }
-    }
-
-    /// Launches the configured editor on a background thread (spec: open in editor at the line).
-    pub fn open_in_editor(&mut self, change: Change, line: usize, cx: &mut Context<Self>) {
+            return;
+        };
         if change.status == FileStatus::Deleted {
             self.show_message(format!("{} was deleted; nothing to open", change.path), true, cx);
             return;
         }
-        self.open_path_in_editor(change.path, line, cx);
-    }
-
-    /// Opens a repo-relative path in the configured editor at `line`.
-    pub fn open_path_in_editor(&mut self, path: String, line: usize, cx: &mut Context<Self>) {
-        let change = Change { path, orig_path: None, status: FileStatus::Modified, group: scry_core::Group::Changes };
-        let setting = cx.global::<Settings>().config.editor.clone();
-        let editor = Editor::resolve(setting.as_deref(), |var| std::env::var(var).ok());
-        let root = self.repository.root().to_path_buf();
-        let file = root.join(&change.path);
-        let name = change.path.rsplit('/').next().unwrap_or(&change.path).to_string();
-        // Terminal editors (nvim, vim, hx…) open in a new session in the agent panel.
-        if editor.terminal {
-            match editor.invocation(&file, line, 1) {
-                Ok(invocation) => self.open_terminal_editor(invocation, format!("{name}:{line}"), cx),
-                Err(error) => self.show_message(format!("Couldn't open the editor: {error}"), true, cx),
-            }
-            return;
-        }
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    let invocation = editor.invocation(&file, line, 1)?;
-                    invocation.spawn(&root)?;
-                    Ok::<_, String>(invocation.program)
-                })
-                .await;
-            this.update(cx, |this, cx| match result {
-                Ok(program) => {
-                    let program = program.rsplit('/').next().unwrap_or(&program).to_string();
-                    this.show_message(format!("Opened {name}:{line} in {program}"), false, cx)
-                }
-                Err(error) => this.show_message(format!("Couldn't open the editor: {error}"), true, cx),
-            })
-            .ok();
-        })
-        .detach();
+        let line = self.diff_view.read(cx).current_line();
+        self.open_file_tab(change.path, false, line, true, window, cx);
     }
 
     /// Adds a terminal session to the agent panel and makes it the visible one.
@@ -906,22 +860,15 @@ impl Project {
         cx.notify();
     }
 
-    /// Redraws the tab bar when the title changes, and drops terminal-editor tabs when they exit.
-    /// Only the title matters to the project; terminal output redraws just the terminal view.
+    /// Redraws the tab bar when a title changes (terminal output redraws just the terminal view).
     fn watch_terminal(&mut self, terminal: Entity<TerminalView>, cx: &mut Context<Self>) {
-        cx.subscribe(&terminal, |this, terminal, event, cx| match event {
+        cx.subscribe(&terminal, |_, _, event, cx| match event {
             TerminalEvent::TitleChanged => cx.notify(),
-            // An editor session ended: close its tab, wherever it is (tab 0 isn't always the agent).
-            TerminalEvent::Exited => {
-                if let Some(index) = this.terminals.iter().position(|t| *t == terminal) {
-                    this.close_terminal(index, cx);
-                }
-            }
         })
         .detach();
     }
 
-    /// Opens a new plain login shell in the panel (spec: + button).
+    /// Opens a new plain login shell in the panel (spec 12.2).
     pub fn new_terminal(&mut self, cx: &mut Context<Self>) {
         let terminal = cx.new(|cx| TerminalView::new_shell(self.repository.root().to_path_buf(), cx));
         self.add_terminal(terminal, cx);
@@ -966,26 +913,6 @@ impl Project {
         &self.terminals[self.active_terminal.min(self.terminals.len() - 1)]
     }
 
-    fn open_terminal_editor(&mut self, invocation: scry_core::Invocation, label: String, cx: &mut Context<Self>) {
-        let path_var = std::env::var("PATH").ok();
-        let Some(program) = scry_core::editor::find_program(&invocation.program, path_var.as_deref()) else {
-            self.show_message(format!("Couldn't open the editor: `{}` not found", invocation.program), true, cx);
-            return;
-        };
-        let program = program.to_string_lossy().into_owned();
-        let words = std::iter::once(program.as_str()).chain(invocation.args.iter().map(String::as_str));
-        let Ok(command) = shlex::try_join(words) else {
-            self.show_message("Couldn't open the editor: the command can't be quoted".into(), true, cx);
-            return;
-        };
-        let root = self.repository.root().to_path_buf();
-        let editor_name = invocation.program.rsplit('/').next().unwrap_or(&invocation.program).to_string();
-        let terminal = cx.new(|cx| TerminalView::new_command(root, command, label.clone(), cx));
-        self.show_agent = true;
-        self.add_terminal(terminal, cx);
-        self.show_message(format!("Opened {label} in {editor_name}"), false, cx);
-    }
-
     /// Shows `text` in the status bar for a few seconds.
     pub fn show_message(&mut self, text: String, error: bool, cx: &mut Context<Self>) {
         self.message = Some((text, error));
@@ -1003,7 +930,7 @@ impl Project {
     /// This tab's layout, for the saved session.
     /// The settings (fonts, vim mode…) changed: redraw every pane.
     /// Edits from rename and code actions: each file opens in a tab (if it isn't already) and
-    /// gets its changes unsaved, as one undo step, for review (spec: section 2, LSP).
+    /// gets its changes unsaved, as one undo step, for review (spec 11.7).
     fn apply_workspace_edit(&mut self, edit: &serde_json::Value, encoding: scry_core::lsp::Encoding, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let (files, skipped) = crate::lsp::edits_by_file(edit);
         let root = self.repository.root().to_path_buf();
@@ -1324,13 +1251,24 @@ impl Project {
         cx.notify();
     }
 
-    pub fn toggle_files(&mut self, cx: &mut Context<Self>) {
+    /// ⌘B: shows or hides the left pane. Hiding it while it has focus moves focus to the editor.
+    pub fn toggle_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let had_focus = self.show_files
+            && (self.file_list.read(cx).contains_focus(window, cx) || self.explorer.read(cx).is_focused(window));
         self.show_files = !self.show_files;
+        if had_focus {
+            self.focus_editor_area(window, cx);
+        }
         cx.notify();
     }
 
-    pub fn toggle_agent(&mut self, cx: &mut Context<Self>) {
+    /// ⌥⌘B: shows or hides the agent pane, like [`Self::toggle_files`].
+    pub fn toggle_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let had_focus = self.show_agent && self.terminals.iter().any(|t| t.read(cx).is_focused(window));
         self.show_agent = !self.show_agent;
+        if had_focus {
+            self.focus_editor_area(window, cx);
+        }
         cx.notify();
     }
 
@@ -1433,7 +1371,7 @@ impl Project {
                 .rounded_t(px(tab_strip::RADIUS))
                 .px(px(10.))
                 .cursor_pointer()
-                .text_size(px(13.))
+                .text_size(px(12.))
                 .text_color(fg)
                 .when(active, |d| {
                     d.bg(theme.card_bg)
@@ -1456,7 +1394,8 @@ impl Project {
             .overflow_hidden()
             .child(tab("left-explorer", icons::FILES, "Explorer", LeftView::Explorer, cx))
             .child(tab("left-source-control", icons::SOURCE_CONTROL, "Source Control", LeftView::SourceControl, cx));
-        let card = card(theme).w(px(self.files_width)).flex_none().child(tab_bar);
+        // The left pane's text is 1 px smaller than the rest of the UI (spec 4.6).
+        let card = card(theme).w(px(self.files_width)).flex_none().text_size(px(12.)).child(tab_bar);
         match self.left_view {
             LeftView::Explorer => card
                 .child(title_row(theme, "Explorer", vec![icon_button(theme, icons::ELLIPSIS, true)]))
@@ -1745,10 +1684,7 @@ impl Project {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let active = index == self.active_terminal;
-        let (title, editor) = {
-            let view = view.read(cx);
-            (view.display_title(), view.label.is_some())
-        };
+        let title = view.read(cx).display_title();
         let group = format!("terminal-tab-{index}");
         let fg = if active { theme.tab_active_fg } else { theme.tab_inactive_fg };
 
@@ -1797,7 +1733,7 @@ impl Project {
                     .child(tab_strip::flare(tab_strip::Side::Right, theme.tab_active_bg, theme.tab_bar_bg))
             })
             .when(!active, |d| d.hover(|s| s.bg(theme.button_hover_bg).text_color(theme.tab_active_fg)))
-            .child(icon(if editor { icons::FILE } else { icons::TERMINAL }, 14.).text_color(fg))
+            .child(icon(icons::TERMINAL, 14.).text_color(fg))
             .child(div().flex_1().min_w_0().truncate().child(title))
             .child(close)
             .on_click({
@@ -1837,7 +1773,7 @@ impl Project {
             .text_color(theme.description)
             .when_some(vim.clone(), |d, (label, _)| {
                 let color = match label {
-                    "VISUAL" | "VISUAL LINE" => theme.mode_visual,
+                    "VISUAL" | "VISUAL LINE" | "VISUAL BLOCK" => theme.mode_visual,
                     "SEARCH" => theme.mode_search,
                     "COMMAND" => theme.mode_command,
                     _ => theme.mode_normal,
@@ -1936,7 +1872,7 @@ impl Project {
     }
 }
 
-/// A rounded pane card (spec: floating panels).
+/// A rounded pane card (spec 4.3).
 fn card(theme: &Theme) -> Div {
     div()
         .flex()
@@ -1958,7 +1894,7 @@ fn title_row(theme: &Theme, title: impl Into<gpui::SharedString>, actions: Vec<A
         .h(px(TITLE_ROW_HEIGHT))
         .pl_3()
         .pr_1p5()
-        .text_size(px(12.))
+        .text_size(px(11.))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme.side_bar_title)
         .child(div().truncate().child(title.into()))
@@ -1997,7 +1933,7 @@ fn cached<V: Render>(view: Entity<V>) -> impl IntoElement {
 }
 
 
-/// Discarded untracked files go to the Trash (spec: never deleted outright). Uses the system's
+/// Discarded untracked files go to the Trash (spec 6.6). Uses the system's
 /// file manager call rather than scripting Finder, which would ask for automation permission and
 /// can leave `.DS_Store` files in the repo.
 fn move_to_trash(path: &std::path::Path) -> std::io::Result<()> {
@@ -2005,4 +1941,78 @@ fn move_to_trash(path: &std::path::Path) -> std::io::Result<()> {
     let mut context = trash::TrashContext::default();
     context.set_delete_method(DeleteMethod::NsFileManager);
     context.delete(path).map_err(|e| std::io::Error::other(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{TestAppContext, VisualTestContext};
+    use std::path::PathBuf;
+
+    fn project(cx: &mut TestAppContext, name: &str) -> (Entity<Project>, VisualTestContext, PathBuf) {
+        cx.executor().allow_parking();
+        let dir = std::env::temp_dir().join(format!("scry-project-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::process::Command::new("git").args(["init", "--quiet"]).current_dir(&dir).status().unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(crate::settings::Settings::defaults());
+            crate::theme::Theme::dark_2026().install(cx);
+            crate::actions::bind_keys(cx);
+        });
+        let repository = Repository::new(&dir);
+        let window = cx.add_window(|window, cx| Project::new(repository, window, cx));
+        let project = window.root(cx).unwrap();
+        let vcx = VisualTestContext::from_window(window.into(), cx);
+        vcx.run_until_parked();
+        (project, vcx, dir)
+    }
+
+    #[gpui::test]
+    fn hiding_the_focused_pane_moves_focus_and_the_session_keeps_it(cx: &mut TestAppContext) {
+        let (project, mut vcx, dir) = project(cx, "panes");
+        // The left pane has focus; hiding it hands focus to the editor area.
+        vcx.update(|window, cx| {
+            let list = project.read(cx).file_list.clone();
+            list.update(cx, |l, cx| l.focus_list(window, cx));
+        });
+        vcx.update(|window, cx| project.update(cx, |p, cx| p.toggle_files(window, cx)));
+        let (shown, left_focused) = vcx.update(|window, cx| {
+            let p = project.read(cx);
+            (p.show_files, p.file_list.read(cx).contains_focus(window, cx))
+        });
+        assert!(!shown);
+        assert!(!left_focused, "focus left the hidden pane");
+
+        // Same for the agent pane's terminal.
+        vcx.update(|window, cx| {
+            let terminal = project.read(cx).terminals[0].clone();
+            terminal.update(cx, |t, cx| t.focus(window, cx));
+        });
+        vcx.update(|window, cx| project.update(cx, |p, cx| p.toggle_agent(window, cx)));
+        let (shown, terminal_focused) = vcx.update(|window, cx| {
+            let p = project.read(cx);
+            (p.show_agent, p.terminals[0].read(cx).is_focused(window))
+        });
+        assert!(!shown);
+        assert!(!terminal_focused, "focus left the hidden terminal");
+
+        // Showing a pane again doesn't take focus.
+        vcx.update(|window, cx| project.update(cx, |p, cx| p.toggle_files(window, cx)));
+        assert!(vcx.update(|_, cx| project.read(cx).show_files));
+
+        // The session keeps which panes are shown.
+        let state = vcx.update(|_, cx| project.read(cx).tab_state(cx));
+        assert_eq!((state.show_files, state.show_agent), (true, false));
+        let file = dir.join("session-test.toml");
+        scry_core::session::Session { tabs: vec![state], ..Default::default() }.save_to(&file).unwrap();
+        let restored = scry_core::session::Session::load_from(&file).tabs.remove(0);
+        vcx.update(|window, cx| project.update(cx, |p, cx| {
+            p.show_agent = true;
+            p.apply_tab_state(&restored, window, cx);
+        }));
+        assert!(!vcx.update(|_, cx| project.read(cx).show_agent), "hidden again after the restart");
+        drop(vcx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

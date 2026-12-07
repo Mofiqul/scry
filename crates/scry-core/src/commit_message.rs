@@ -1,4 +1,4 @@
-//! Generate Commit Message (spec: Source Control, VS Code's ✨): the changes to describe and the
+//! Generate Commit Message (spec 6.5): the changes to describe and the
 //! AI command that describes them.
 
 use std::io::Write as _;
@@ -56,7 +56,7 @@ pub fn command(setting: Option<&str>, path_var: Option<&str>) -> Option<(PathBuf
         None => vec!["claude".into(), "-p".into()],
     };
     let (program, args) = words.split_first()?;
-    let program = crate::editor::find_program(program, path_var)?;
+    let program = crate::programs::find_program(program, path_var)?;
     Some((program, args.to_vec()))
 }
 

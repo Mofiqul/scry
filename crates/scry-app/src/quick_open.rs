@@ -1,4 +1,4 @@
-//! Quick Open (spec: section 2, Quick Open): VS Code's Go to File. ⌘P shows a search field over
+//! Quick Open (spec 9.4): VS Code's Go to File. ⌘P shows a search field over
 //! the project's recently opened files; typing filters every file in the work tree fuzzily,
 //! `:12` goes to a line, `@` to a symbol of the active file, and a pasted path opens directly.
 //!
@@ -550,9 +550,9 @@ fn symbol_icon(kind: SymbolKind, theme: &Theme) -> (&'static str, Hsla) {
 impl Render for QuickOpen {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx).clone();
-        // VS Code's width: about half the window, within reason.
+        // VS Code's quick input: 62% of the window, at most 600 px (`QuickInputController.MAX_WIDTH`).
         let window_width = f32::from(window.viewport_size().width);
-        let width = (window_width * 0.5).clamp(480., 760.).min(window_width - 32.);
+        let width = (window_width * 0.62).min(600.);
         let rows: Rc<Vec<Row>> = Rc::new(self.rows.clone());
         let selected = self.selected;
         let count = rows.len();

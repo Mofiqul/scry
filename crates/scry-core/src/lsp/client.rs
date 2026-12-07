@@ -192,7 +192,7 @@ impl Client {
         );
     }
 
-    /// Full-text sync (spec: section 2, LSP).
+    /// Full-text sync (spec 11.2).
     pub fn did_change(&self, uri: &str, version: i32, text: &str) {
         self.notify(
             "textDocument/didChange",

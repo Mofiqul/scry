@@ -1,4 +1,4 @@
-//! The Markdown preview's content (spec: section 2, Markdown preview): the document's top-level
+//! The Markdown preview's content (spec 9.6): the document's top-level
 //! blocks in a list, each rendered by GPUI Kit's Markdown view and knowing its source lines, so
 //! the preview can follow the editor's scrolling like VS Code's.
 

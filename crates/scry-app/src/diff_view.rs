@@ -1,6 +1,6 @@
-//! The diff editor (spec: Diff view): side-by-side or inline rows with line numbers, VS Code's diff
+//! The diff editor (spec Article 8): side-by-side or inline rows with line numbers, VS Code's diff
 //! colors, syntax and word-level highlights, folded unchanged regions, change navigation, an
-//! overview ruler, and vim keys with a cursor and visual selection (spec: Vim mode).
+//! overview ruler, and vim keys with a cursor and visual selection (spec 10.2).
 //! Only visible rows are drawn (virtualized list), so large files scroll smoothly.
 
 use std::collections::HashSet;
@@ -534,7 +534,7 @@ impl DiffView {
                     self.relocate_cursor(line);
                 }
             }
-            Effect::OpenInEditor => {
+            Effect::OpenFile => {
                 if let Some(line) = self.cursor_new_line() {
                     cx.emit(DiffViewEvent::OpenAt(line));
                 }
@@ -599,10 +599,11 @@ impl DiffView {
     }
 }
 
-/// GPUI keystroke → vim key. Shortcuts with ⌘ are left to the app.
+/// GPUI keystroke → vim key. Vim has no ⌘, ⌃⇧ or ⌃⌥ keys: those are left to the app (⌃⇧G
+/// shows Source Control from an editor or a diff, spec 5.3).
 pub(crate) fn decode(keystroke: &Keystroke) -> Option<Key> {
     let modifiers = &keystroke.modifiers;
-    if modifiers.platform {
+    if modifiers.platform || (modifiers.control && (modifiers.shift || modifiers.alt)) {
         return None;
     }
     if modifiers.control {

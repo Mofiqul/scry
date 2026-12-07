@@ -12,7 +12,7 @@ the terminal beside your code. Every change it makes appears in the Explorer, So
 diff views the moment it lands on disk. You read, edit, stage and commit without leaving the
 window, and with full vim mode if you want it.
 
-![Scry: Explorer, a side-by-side diff and an agent terminal in one window](docs/screenshot.png)
+![Scry: Explorer, a side-by-side diff and an agent terminal in one window](docs/screenshot1.png)
 
 ### Coming from VS Code
 

@@ -5,7 +5,7 @@ the window detaches: agents, terminals and unsaved edits keep running on the ser
 can attach later and pick up where you left off. The server can also run on another machine,
 reached over SSH or Tailscale.
 
-Phases 0–2 are built (8); the rest is not yet. Sections refer to the main spec as "scry.md
+Phases 0–3 are built (8); Phase 3's checks through the window and over Tailscale SSH (9) are still to be done; the rest is not yet. Sections refer to the main spec as "scry.md
 N.M". When work starts, follow the main spec's rule: update this spec (and the affected scry.md
 sections) before the code.
 
@@ -81,7 +81,8 @@ scry (client, GPUI)  ── framed messages ──  scry-server (headless, no GP
 |---|---|
 | `crates/scry-proto` | Message types (serde), framing, protocol version |
 | `crates/scry-server` | Library (the daemon: state, request handling, terminal mirrors) and binary `scry-server`. Depends on `scry-core`, `scry-proto` and `ghostty-vt`, not GPUI |
-| `crates/scry-app/src/connection.rs` | The client's side of one server connection: request ids, pending replies, event fan-out, daemon start |
+| `crates/scry-app/src/connection.rs` | The client's side of one server connection (a socket, or `ssh`'s stdin/stdout): request ids, pending replies, event fan-out |
+| `crates/scry-app/src/hosts.rs` | The app's connections, one per host: the local daemon and each SSH host, connected on first use (6.2) |
 | `crates/scry-app/src/backend.rs` | `Backend`: the client's one handle to a project on a server |
 | `crates/scry-core/src/file_ops.rs` | Explorer file operations, plus file read and atomic write (moved from `scry-app`) |
 | `crates/scry-core/src/pty.rs` | PTY spawn, reader thread, foreground-process lookup (moved from `terminal.rs`) |
@@ -108,13 +109,13 @@ they cross a wire). Every place the app touches the disk or a process goes throu
   executor. Phase 2 adds a socket implementation behind the same methods. The in-process one stays
   for tests, and as the fallback when the daemon can't be started (the app then works as before,
   without detach)
-- **Still synchronous** (called on the UI thread, blocking on the server's answer): `read_text`,
-  `write_atomic` and `exists` (the editor's load, save and disk check), `list_dir` (opening an
-  Explorer folder), `is_file` (session restore, Quick Open's pasted paths, opening a location),
-  `watch`, and `spawn_terminal` / `attach_terminal` / `start_language_server`. Fine over a local
-  socket; before remote (Phase 3)
-  they become async, and the editor's save and conflict check change shape with buffers moving to
-  the server (4.6)
+- **Async** since Phase 3: the editor's disk check after every refresh (`read_disk`), which runs for
+  each open file tab and so can't cost a round trip each on the UI thread
+- **Still synchronous** (called on the UI thread, blocking on the server's answer, one round trip
+  each, only on something the user did): `read_text` and `write_atomic` (opening and saving a
+  file), `list_dir` (opening an Explorer folder), `is_file` (Quick Open's pasted paths, opening a
+  location), `watch`, and `spawn_terminal` / `attach_terminal` / `start_language_server`. Over SSH
+  each costs the link's latency once; Phase 5 makes them async if that shows
 
 ---
 
@@ -169,7 +170,9 @@ Event: `RepoChanged(paths)`, from `RepoWatcher`.
 ### 4.5 Files
 
 `read`, `write_atomic`, `stat`, create / rename / move / copy / trash (the `file_ops.rs` set), and
-`upload` for Finder drops onto a remote tree (this replaces `copy_external` for remote projects).
+`upload` for Finder drops onto a remote tree (this replaces `copy_external` for remote projects):
+the client reads the dropped files and folders and sends them, and the server writes them into the
+folder under the same unused names `copy_external` picks.
 
 ### 4.6 Buffers
 
@@ -189,7 +192,8 @@ path with a dirty buffer shows that text, marked unsaved, instead of the file on
 - The server sets `TERM` / `TERMINFO` from its own ghostty-vt terminfo, since those are paths on
   its machine
 - Terminals belong to the server, not to a connection. A client kills one only on purpose
-  (closing its tab, restarting it, closing its project); dropping the connection leaves it running.
+  (closing its tab, restarting it, or choosing Stop when closing its project); dropping the
+  connection leaves it running.
   `Welcome` lists them with their project roots. A window has at most one tab per project, so a
   project tab that opens adopts every listed terminal in its root, oldest first, and starts the
   agent shell only when there are none
@@ -227,6 +231,10 @@ hosts (6.2). The single-instance hand-off in `ipc.rs`
 ### 5.2 Detach and quit
 
 - Closing the window **detaches**. The server keeps running.
+- Closing a **project tab** with running terminals or unsaved edits on a server asks: **Detach**
+  (the default: they keep running, and reopening the folder, in this window or another, picks them
+  up), **Stop** (the shells end and the unsaved edits are dropped) or Cancel. With neither, it just
+  closes. Without a server it can't detach, and closes as before.
 - **Quit Server** (app menu) or `scry --kill-server` stops it. Quit Server asks first, since
   running terminals stop and unsaved buffers are lost.
 - A server with no clients, no terminals and no dirty buffers exits after ten idle minutes.
@@ -239,7 +247,8 @@ with Scry (scry.md 3.3) still works. A daemon from an older build keeps running 
 
 ### 5.4 Session
 
-The workspace layout and dirty buffers live on the server, per host. The client's session file
+Dirty buffers and terminals live on the server of their host. The layout (every project tab, local
+or remote, each with its host) is the client's, kept by the local daemon. The client's session file
 (scry.md 3.4) keeps the client things: the window position and which hosts were open. It still
 holds a copy of the tabs, used only when there's no server layout: the first time a client meets
 a server, and when the daemon can't be started.
@@ -251,15 +260,31 @@ a server, and when the daemon can't be started.
 
 ### 6.1 Project identity
 
-A project is `(host, path)`. Open one with `scry ssh://user@host/path`. Project tabs show the host,
-and the client's session remembers it.
+A project is `(host, path)`. Open one with `scry ssh://user@host/path` (or `ssh://host/path`, with
+the user and port from the SSH config; `path` is absolute, `~/…` is the remote home). Project tabs
+show the host, and the layout remembers it (`host` in each tab). One connection per host serves all
+its project tabs. Connecting runs in the background; the project tab opens once it's done, and a
+failure is shown in a dialog.
 
 ### 6.2 SSH
 
-The client runs `ssh -T host scry-server --stdio`, using the user's SSH config and agent. If
-`scry-server --version` is missing or doesn't match, the client uploads the matching binary from
-its app bundle to `~/.scry/bin/scry-server-<version>` and tries again. The remote `--stdio`
-process connects to that host's daemon, starting it if needed, so detach works remotely too.
+The client runs `ssh -T -o BatchMode=yes host …`, using the user's SSH config and agent (no
+password prompts: the app has no terminal to ask in). The server binary lives at
+`~/.scry/bin/scry-server-<version>-p<protocol>`:
+1. `ssh host` checks for it and otherwise prints `uname -sm`
+2. If it's missing, the client uploads the matching binary (`aarch64-apple-darwin`,
+   `x86_64-apple-darwin` or `x86_64-unknown-linux-gnu`) through `ssh host 'cat > …'`, to a temp name
+   then renamed. Binaries are looked up in `$SCRY_SERVER_BINARIES/<target>/scry-server`, the app
+   bundle's `Contents/Resources/servers/<target>/scry-server`, and in development next to the build
+   (`target/<target>/release/scry-server`, or `scry-server` beside the app for the same target)
+3. `ssh -T host` runs it with `--stdio` in a login shell (`$SHELL -lc`), so the daemon it starts has
+   the user's `PATH` for language servers and `claude`
+
+`--stdio` connects to that host's daemon, starting it (`scry-server --daemon`) if needed, writes the
+line `SCRY-STDIO 1` and then copies bytes both ways. The client skips anything before that line, so
+a login shell that prints a banner doesn't corrupt the stream. Detach works remotely too: closing
+the window ends `ssh`, and the daemon keeps the terminals and buffers. A version mismatch shows the
+server's refusal (4.2) in a dialog.
 
 ### 6.3 Tailscale via Tailscale SSH
 
@@ -278,9 +303,13 @@ WireGuard encrypts the connection. Each connection is allowed only if `tailscale
 ### 6.5 Builds
 
 `scripts/bundle.sh` also builds `scry-server` for `aarch64-apple-darwin`, `x86_64-apple-darwin`
-and `x86_64-unknown-linux-gnu`, and puts them in the app bundle for upload. Linux needs nothing
-new from `notify` (inotify), `portable-pty` or `trash` (freedesktop). The Apple git-shim handling
-in `git.rs` and `programs.rs` is gated to macOS.
+and `x86_64-unknown-linux-gnu`, and puts them in `Contents/Resources/servers/<target>/`. Linux needs
+nothing new from `notify` (inotify), `portable-pty` or `trash` (freedesktop). The Apple git-shim
+handling in `git.rs` and `programs.rs` is gated to macOS. libghostty-vt has prebuilt libraries
+only for Apple and Windows, so the Linux server is built with Zig 0.17 (`cargo zigbuild`, which
+also links), and the script skips it with a warning when Zig isn't installed. In a Linux container
+on Apple silicon, cross-compile from a native arm64 container: Zig crashes under Rosetta's x86_64
+emulation.
 
 ---
 
@@ -304,7 +333,7 @@ Each phase ships on its own with tests green.
 | 0 Spec ✅ | Promote this file's sections into the affected scry.md sections: 1.1, 1.2, 2.1, 2.8, 3.2, 3.4, Article 12 | ~200 lines |
 | 1 Seam ✅ | `Backend` with an in-process implementation that calls `scry-core` directly. Move `file_ops.rs` to core. Route every call site through it. No behaviour change | ~1.5k lines changed |
 | 2 Local daemon ✅ | `scry-proto`, `scry-server`, socket `Backend`. Repo, files, buffers, LSP tunnel, terminals with snapshots. Detach and attach work locally. Layout moves to the server. Steps: 2a protocol crate; 2b server with its tests; 2c the app's connection, daemon start and socket `Backend`; 2d terminal attach, buffers and layout on the server; 2e Quit Server, `--kill-server`, idle exit | ~3–4k new lines |
-| 3 SSH remote | `--stdio`, host in project identity, binary upload, Linux build, version-mismatch error, Reveal in Finder disabled remotely, Finder drops uploaded. Checked with plain SSH and Tailscale SSH | ~1–1.5k lines |
+| 3 SSH remote ✅ | `--stdio`, host in project identity, binary upload, Linux build, version-mismatch error, Reveal in Finder disabled remotely, Finder drops uploaded. Checked with plain SSH and Tailscale SSH | ~1–1.5k lines |
 | 4 Tailscale listener | 6.4 | ~700 lines |
 | 5 Hardening | Reconnect with backoff and a "Reconnecting…" status, large files and slow links | varies |
 
@@ -323,6 +352,13 @@ to keep context small, and check the real cost after Phase 1 against this estima
 - `cargo test` stays green after every phase. Phase 1 changes no behaviour: run the app and
   exercise stage / commit, Explorer operations, the terminal and language servers.
 - `scry-proto`: round-trip tests for every message and for the framing.
+- `scry-server/tests/ssh.rs` (opt-in, `--ignored`): the same over real `ssh` to a host named by
+  `SCRY_TEST_SSH`, with the server built for it: install, status after a write, a terminal and an
+  unsaved buffer surviving a disconnect. Passed against a Debian x86_64 container running `sshd`,
+  with the server cross-built by `cargo zigbuild`.
+- `scry-server/tests/stdio.rs`: the launcher with a local shell standing in for `ssh` and a
+  temporary home: the first launch uploads the server, a login banner is skipped, the daemon
+  outlives the connection, and the next launch finds the binary and the unsaved buffer.
 - `scry-server/tests/`: drive a server over an in-memory stream against
   `scry_core::repository::tests::temp_repo()`. Check status after a write, the `RepoChanged`
   event, stage and commit, a dirty buffer surviving a client reconnect, and a terminal snapshot

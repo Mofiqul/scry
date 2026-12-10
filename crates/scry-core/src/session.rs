@@ -23,6 +23,9 @@ impl Default for Session {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TabState {
+    /// The SSH host the project is on (client-server.md 6.1); `None` for this machine.
+    pub host: Option<String>,
+    /// The project's folder, on its host.
     pub path: PathBuf,
     /// `true` for inline, `false` for side by side.
     pub inline: bool,
@@ -43,7 +46,7 @@ pub struct TabState {
 
 impl Default for TabState {
     fn default() -> Self {
-        Self { path: PathBuf::new(), inline: false, show_files: true, show_agent: true, files_width: 280.0, agent_width: 400.0, tree: false, explorer: false, files: Vec::new(), active_file: None, recent: Vec::new() }
+        Self { host: None, path: PathBuf::new(), inline: false, show_files: true, show_agent: true, files_width: 280.0, agent_width: 400.0, tree: false, explorer: false, files: Vec::new(), active_file: None, recent: Vec::new() }
     }
 }
 
@@ -97,7 +100,8 @@ impl Session {
         let mut active = 0;
         let mut tabs = Vec::new();
         for (i, tab) in self.tabs.iter().enumerate() {
-            if tab.path.is_dir() {
+            // A remote folder can't be checked from here; its server says if it's gone.
+            if tab.host.is_some() || tab.path.is_dir() {
                 if i == self.active {
                     active = tabs.len();
                 }

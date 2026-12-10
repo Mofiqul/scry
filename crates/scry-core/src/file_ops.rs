@@ -174,6 +174,59 @@ pub fn copy_external(root: &Path, source: &Path, into: &str) -> Result<String, S
     Ok(join(into, &name))
 }
 
+/// A file or folder dropped from Finder onto a remote tree, read on the client to be written by
+/// the server (client-server.md 4.5): its entries as paths inside it (`""` is the dropped file
+/// itself), with their bytes, or `None` for folders. Symlinks are skipped.
+pub fn read_upload(source: &Path) -> std::io::Result<Vec<(String, Option<Vec<u8>>)>> {
+    fn walk(dir: &Path, prefix: &str, out: &mut Vec<(String, Option<Vec<u8>>)>) -> std::io::Result<()> {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect::<Result<_, _>>()?;
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else { continue };
+            let path = join(prefix, &name);
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                out.push((path.clone(), None));
+                walk(&entry.path(), &path, out)?;
+            } else if kind.is_file() {
+                out.push((path, Some(std::fs::read(entry.path())?)));
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    if source.is_dir() {
+        out.push((String::new(), None));
+        walk(source, "", &mut out)?;
+    } else {
+        out.push((String::new(), Some(std::fs::read(source)?)));
+    }
+    Ok(out)
+}
+
+/// Writes an upload (`read_upload`'s entries) named `name` into the folder `into`, under an
+/// unused name as `copy_external` picks. Returns its relative path.
+pub fn write_upload(root: &Path, into: &str, name: &str, entries: &[(String, Option<Vec<u8>>)]) -> Result<String, String> {
+    if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+        return Err(format!("Can't copy {name}"));
+    }
+    let target = parent_path(root, into);
+    std::fs::create_dir_all(&target).map_err(|e| io_error("create the folder", &target, e))?;
+    let name = if target.join(name).symlink_metadata().is_ok() { free_copy_name(&target, name) } else { name.to_string() };
+    let dest = target.join(&name);
+    for (path, data) in entries {
+        if path.split('/').any(|part| part == ".." || part == ".") || path.starts_with('/') {
+            return Err(format!("Can't copy {path}"));
+        }
+        let file = if path.is_empty() { dest.clone() } else { dest.join(path) };
+        match data {
+            None => std::fs::create_dir_all(&file).map_err(|e| io_error("create the folder", &file, e))?,
+            Some(bytes) => std::fs::write(&file, bytes).map_err(|e| io_error("copy", &file, e))?,
+        }
+    }
+    Ok(join(into, &name))
+}
+
 /// Moves `from` into the folder `into`. Returns the new relative path.
 pub fn move_path(root: &Path, from: &str, into: &str) -> Result<String, String> {
     if is_within(into, from) {
@@ -252,6 +305,33 @@ pub fn move_to_trash(path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uploads_write_files_and_folders_under_unused_names() {
+        let source = temp("scry-upload-src");
+        std::fs::create_dir_all(source.join("dir/sub")).unwrap();
+        std::fs::write(source.join("dir/a.txt"), "a").unwrap();
+        std::fs::write(source.join("dir/sub/b.txt"), "b").unwrap();
+        std::fs::write(source.join("one.txt"), "1").unwrap();
+        let root = temp("scry-upload-dst");
+        std::fs::write(root.join("one.txt"), "taken").unwrap();
+
+        let folder = read_upload(&source.join("dir")).unwrap();
+        assert_eq!(folder.iter().map(|(p, d)| (p.as_str(), d.is_some())).collect::<Vec<_>>(), [("", false), ("a.txt", true), ("sub", false), ("sub/b.txt", true)]);
+        assert_eq!(write_upload(&root, "", "dir", &folder).unwrap(), "dir");
+        assert_eq!(std::fs::read_to_string(root.join("dir/sub/b.txt")).unwrap(), "b");
+
+        let file = read_upload(&source.join("one.txt")).unwrap();
+        let copy = write_upload(&root, "", "one.txt", &file).unwrap();
+        assert_ne!(copy, "one.txt", "an existing name gets a free one");
+        assert_eq!(std::fs::read_to_string(root.join(&copy)).unwrap(), "1");
+        assert_eq!(std::fs::read_to_string(root.join("one.txt")).unwrap(), "taken");
+
+        assert!(write_upload(&root, "", "../x", &file).is_err());
+        assert!(write_upload(&root, "", "x", &[("../escape".into(), Some(vec![]))]).is_err());
+        let _ = std::fs::remove_dir_all(&source);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     fn temp(prefix: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("scry-file-ops-{prefix}-{}", std::process::id()));

@@ -4,12 +4,12 @@
 //! everything here is usable from any thread.
 
 use std::collections::HashMap;
-use std::io::{self, BufReader};
+use std::io::{self, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::process::Child;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::{Duration, Instant};
 
 use futures::channel::{mpsc as async_mpsc, oneshot};
 use scry_core::WatchEvent;
@@ -36,7 +36,9 @@ struct Routes {
 }
 
 pub struct Connection {
-    writer: Mutex<UnixStream>,
+    writer: Mutex<Box<dyn Write + Send>>,
+    /// `ssh` for a remote host; killed with the connection.
+    process: Mutex<Option<Child>>,
     next_id: AtomicU64,
     routes: Mutex<Routes>,
     /// What the server had when this client attached.
@@ -53,22 +55,11 @@ impl Connection {
     /// Connects to the daemon at `socket`, starting it (`scry --server-daemon`) if nothing
     /// answers (5.1).
     pub fn connect_or_start(socket: &Path) -> Result<Arc<Connection>, String> {
-        match UnixStream::connect(socket) {
-            Ok(stream) => return Self::handshake(stream),
-            Err(e) if !matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => {
-                return Err(format!("Couldn't connect to the Scry server at {}: {e}", socket.display()));
-            }
-            Err(_) => {}
-        }
-        start_daemon(socket)?;
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            match UnixStream::connect(socket) {
-                Ok(stream) => return Self::handshake(stream),
-                Err(e) if Instant::now() >= deadline => return Err(format!("The Scry server didn't start: {e}")),
-                Err(_) => std::thread::sleep(Duration::from_millis(20)),
-            }
-        }
+        let stream = scry_server::connect_or_start(socket, || {
+            let exe = std::env::current_exe()?;
+            scry_server::start_detached(&exe, &["--server-daemon".as_ref(), socket.as_os_str()])
+        })?;
+        Self::handshake(stream)
     }
 
     /// Connects to a daemon that's already running; `None` if none answers.
@@ -76,14 +67,20 @@ impl Connection {
         UnixStream::connect(socket).ok().map(Self::handshake)
     }
 
-    /// Says hello on a fresh stream and starts the reader thread.
+    /// Says hello on a fresh socket and starts the reader thread.
     pub fn handshake(stream: UnixStream) -> Result<Arc<Connection>, String> {
+        let writer = stream.try_clone().map_err(|e| format!("Couldn't talk to the Scry server: {e}"))?;
+        Self::handshake_io(Box::new(stream), Box::new(writer), None)
+    }
+
+    /// Says hello over any byte streams (`ssh`'s stdout and stdin, with its process) and starts
+    /// the reader thread.
+    pub fn handshake_io(reader: Box<dyn Read + Send>, mut writer: Box<dyn Write + Send>, process: Option<Child>) -> Result<Arc<Connection>, String> {
         let io_error = |e: io::Error| format!("Couldn't talk to the Scry server: {e}");
-        let mut writer = stream.try_clone().map_err(io_error)?;
         Frame::message(&ClientMessage::Hello { protocol_version: PROTOCOL_VERSION, client_version: VERSION.into() })
             .write_to(&mut writer)
             .map_err(io_error)?;
-        let mut reader = BufReader::new(stream);
+        let mut reader = BufReader::new(reader);
         let welcome = match Frame::read_from(&mut reader).map_err(io_error)? {
             Some(Frame::Message(body)) => match scry_proto::decode::<ServerMessage>(&body).map_err(io_error)? {
                 ServerMessage::Welcome(welcome) => welcome,
@@ -96,6 +93,7 @@ impl Connection {
         let restored_terminals = Mutex::new(welcome.terminals.clone());
         let connection = Arc::new(Connection {
             writer: Mutex::new(writer),
+            process: Mutex::new(process),
             next_id: AtomicU64::new(1),
             routes: Mutex::default(),
             welcome,
@@ -110,7 +108,7 @@ impl Connection {
         Ok(connection)
     }
 
-    fn read_loop(&self, mut reader: BufReader<UnixStream>) {
+    fn read_loop(&self, mut reader: BufReader<Box<dyn Read + Send>>) {
         while let Ok(Some(frame)) = Frame::read_from(&mut reader) {
             let mut routes = self.routes.lock().unwrap();
             match frame {
@@ -158,11 +156,28 @@ impl Connection {
         // Dropping every route fails the pending requests and ends every stream.
         let mut routes = self.routes.lock().unwrap();
         *routes = Routes { closed: true, ..Routes::default() };
+        drop(routes);
+        if let Some(mut process) = self.process.lock().unwrap().take() {
+            let _ = process.kill();
+            let _ = process.wait();
+        }
+    }
+
+    /// Whether the server has gone (a new request would fail at once).
+    pub fn is_closed(&self) -> bool {
+        self.routes.lock().unwrap().closed
     }
 
     /// The unsaved text the server kept for `path`, once (4.6).
     pub fn take_buffer(&self, path: &Path) -> Option<String> {
         self.restored_buffers.lock().unwrap().remove(path)
+    }
+
+    /// A project tab detached (5.2): its terminals and unsaved text wait here for the folder to be
+    /// reopened, as if they had been in the welcome.
+    pub fn keep_for_later(&self, root: &Path, terminals: Vec<u64>, buffers: Vec<(std::path::PathBuf, String)>) {
+        self.restored_terminals.lock().unwrap().extend(terminals.into_iter().map(|id| scry_proto::TerminalInfo { id, root: root.to_path_buf() }));
+        self.restored_buffers.lock().unwrap().extend(buffers);
     }
 
     /// The terminals that were running in `root` when this client attached, once (4.7).
@@ -227,25 +242,6 @@ impl Connection {
     pub fn unroute_lsp(&self, id: u64) {
         self.routes.lock().unwrap().lsp.remove(&id);
     }
-}
-
-/// Starts the daemon: this same binary with `--server-daemon`, in its own process group with no
-/// terminal, so it outlives the window (5.1, 5.3).
-fn start_daemon(socket: &Path) -> Result<(), String> {
-    use std::os::unix::process::CommandExt as _;
-    use std::process::{Command, Stdio};
-    let exe = std::env::current_exe().map_err(|e| format!("Couldn't find Scry's own binary: {e}"))?;
-    Command::new(exe)
-        .arg("--server-daemon")
-        .arg(socket)
-        .current_dir("/")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("Couldn't start the Scry server: {e}"))
 }
 
 /// A language server's output, read from the tunnel (client-server.md 4.8).

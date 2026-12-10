@@ -37,6 +37,8 @@ pub enum FileEditorEvent {
     OpenLocation { path: PathBuf, line: usize, character: usize },
     /// The Markdown preview opened or closed (the tab bar's preview button follows it).
     PreviewChanged,
+    /// The file changed on disk while the tab has unsaved edits: the project asks what to do.
+    DiskConflict,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,6 +161,10 @@ pub struct FileEditor {
     _git_base_task: Option<gpui::Task<()>>,
     /// Sends the unsaved text to the server a moment after the last edit (client-server.md 4.6).
     _buffer_sync: Option<gpui::Task<()>>,
+    /// The disk check in flight (async: a round trip to the server, client-server.md 3).
+    _disk_check: Option<gpui::Task<()>>,
+    /// Bumped by every save and load, so a disk check that started before one is ignored.
+    disk_generation: u64,
     /// Markdown preview (spec 9.6): off, beside the editor (⌘K V), or alone (⌘⇧V).
     preview: Preview,
     /// The tab's own focus (the preview alone has no editor to hold it).
@@ -189,7 +195,7 @@ impl FileEditor {
         let abs = backend.root().join(&path);
         let language = scry_core::highlight::language_name(&path).unwrap_or("text");
         let path_for_language = path.clone();
-        let mut this = Self { path, abs, state: None, blocked: None, saved: String::new(), dirty: false, deleted: false, applying: false, conflict: None, vim: Vim::editable(), applied_caret: None, applied_selection: None, click_count: 0, right_click_at: Default::default(), context_menu: None, _intercept: None, language: scry_core::highlight::language_name(&path_for_language), lsp, _lsp_sync: None, provider: None, rename: None, _rename_task: None, completion: None, completer: None, _completion_task: None, own_edit: None, hover: None, _hover_task: None, hover_pending: None, _hover_close: None, backend, git_base: None, gutter: None, _gutter_task: None, _git_base_task: None, _buffer_sync: None, preview: Preview::Off, focus_handle: cx.focus_handle(), after_cmd_k: false, md_preview: crate::markdown_preview::MarkdownPreview::new(), split: 0.5, split_dragging: false, split_bounds: Default::default(), last_editor_line: None, last_preview_line: None, editor_settle: 0, preview_settle: 0, preview_text_changed: false };
+        let mut this = Self { path, abs, state: None, blocked: None, saved: String::new(), dirty: false, deleted: false, applying: false, conflict: None, vim: Vim::editable(), applied_caret: None, applied_selection: None, click_count: 0, right_click_at: Default::default(), context_menu: None, _intercept: None, language: scry_core::highlight::language_name(&path_for_language), lsp, _lsp_sync: None, provider: None, rename: None, _rename_task: None, completion: None, completer: None, _completion_task: None, own_edit: None, hover: None, _hover_task: None, hover_pending: None, _hover_close: None, backend, git_base: None, gutter: None, _gutter_task: None, _git_base_task: None, _buffer_sync: None, _disk_check: None, disk_generation: 0, preview: Preview::Off, focus_handle: cx.focus_handle(), after_cmd_k: false, md_preview: crate::markdown_preview::MarkdownPreview::new(), split: 0.5, split_dragging: false, split_bounds: Default::default(), last_editor_line: None, last_preview_line: None, editor_settle: 0, preview_settle: 0, preview_text_changed: false };
         let vim_mode = cx.global::<Settings>().config.vim_mode;
         match this.backend.read_text(&this.abs) {
             Ok(text) => {
@@ -284,6 +290,11 @@ impl FileEditor {
             })
             .ok();
         }));
+    }
+
+    /// The unsaved text, if there is any (a detaching project keeps it on the server).
+    pub fn unsaved_text(&self, cx: &gpui::App) -> Option<String> {
+        self.state.as_ref().filter(|_| self.dirty).map(|s| s.read(cx).value().to_string())
     }
 
     /// The tab is closing without saving: the server forgets its unsaved text.
@@ -1369,6 +1380,7 @@ impl FileEditor {
         let Some(state) = &self.state else { return Ok(()) };
         let text = state.read(cx).value().to_string();
         self.backend.write_atomic(&self.abs, &text).map_err(|e| format!("Couldn't save {}: {e}", self.path))?;
+        self.disk_generation += 1;
         self.saved = text;
         self.deleted = false;
         self.conflict = None;
@@ -1388,36 +1400,50 @@ impl FileEditor {
         Ok(())
     }
 
-    /// The file may have changed on disk (watcher refresh). Returns `true` when it changed while
-    /// the tab has unsaved edits, so the caller can ask what to do.
-    pub fn check_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    /// The file may have changed on disk (watcher refresh): reads it in the background, then
+    /// reloads it, marks it deleted, or (with unsaved edits) emits `DiskConflict` so the caller can
+    /// ask what to do.
+    pub fn check_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Staging, commits and checkouts change the gutter's base.
         self.refresh_git_base(cx);
-        if !self.backend.exists(&self.abs) {
+        let read = self.backend.read_disk(&self.abs);
+        let generation = self.disk_generation;
+        self._disk_check = Some(cx.spawn_in(window, async move |this, cx| {
+            let disk = read.await;
+            this.update_in(cx, |this, window, cx| {
+                if this.disk_generation == generation {
+                    this.apply_disk(disk, window, cx);
+                }
+            })
+            .ok();
+        }));
+    }
+
+    fn apply_disk(&mut self, disk: Option<Result<String, Blocked>>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(read) = disk else {
             if !self.deleted {
                 self.deleted = true;
                 cx.emit(FileEditorEvent::DirtyChanged);
                 cx.notify();
             }
-            return false;
-        }
+            return;
+        };
         if self.deleted {
             self.deleted = false;
             cx.notify();
         }
-        let Ok(text) = self.backend.read_text(&self.abs) else { return false };
+        let Ok(text) = read else { return };
         if text == self.saved {
-            return false;
+            return;
         }
         if self.dirty {
-            if self.conflict.as_ref() == Some(&text) {
-                return false; // already asked about this version
+            if self.conflict.as_ref() != Some(&text) {
+                self.conflict = Some(text);
+                cx.emit(FileEditorEvent::DiskConflict);
             }
-            self.conflict = Some(text);
-            return true;
+            return;
         }
         self.load(text, window, cx);
-        false
     }
 
     /// Replaces the buffer with the disk version (also used for "Reload" after a conflict).
@@ -1436,6 +1462,7 @@ impl FileEditor {
             state.set_cursor_position(cursor, window, cx);
         });
         self.applying = false;
+        self.disk_generation += 1;
         self.saved = text;
         self.send_text(cx);
         self.update_gutter(cx);
@@ -2323,6 +2350,59 @@ mod tests {
         assert_eq!(shown(&mut vcx), None);
         vcx.simulate_keystrokes("escape");
         assert_eq!(vcx.update(|_, cx| editor.read(cx).vim.mode), Mode::Normal);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The disk check runs off the UI thread: a clean tab reloads, an edited one reports a
+    /// conflict once per disk version, and a deleted file is marked.
+    #[gpui::test]
+    fn disk_changes_reload_or_raise_a_conflict(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let dir = std::env::temp_dir().join(format!("scry-disk-check-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(crate::settings::Settings::defaults());
+            crate::theme::Theme::dark_2026().install(cx);
+        });
+        let root = dir.clone();
+        let window = cx.add_window(move |window, cx| FileEditor::new(crate::backend::test_backend(&root, cx), "a.txt".into(), None, window, cx));
+        let editor = window.root(cx).unwrap();
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let conflicts = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = conflicts.clone();
+        vcx.update(|_, cx| {
+            cx.subscribe(&editor, move |_, event, _| {
+                if matches!(event, FileEditorEvent::DiskConflict) {
+                    seen.set(seen.get() + 1);
+                }
+            })
+            .detach()
+        });
+        let check = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|window, cx| editor.update(cx, |e, cx| e.check_disk(window, cx)));
+            for _ in 0..10 {
+                vcx.run_until_parked();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+
+        std::fs::write(dir.join("a.txt"), "two\n").unwrap();
+        check(&mut vcx);
+        assert_eq!(text_of(&editor, &mut vcx), "two\n", "a clean tab follows the disk");
+
+        vcx.update(|window, cx| editor.update(cx, |e, cx| e.replace(0..0, "edit ".into(), window, cx)));
+        std::fs::write(dir.join("a.txt"), "three\n").unwrap();
+        check(&mut vcx);
+        check(&mut vcx);
+        assert_eq!(conflicts.get(), 1, "asked once for this disk version");
+        assert_eq!(text_of(&editor, &mut vcx), "edit two\n", "unsaved edits are kept");
+
+        std::fs::remove_file(dir.join("a.txt")).unwrap();
+        check(&mut vcx);
+        assert!(vcx.update(|_, cx| editor.read(cx).deleted));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

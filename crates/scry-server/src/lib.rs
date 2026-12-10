@@ -6,6 +6,7 @@
 //! Plain threads, no async runtime: one reader and one writer per connection, a thread per slow
 //! request, and one per terminal (`terminal.rs`).
 
+pub mod launch;
 mod terminal;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -29,8 +30,9 @@ use crate::terminal::TerminalHandle;
 pub const IDLE_EXIT: Duration = Duration::from_secs(10 * 60);
 
 /// The daemon's socket: `server.sock` next to `config.toml` (`server-dev.sock` in debug builds).
+/// A config path too long for a socket falls back to a short name in the temp folder.
 pub fn socket_path() -> Option<PathBuf> {
-    scry_core::Config::instance_file("server", "sock")
+    scry_core::Config::instance_file("server", "sock").map(scry_core::ipc::short_enough)
 }
 
 /// Where the layout snapshot is kept between server runs (4.3).
@@ -245,6 +247,82 @@ pub fn run_daemon(socket: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Connects to the daemon at `socket`, running `start` to launch it if nothing answers, then
+/// retrying for a few seconds (client-server.md 5.1).
+pub fn connect_or_start(socket: &Path, start: impl FnOnce() -> std::io::Result<()>) -> Result<UnixStream, String> {
+    use std::io::ErrorKind;
+    use std::os::unix::fs::MetadataExt as _;
+    // A socket in a shared temp folder must be our own, not one another user put there.
+    // SAFETY: geteuid has no preconditions.
+    if let Ok(meta) = std::fs::symlink_metadata(socket)
+        && meta.uid() != unsafe { libc::geteuid() }
+    {
+        return Err(format!("{} belongs to another user", socket.display()));
+    }
+    match UnixStream::connect(socket) {
+        Ok(stream) => return Ok(stream),
+        Err(e) if !matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
+            return Err(format!("Couldn't connect to the Scry server at {}: {e}", socket.display()));
+        }
+        Err(_) => {}
+    }
+    start().map_err(|e| format!("Couldn't start the Scry server: {e}"))?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match UnixStream::connect(socket) {
+            Ok(stream) => return Ok(stream),
+            Err(e) if Instant::now() >= deadline => return Err(format!("The Scry server didn't start: {e}")),
+            Err(_) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+}
+
+/// Starts `program args` detached: its own process group, no terminal, in `/`, so it outlives
+/// whoever started it.
+pub fn start_detached(program: &Path, args: &[&std::ffi::OsStr]) -> std::io::Result<()> {
+    use std::os::unix::process::CommandExt as _;
+    Command::new(program)
+        .args(args)
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .map(|_| ())
+}
+
+/// `scry-server --stdio` (client-server.md 6.2): connects to this machine's daemon (starting it),
+/// writes the greeting, then copies bytes between stdin/stdout and the daemon until either side
+/// closes.
+pub fn run_stdio(socket: &Path) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let stream = connect_or_start(socket, || start_detached(&exe, &["--daemon".as_ref(), "--socket".as_ref(), socket.as_os_str()]))?;
+    let mut stdout = std::io::stdout().lock();
+    stdout.write_all(scry_proto::STDIO_GREETING).and_then(|_| stdout.flush()).map_err(err)?;
+    proxy(std::io::stdin(), stdout, stream).map_err(err)
+}
+
+/// Copies `input` to `stream` and `stream` to `output` until one side ends.
+pub fn proxy(mut input: impl Read + Send + 'static, mut output: impl Write, stream: UnixStream) -> std::io::Result<()> {
+    let mut to_daemon = stream.try_clone()?;
+    std::thread::Builder::new().name("scry-stdio-in".into()).spawn(move || {
+        let _ = std::io::copy(&mut input, &mut to_daemon);
+        // The client went away: the daemon sees the connection close.
+        let _ = to_daemon.shutdown(std::net::Shutdown::Both);
+    })?;
+    let mut from_daemon = stream;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = from_daemon.read(&mut buf)?;
+        if n == 0 {
+            return Ok(());
+        }
+        output.write_all(&buf[..n])?;
+        output.flush()?;
+    }
+}
+
 /// Binds the socket with only the user able to connect. A leftover socket nobody answers on is
 /// replaced; one that answers means a daemon is already running.
 fn bind(socket: &Path) -> std::io::Result<UnixListener> {
@@ -318,7 +396,7 @@ impl Connection {
     fn handle(&self, request_id: u64, request: Request) -> Option<Result<Value, String>> {
         let repo = |root: &PathBuf| Repository::new(root.clone());
         Some(match request {
-            Request::Open { path } => Repository::discover(&path)
+            Request::Open { path } => Repository::discover(&expand_home(&path))
                 .map_err(err)
                 .and_then(|repo| ok(Opened { root: repo.root().to_path_buf(), name: repo.name() })),
             Request::LayoutSet { toml } => {
@@ -353,6 +431,7 @@ impl Connection {
             Request::ReadText { path } => ok(file_ops::read_text(&path)),
             Request::WriteAtomic { path, text } => file_ops::write_atomic(&path, &text).map_err(err).and_then(ok),
             Request::Exists { path } => ok(path.exists()),
+            Request::ReadDisk { path } => ok(path.exists().then(|| file_ops::read_text(&path))),
             Request::IsFile { path } => ok(path.is_file()),
             Request::Create { root, parent, name, folder } => {
                 if folder { file_ops::create_folder(&root, &parent, &name) } else { file_ops::create_file(&root, &parent, &name) }.and_then(ok)
@@ -368,6 +447,13 @@ impl Connection {
                 .map(|source| file_ops::copy_external(&root, source, &into).map(|path| (path, source.is_dir())))
                 .collect::<Vec<_>>()),
             Request::Trash { root, path } => file_ops::move_to_trash(&root.join(&path)).map_err(err).and_then(ok),
+            Request::Upload { root, into, items } => ok(items
+                .iter()
+                .map(|item| {
+                    let is_dir = item.entries.first().is_some_and(|(path, data)| path.is_empty() && data.is_none());
+                    file_ops::write_upload(&root, &into, &item.name, &item.entries).map(|path| (path, is_dir))
+                })
+                .collect::<Vec<_>>()),
 
             Request::Watch { root } => {
                 let id = self.shared.next_id();
@@ -506,6 +592,15 @@ fn generate_commit_message(root: &Path, setting: Option<String>) -> Result<Strin
     let (program, args) = cm::command(setting.as_deref(), path.as_deref())
         .ok_or("No commit message command: set commit_message_command in config.toml (or install Claude Code)")?;
     cm::generate(root, &program, &args, &changes)
+}
+
+/// `~` and `~/…` as the user's home (remote paths given as `ssh://host/~/repo`).
+fn expand_home(path: &Path) -> PathBuf {
+    let home = || std::env::var_os("HOME").map(PathBuf::from);
+    match path.strip_prefix("~") {
+        Ok(rest) => home().map(|h| h.join(rest)).unwrap_or_else(|| path.to_path_buf()),
+        Err(_) => path.to_path_buf(),
+    }
 }
 
 /// Writes atomically (temp file + rename).

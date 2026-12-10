@@ -8,6 +8,7 @@ mod diff_view;
 mod editor_area;
 mod file_editor;
 mod file_icons_table;
+mod hosts;
 mod hover;
 mod markdown_highlight;
 mod markdown_preview;
@@ -58,6 +59,8 @@ fn main() {
             std::process::exit(kill_server());
         } else if arg == "--new-instance" {
             new_instance = true;
+        } else if hosts::Location::is_remote_arg(&arg) {
+            paths.push(PathBuf::from(&arg)); // ssh://host/path (client-server.md 6.1)
         } else if let Ok(path) = PathBuf::from(&arg).canonicalize() {
             paths.push(path);
         }
@@ -104,7 +107,7 @@ fn main() {
         gpui_kit::init(cx);
         Theme::dark_2026().install(cx);
         cx.set_global(Settings::load(cx));
-        cx.set_global(backend::ServerConnection(server));
+        cx.set_global(hosts::Hosts::new(server));
         actions::bind_keys(cx);
         text_input::bind_keys(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());

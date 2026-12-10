@@ -110,6 +110,11 @@ impl TerminalView {
         view
     }
 
+    /// The server's id for the shell, while it's running there (a detached project keeps it).
+    pub fn running_server_id(&self) -> Option<u64> {
+        self.session.as_ref().filter(|s| !s.exited).and_then(|s| s.channel.server_id())
+    }
+
     /// Ends the shell on purpose (its tab or project is closing). Detaching just drops the view.
     pub fn kill(&mut self) {
         if let Some(session) = &mut self.session {

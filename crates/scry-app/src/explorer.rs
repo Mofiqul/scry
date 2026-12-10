@@ -692,6 +692,9 @@ impl Explorer {
     }
 
     fn on_reveal(&mut self, _: &RevealInFinder, _: &mut Window, cx: &mut Context<Self>) {
+        if self.backend.is_remote() {
+            return;
+        }
         if let Some((path, _, _)) = self.selected_info() {
             cx.emit(ExplorerEvent::Reveal(path));
         }
@@ -768,7 +771,8 @@ impl Explorer {
             Some(("New Folder", Box::new(NewFolder), false)),
             None,
             Some(("Open to Side", Box::new(OpenToSide), root || is_dir)),
-            Some((reveal, Box::new(RevealInFinder), false)),
+            // A remote project's files aren't on this machine (client-server.md 3).
+            Some((reveal, Box::new(RevealInFinder), self.backend.is_remote())),
             None,
             Some(("Cut", Box::new(CutFile), root)),
             Some(("Copy", Box::new(CopyFile), root)),

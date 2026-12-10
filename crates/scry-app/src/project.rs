@@ -353,8 +353,12 @@ impl Project {
         project
     }
 
+    /// The tab title: the folder's name, and the host for a remote project (6.1).
     pub fn name(&self) -> String {
-        self.backend.name()
+        match self.backend.host() {
+            Some(host) => format!("{} — {host}", self.backend.name()),
+            None => self.backend.name(),
+        }
     }
 
     pub fn branch(&self) -> String {
@@ -496,6 +500,23 @@ impl Project {
     fn watch_file_editor(&mut self, editor: &Entity<FileEditor>, window: &mut Window, cx: &mut Context<Self>) {
         cx.subscribe_in(editor, window, |this, editor, event, window, cx| match event {
             FileEditorEvent::DirtyChanged | FileEditorEvent::PreviewChanged => cx.notify(),
+            FileEditorEvent::DiskConflict => {
+                let name = editor.read(cx).name().to_string();
+                let answer = window.prompt(
+                    gpui::PromptLevel::Warning,
+                    &format!("{name} changed on disk."),
+                    Some("You have unsaved changes in this file. Reload it from disk and lose them?"),
+                    &["Keep My Changes", "Reload"],
+                    cx,
+                );
+                let editor = editor.clone();
+                cx.spawn_in(window, async move |_, cx| {
+                    if answer.await == Ok(1) {
+                        editor.update_in(cx, |e, window, cx| e.reload(window, cx)).ok();
+                    }
+                })
+                .detach();
+            }
             FileEditorEvent::Message(text, error) => this.show_message(text.clone(), *error, cx),
             FileEditorEvent::Close => {
                 if let Some(index) = this.tab_of(editor) {
@@ -771,7 +792,8 @@ impl Project {
         }
     }
 
-    /// After a refresh: open files reload when changed on disk; unsaved ones ask first.
+    /// After a refresh: open files reload when changed on disk; unsaved ones ask first (their
+    /// `DiskConflict`).
     fn check_open_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let editors: Vec<Entity<FileEditor>> = self
             .editor_tabs
@@ -783,23 +805,7 @@ impl Project {
             })
             .collect();
         for editor in editors {
-            let conflict = editor.update(cx, |e, cx| e.check_disk(window, cx));
-            if conflict {
-                let name = editor.read(cx).name().to_string();
-                let answer = window.prompt(
-                    gpui::PromptLevel::Warning,
-                    &format!("{name} changed on disk."),
-                    Some("You have unsaved changes in this file. Reload it from disk and lose them?"),
-                    &["Keep My Changes", "Reload"],
-                    cx,
-                );
-                cx.spawn_in(window, async move |_, cx| {
-                    if answer.await == Ok(1) {
-                        editor.update_in(cx, |e, window, cx| e.reload(window, cx)).ok();
-                    }
-                })
-                .detach();
-            }
+            editor.update(cx, |e, cx| e.check_disk(window, cx));
         }
     }
 
@@ -1068,6 +1074,34 @@ impl Project {
         cx.notify();
     }
 
+    /// What closing would end: the shells running on a server, and the unsaved files (5.2).
+    pub fn work_in_progress(&self, cx: &gpui::App) -> (usize, usize) {
+        let terminals = self.terminals.iter().filter(|t| t.read(cx).running_server_id().is_some()).count();
+        let unsaved = self.file_editors().filter(|e| e.read(cx).is_dirty()).count();
+        (terminals, unsaved)
+    }
+
+    fn file_editors(&self) -> impl Iterator<Item = &Entity<FileEditor>> {
+        self.editor_tabs.tabs.iter().filter_map(|t| match &t.item {
+            EditorItem::File(editor) => Some(editor),
+            EditorItem::Diff(_) | EditorItem::Commit { .. } => None,
+        })
+    }
+
+    /// The project tab is closing but its work goes on (5.2): the shells keep running and the
+    /// unsaved text stays on the server, both picked up when the folder is opened again.
+    pub fn detach(&mut self, cx: &mut Context<Self>) {
+        let terminals = self.terminals.iter().filter_map(|t| t.read(cx).running_server_id()).collect();
+        let buffers = self
+            .file_editors()
+            .filter_map(|e| {
+                let editor = e.read(cx);
+                editor.unsaved_text(cx).map(|text| (editor.abs_path().to_path_buf(), text))
+            })
+            .collect();
+        self.backend.keep_for_later(terminals, buffers);
+    }
+
     /// The project tab is closing (not detaching): its terminals end and the server forgets its
     /// unsaved buffers.
     pub fn shut_down(&mut self, cx: &mut Context<Self>) {
@@ -1178,6 +1212,7 @@ impl Project {
 
     pub fn tab_state(&self, cx: &gpui::App) -> TabState {
         TabState {
+            host: self.backend.host().map(str::to_string),
             path: self.backend.root().to_path_buf(),
             inline: self.diff_mode == DiffMode::Inline,
             show_files: self.show_files,

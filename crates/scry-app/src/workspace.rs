@@ -10,6 +10,7 @@ use scry_core::{Session, TabState, WindowState};
 
 use crate::actions::*;
 use crate::backend::Backend;
+use crate::hosts::{Hosts, Location};
 use crate::project::{DiffMode, Project};
 use crate::tab_strip::{TabInfo, TabStrip};
 use crate::icons::{self, icon};
@@ -34,6 +35,8 @@ pub struct Workspace {
     /// The session as last scheduled for saving (cheap to compare on every redraw).
     last_snapshot: Option<Session>,
     _save_task: Option<gpui::Task<()>>,
+    /// Hosts being connected to over SSH, with the projects to open once they are (6.1).
+    connecting: std::collections::HashMap<String, Vec<(Location, Option<TabState>)>>,
 }
 
 impl Workspace {
@@ -75,6 +78,7 @@ impl Workspace {
             last_saved: String::new(),
             last_snapshot: None,
             _save_task: None,
+            connecting: Default::default(),
         }
     }
 
@@ -84,12 +88,8 @@ impl Workspace {
     pub fn restore(&mut self, session: &Session, window: &mut Window, cx: &mut Context<Self>) {
         let (tabs, active) = session.existing_tabs();
         for tab in &tabs {
-            self.open_path(&tab.path, window, cx);
-            if let Some(project) = self.projects.last().cloned() {
-                if project.read(cx).backend.root() == tab.path {
-                    project.update(cx, |p, cx| p.apply_tab_state(tab, window, cx));
-                }
-            }
+            let location = Location { host: tab.host.clone(), path: tab.path.clone() };
+            self.open_location(location, Some(tab.clone()), window, cx);
         }
         if active < self.projects.len() {
             self.activate(active, cx);
@@ -138,7 +138,7 @@ impl Workspace {
         if text == self.last_saved {
             return;
         }
-        if let Some(connection) = cx.try_global::<crate::backend::ServerConnection>().and_then(|s| s.0.as_ref()) {
+        if let Some(connection) = cx.try_global::<Hosts>().and_then(|h| h.local.as_ref()) {
             let layout = Session { window: None, ..session.clone() };
             connection.notify(scry_proto::Request::LayoutSet { toml: layout.to_toml() });
         }
@@ -200,9 +200,28 @@ impl Workspace {
         (tabs, self.active)
     }
 
-    /// Opens the repository containing `path` as a tab, or focuses its tab if already open.
+    /// Opens the repository containing `path` (or an `ssh://` location) as a tab, or focuses its
+    /// tab if already open.
     pub fn open_path(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
-        let backend = match Backend::open(path, cx) {
+        self.open_location(Location::parse(path), None, window, cx);
+    }
+
+    /// Opens a project, with its saved layout when restoring. A host not yet connected is
+    /// connected first, in the background (client-server.md 6.1).
+    pub fn open_location(&mut self, location: Location, state: Option<TabState>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(host) = location.host.clone() {
+            let connected = cx.try_global::<Hosts>().is_some_and(|h| h.connection(Some(&host)).is_some());
+            if !connected {
+                let waiting = self.connecting.entry(host.clone()).or_default();
+                waiting.push((location, state));
+                if waiting.len() == 1 {
+                    self.connect(host, window, cx);
+                }
+                cx.notify();
+                return;
+            }
+        }
+        let backend = match Backend::open(&location, cx) {
             Ok(backend) => backend,
             Err(message) => {
                 let _ = window.prompt(PromptLevel::Warning, "Can’t Open Folder", Some(&message), &["OK"], cx);
@@ -215,16 +234,50 @@ impl Workspace {
         }
         let project = cx.new(|cx| Project::new(backend, window, cx));
         cx.observe(&project, |_, _, cx| cx.notify()).detach();   // title and tabs follow project state
+        if let Some(state) = &state {
+            project.update(cx, |p, cx| p.apply_tab_state(state, window, cx));
+        }
         project.update(cx, |p, cx| p.focus_file_list(window, cx));
         self.projects.push(project);
         self.activate(self.projects.len() - 1, cx);
     }
 
-    /// Shows the folder picker; each chosen folder opens as a tab.
+    /// Connects to an SSH host off the UI thread, then opens the projects waiting for it.
+    fn connect(&mut self, host: String, window: &mut Window, cx: &mut Context<Self>) {
+        if !cx.has_global::<Hosts>() {
+            cx.set_global(Hosts::new(None));
+        }
+        self.show_message(format!("Connecting to {host}…"), false, cx);
+        let task = cx.background_executor().spawn({
+            let host = host.clone();
+            async move { crate::hosts::connect_ssh(&host) }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            this.update_in(cx, |this, window, cx| {
+                let waiting = this.connecting.remove(&host).unwrap_or_default();
+                match result {
+                    Ok(connection) => {
+                        cx.global::<Hosts>().add(host, connection);
+                        for (location, state) in waiting {
+                            this.open_location(location, state, window, cx);
+                        }
+                    }
+                    Err(error) => {
+                        let _ = window.prompt(PromptLevel::Warning, &format!("Can’t connect to {host}"), Some(&error), &["OK"], cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// Quit Server (client-server.md 5.2): stops the daemon, and with it every terminal and the
     /// unsaved buffers it kept, then quits. Asks first.
     fn quit_server(&mut self, _: &QuitServer, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(connection) = cx.try_global::<crate::backend::ServerConnection>().and_then(|s| s.0.clone()) else {
+        let Some(connection) = cx.try_global::<Hosts>().and_then(|h| h.local.clone()) else {
             cx.quit();
             return;
         };
@@ -249,6 +302,7 @@ impl Workspace {
         .detach();
     }
 
+    /// Shows the folder picker; each chosen folder opens as a tab.
     pub fn prompt_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -274,8 +328,9 @@ impl Workspace {
         }
     }
 
+    /// No project tabs, and none on the way from a host being connected.
     pub fn is_empty(&self) -> bool {
-        self.projects.is_empty()
+        self.projects.is_empty() && self.connecting.is_empty()
     }
 
     pub fn activate(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -294,12 +349,50 @@ impl Workspace {
         cx.notify();
     }
 
-    pub fn close(&mut self, index: usize, cx: &mut Context<Self>) {
-        if index >= self.projects.len() {
+    /// Closes a project tab. With shells running or unsaved edits on a server, asks whether to
+    /// detach (keep them for later) or stop them (client-server.md 5.2).
+    pub fn close(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(project) = self.projects.get(index).cloned() else { return };
+        let (terminals, unsaved) = project.read(cx).work_in_progress(cx);
+        if !project.read(cx).backend.can_detach() || (terminals == 0 && unsaved == 0) {
+            // Nothing to keep (or no server to keep it on): close for good.
+            self.remove_project(&project, true, cx);
             return;
         }
+        let plural = |n: usize, one: &str, many: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {many}") };
+        let mut parts = Vec::new();
+        if terminals > 0 {
+            parts.push(format!("{} still running", plural(terminals, "terminal is", "terminals are")));
+        }
+        if unsaved > 0 {
+            parts.push(format!("{} unsaved changes", plural(unsaved, "file has", "files have")));
+        }
+        let detail = format!(
+            "{}. Detach to keep them on the server: opening the folder again brings them back.",
+            parts.join(" and ")
+        );
+        let name = project.read(cx).name();
+        let answer = window.prompt(PromptLevel::Info, &format!("Close {name}?"), Some(&detail), &["Detach", "Stop and Close", "Cancel"], cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let stop = match answer.await {
+                Ok(0) => false,
+                Ok(1) => true,
+                _ => return,
+            };
+            this.update(cx, |this, cx| this.remove_project(&project, stop, cx)).ok();
+        })
+        .detach();
+    }
+
+    /// Takes a project tab away, stopping its work or detaching from it.
+    fn remove_project(&mut self, project: &Entity<Project>, stop: bool, cx: &mut Context<Self>) {
+        let Some(index) = self.projects.iter().position(|p| p == project) else { return };
         let project = self.projects.remove(index);
-        project.update(cx, |p, cx| p.shut_down(cx));
+        if stop {
+            project.update(cx, |p, cx| p.shut_down(cx));
+        } else {
+            project.update(cx, |p, cx| p.detach(cx));
+        }
         if self.active > index || self.active >= self.projects.len() {
             self.active = self.active.saturating_sub(1);
         }
@@ -327,7 +420,7 @@ impl Workspace {
             .cloned()
             .is_some_and(|project| project.update(cx, |p, cx| p.close_active_editor(window, cx)));
         if !closed_editor {
-            self.close(self.active, cx);
+            self.close(self.active, window, cx);
         }
     }
     fn on_save_file(&mut self, _: &SaveFile, _: &mut Window, cx: &mut Context<Self>) {

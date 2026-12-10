@@ -111,9 +111,9 @@ are built in, and language servers bundled inside installed VS Code extensions a
 
 Scry is splitting into a client (the window) and a server (the work), so you can close the window
 with your agents still running, reattach later, and work on remote machines over SSH or Tailscale.
-The design is in [`client-server.md`](client-server.md). The local half is built: the window talks
-to a background daemon that owns terminals, files and unsaved edits (2.1, 3.2); remote hosts are
-**Planned**.
+The design is in [`client-server.md`](client-server.md). The window talks to a background daemon
+that owns terminals, files and unsaved edits (2.1, 3.2), and opens projects on other machines over
+SSH (3.2); Tailscale's own listener is **Planned**.
 
 ### 1.2 Goals
 
@@ -129,7 +129,7 @@ to a background daemon that owns terminals, files and unsaved edits (2.1, 3.2); 
 - One window, many projects, each in a tab, restored on relaunch (3.1, 3.4)
 - An agent terminal beside every project (Article 12)
 - Detach and attach: closing the window leaves terminals, agents and unsaved edits running; reopening
-  brings them back ([`client-server.md`](client-server.md)); remote hosts are **Planned**
+  brings them back; projects on other machines over SSH ([`client-server.md`](client-server.md))
 - Remote projects over SSH and Tailscale SSH, with typing as fast as local (**Planned**)
 
 ### 1.3 Constraints
@@ -216,8 +216,9 @@ release.files.ghostty.org and checked against pinned SHA-256s; no Zig needed on 
 /Applications). The icon is drawn by `scripts/make-icon.swift`. `scripts/install-cli.sh` links a
 `scry` command to the app's binary. The app registers as a folder viewer, so folders can be
 dropped on its Dock icon or opened with Finder's "Open With".
-- **Planned**: the bundle also carries `scry-server` for `aarch64-apple-darwin`,
-  `x86_64-apple-darwin` and `x86_64-unknown-linux-gnu`, uploaded to remote hosts on first connect
+- The bundle also carries `scry-server` for `aarch64-apple-darwin`, `x86_64-apple-darwin` and
+  `x86_64-unknown-linux-gnu` (`Contents/Resources/servers/`), uploaded to remote hosts on first
+  connect; a target whose toolchain is missing (Linux needs Zig) is skipped with a warning
   ([`client-server.md`](client-server.md) 6.2, 6.5)
 
 ---
@@ -249,7 +250,9 @@ Each tab holds one project (a git repository): its three pane cards and its stat
   terminals or unsaved edits it exits after ten minutes. If it can't be started, the app says so
   and runs in-process. The hand-off above stays as it is, for windows
   ([`client-server.md`](client-server.md) 5)
-- **Planned**: `scry ssh://user@host/path` opens a remote project ([`client-server.md`](client-server.md) 6)
+- `scry ssh://user@host/path` opens a project on another machine over SSH (keys or agent; no
+  password prompts), installing the server there on first connect. Its tab shows the host, and
+  Reveal in Finder is disabled for it ([`client-server.md`](client-server.md) 6)
 
 ### 3.3 Developing Scry with Scry
 
@@ -984,7 +987,8 @@ Colors, mouse, scrollback, copy / paste, resize (engine: 2.7).
 Terminals run on the server ([`client-server.md`](client-server.md) 4.7). Closing the window leaves
 them and their programs running; reattaching replays the screen (a libghostty-vt snapshot taken on
 the server) and continues the live output, so `claude` is just where you left it. Closing a
-terminal tab or a project tab ends its shells.
+terminal tab ends its shell; closing a project tab asks whether to detach (keep its shells and
+unsaved edits for later) or stop them ([`client-server.md`](client-server.md) 5.2).
 
 ---
 

@@ -15,6 +15,31 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp target/release/scry "$APP/Contents/MacOS/scry"
 
+# The server for remote hosts (client-server.md 6.5), uploaded over SSH on first connect. A target
+# whose toolchain is missing is skipped with a warning; remote hosts of that kind then can't be
+# opened from this build. Linux needs Zig (libghostty-vt has no prebuilt Linux library):
+# `brew install zig && cargo install cargo-zigbuild`.
+SERVERS="$APP/Contents/Resources/servers"
+mkdir -p "$SERVERS"
+for TARGET in aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu; do
+    if ! rustup target list --installed | grep -qx "$TARGET"; then
+        echo "warning: skipping scry-server for $TARGET (rustup target add $TARGET)" >&2
+        continue
+    fi
+    case "$TARGET" in
+        *-linux-*)
+            if ! command -v cargo-zigbuild >/dev/null || ! command -v zig >/dev/null; then
+                echo "warning: skipping scry-server for $TARGET (needs zig and cargo-zigbuild)" >&2
+                continue
+            fi
+            cargo zigbuild --release -p scry-server --target "$TARGET" ;;
+        *)
+            cargo build --release -p scry-server --target "$TARGET" ;;
+    esac
+    mkdir -p "$SERVERS/$TARGET"
+    cp "target/$TARGET/release/scry-server" "$SERVERS/$TARGET/scry-server"
+done
+
 # Icon: every size macOS asks for, from the 1024-px master (regenerate it with scripts/make-icon.swift).
 ICONSET="$ROOT/build/Scry.iconset"
 rm -rf "$ICONSET" && mkdir -p "$ICONSET"

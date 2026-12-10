@@ -12,10 +12,14 @@ use scry_core::{Change, CommitOptions, LspServerConfig, WatchEvent};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// Bumped whenever a message changes shape; client and server must agree (4.2).
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// The build's version, sent in the handshake and shown when versions don't match.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// What `scry-server --stdio` writes before the protocol starts (client-server.md 6.2): the client
+/// skips anything before it, such as a login shell's banner.
+pub const STDIO_GREETING: &[u8] = b"SCRY-STDIO 1\n";
 
 // MARK: Framing (4.1)
 
@@ -145,6 +149,14 @@ pub struct TerminalInfo {
     pub root: PathBuf,
 }
 
+/// A file or folder dropped from Finder, read on the client (4.5): its entries as paths inside it
+/// (`""` is the item itself), with bytes for files and `None` for folders.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UploadItem {
+    pub name: String,
+    pub entries: Vec<(String, Option<Vec<u8>>)>,
+}
+
 /// `open`'s answer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Opened {
@@ -211,6 +223,9 @@ pub enum Request {
     WriteAtomic { path: PathBuf, text: String },
     /// → `bool`
     Exists { path: PathBuf },
+    /// → `Option<Result<String, ReadError>>`: `None` when the file doesn't exist (the editor's
+    /// disk check, one round trip)
+    ReadDisk { path: PathBuf },
     /// → `bool`
     IsFile { path: PathBuf },
     /// → `String`
@@ -224,6 +239,9 @@ pub enum Request {
     /// → `Vec<Result<(String, bool), String>>`
     CopyExternal { root: PathBuf, sources: Vec<PathBuf>, into: String },
     Trash { root: PathBuf, path: String },
+    /// → `Vec<Result<(String, bool), String>>`, one per item: its relative path and whether it's
+    /// a folder
+    Upload { root: PathBuf, into: String, items: Vec<UploadItem> },
 
     // Watching
     /// → `u64`, the id its `Event::Watch`es carry
@@ -351,6 +369,8 @@ mod tests {
             Request::ReadText { path: root.join("a") },
             Request::WriteAtomic { path: root.join("a"), text: "é\n".into() },
             Request::Exists { path: root.join("a") },
+            Request::ReadDisk { path: root.join("a") },
+            Request::Upload { root: root.clone(), into: "src".into(), items: vec![UploadItem { name: "d".into(), entries: vec![("".into(), None), ("x".into(), Some(vec![0, 255]))] }] },
             Request::IsFile { path: "a".into() },
             Request::Create { root: root.clone(), parent: "".into(), name: "b".into(), folder: true },
             Request::Rename { root: root.clone(), path: "a".into(), name: "c".into() },

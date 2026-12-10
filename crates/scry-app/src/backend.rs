@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 
 use futures::channel::mpsc::{UnboundedReceiver, unbounded};
 use futures::StreamExt as _;
-use gpui::{App, BackgroundExecutor, Global, Task};
+use gpui::{App, BackgroundExecutor, Task};
 use scry_core::file_ops::{self, ReadError};
 use scry_core::graph::{self, Commit};
 use scry_core::lsp::{Client, Locator, Resolution, ServerEvent, ServerSpec, servers};
@@ -29,11 +29,7 @@ use scry_proto::{Opened, Request};
 use serde::de::DeserializeOwned;
 
 use crate::connection::{CLOSED, Connection, LspReader, LspWriter, TerminalUpdate};
-
-/// The app's connection to its server, if it has one (none: everything runs in-process).
-pub struct ServerConnection(pub Option<Arc<Connection>>);
-
-impl Global for ServerConnection {}
+use crate::hosts::{Hosts, Location};
 
 /// A running terminal's process side: write input, resize, read the foreground process's name,
 /// kill. A local one dies when dropped; a server's keeps running until killed (4.7).
@@ -47,6 +43,14 @@ impl TerminalChannel {
         match self {
             TerminalChannel::Local(pty) => pty.write(bytes),
             TerminalChannel::Remote { connection, id, .. } => connection.send(scry_proto::Frame::Terminal { id: *id, data: bytes.to_vec() }),
+        }
+    }
+
+    /// The server's id for it (a local one has none).
+    pub fn server_id(&self) -> Option<u64> {
+        match self {
+            TerminalChannel::Local(_) => None,
+            TerminalChannel::Remote { id, .. } => Some(*id),
         }
     }
 
@@ -106,6 +110,8 @@ enum Machine {
 }
 
 struct Inner {
+    /// The SSH host (`None`: this machine, through the daemon or in-process).
+    host: Option<String>,
     root: PathBuf,
     machine: Machine,
     executor: BackgroundExecutor,
@@ -119,21 +125,26 @@ pub struct Backend {
 
 impl PartialEq for Backend {
     fn eq(&self, other: &Self) -> bool {
-        self.inner.root == other.inner.root
+        self.inner.root == other.inner.root && self.inner.host == other.inner.host
     }
 }
 
 impl Backend {
-    /// Opens the repository containing `path`, on the app's server if it has one.
-    pub fn open(path: &Path, cx: &App) -> Result<Self, String> {
+    /// Opens the repository containing the location's path, on its host's server (a remote
+    /// host must be connected already; see `Workspace::open_location`). Without a local daemon, a
+    /// local path runs in-process.
+    pub fn open(location: &Location, cx: &App) -> Result<Self, String> {
         let executor = cx.background_executor().clone();
-        match cx.try_global::<ServerConnection>().and_then(|s| s.0.clone()) {
-            Some(connection) => {
-                let opened: Opened = decode(connection.request_blocking(Request::Open { path: path.to_path_buf() }))?;
-                Ok(Self { inner: Arc::new(Inner { root: opened.root, machine: Machine::Remote { connection, name: opened.name }, executor }) })
+        let connection = cx.try_global::<Hosts>().and_then(|h| h.connection(location.host.as_deref()));
+        match (connection, &location.host) {
+            (Some(connection), host) => {
+                let opened: Opened = decode(connection.request_blocking(Request::Open { path: location.path.clone() }))?;
+                let machine = Machine::Remote { connection, name: opened.name };
+                Ok(Self { inner: Arc::new(Inner { host: host.clone(), root: opened.root, machine, executor }) })
             }
-            None => {
-                let repository = Repository::discover(path).map_err(|e| e.to_string())?;
+            (None, Some(host)) => Err(format!("Not connected to {host}")),
+            (None, None) => {
+                let repository = Repository::discover(&location.path).map_err(|e| e.to_string())?;
                 Ok(Self::new(repository, executor))
             }
         }
@@ -141,8 +152,20 @@ impl Backend {
 
     /// An in-process backend for a repository already found (tests use any folder).
     pub fn new(repository: Repository, executor: BackgroundExecutor) -> Self {
-        Self { inner: Arc::new(Inner { root: repository.root().to_path_buf(), machine: Machine::Local(repository), executor }) }
+        let root = repository.root().to_path_buf();
+        Self { inner: Arc::new(Inner { host: None, root, machine: Machine::Local(repository), executor }) }
     }
+
+    /// The SSH host the project is on (`None`: this machine).
+    pub fn host(&self) -> Option<&str> {
+        self.inner.host.as_deref()
+    }
+
+    /// Whether the project is on another machine (Reveal in Finder, Finder drops change).
+    pub fn is_remote(&self) -> bool {
+        self.inner.host.is_some()
+    }
+
 
     pub fn root(&self) -> &Path {
         &self.inner.root
@@ -319,11 +342,16 @@ impl Backend {
         }
     }
 
-    /// Whether an absolute path exists. Synchronous.
-    pub fn exists(&self, path: &Path) -> bool {
+    /// A file's text as it is on disk now (an absolute path), or `None` if it's gone: the editor's
+    /// check after every refresh, so it's async (client-server.md 3).
+    pub fn read_disk(&self, path: &Path) -> Task<Option<Result<String, ReadError>>> {
+        let path = path.to_path_buf();
         match self.connection() {
-            None => path.exists(),
-            Some(connection) => self.blocking(connection, Request::Exists { path: path.to_path_buf() }).unwrap_or(false),
+            None => self.inner.executor.spawn(async move { path.exists().then(|| file_ops::read_text(&path)) }),
+            Some(connection) => {
+                let reply = connection.request(Request::ReadDisk { path });
+                self.inner.executor.spawn(async move { decode(reply.await.unwrap_or_else(|_| Err(CLOSED.into()))).unwrap_or(None) })
+            }
         }
     }
 
@@ -369,8 +397,14 @@ impl Backend {
     }
 
     /// Copies files dropped from Finder into `into`, each tried: its relative path and whether
-    /// it's a folder, or the error.
+    /// it's a folder, or the error. On another machine they're read here and uploaded (4.5).
     pub fn copy_external(&self, sources: Vec<PathBuf>, into: String) -> Task<Vec<Result<(String, bool), String>>> {
+        if self.is_remote()
+            && let Some(connection) = self.connection().cloned()
+        {
+            let root = self.inner.root.clone();
+            return self.inner.executor.spawn(async move { upload(&connection, root, sources, into).await });
+        }
         let (request_sources, request_into) = (sources.clone(), into.clone());
         let count = sources.len();
         self.run_infallible(
@@ -488,6 +522,22 @@ impl Backend {
         Ok((TerminalChannel::Remote { connection, id, process }, output))
     }
 
+    /// Whether closing the project can leave its terminals and unsaved edits on a server (5.2).
+    pub fn can_detach(&self) -> bool {
+        self.connection().is_some()
+    }
+
+    /// The project tab is detaching: keeps its terminals and unsaved text, here and on the
+    /// server, for when the folder is opened again.
+    pub fn keep_for_later(&self, terminals: Vec<u64>, buffers: Vec<(PathBuf, String)>) {
+        if let Some(connection) = self.connection() {
+            for (path, text) in &buffers {
+                connection.notify(Request::BufferUpdate { path: path.clone(), text: text.clone() });
+            }
+            connection.keep_for_later(&self.inner.root, terminals, buffers);
+        }
+    }
+
     /// The server's terminals running in this project from before this client attached, oldest
     /// first. Each is handed out once.
     pub fn take_running_terminals(&self) -> Vec<u64> {
@@ -531,6 +581,34 @@ fn decode<T: DeserializeOwned>(result: Result<serde_json::Value, String>) -> Res
     result.and_then(|value| serde_json::from_value(value).map_err(|e| format!("Unexpected answer from the Scry server: {e}")))
 }
 
+/// Reads dropped files here and writes them on the server, one item per source (4.5).
+async fn upload(connection: &Connection, root: PathBuf, sources: Vec<PathBuf>, into: String) -> Vec<Result<(String, bool), String>> {
+    let mut items = Vec::new();
+    let mut results: Vec<Option<Result<(String, bool), String>>> = Vec::new();
+    for source in &sources {
+        let name = source.file_name().and_then(|n| n.to_str()).map(str::to_string);
+        match (name, file_ops::read_upload(source)) {
+            (Some(name), Ok(entries)) => {
+                items.push(scry_proto::UploadItem { name, entries });
+                results.push(None);
+            }
+            (_, Err(e)) => results.push(Some(Err(format!("Couldn't read {}: {e}", source.display())))),
+            (None, _) => results.push(Some(Err(format!("Can't copy {}", source.display())))),
+        }
+    }
+    let sent = items.len();
+    let mut uploaded: Vec<Result<(String, bool), String>> = if sent == 0 {
+        Vec::new()
+    } else {
+        let reply = connection.request(Request::Upload { root, into, items });
+        decode(reply.await.unwrap_or_else(|_| Err(CLOSED.into()))).unwrap_or_else(|e: String| vec![Err(e); sent])
+    }
+    .into_iter()
+    .rev()
+    .collect();
+    results.into_iter().map(|r| r.unwrap_or_else(|| uploaded.pop().unwrap_or_else(|| Err(CLOSED.into())))).collect()
+}
+
 fn missing() -> Contents {
     Contents { old: Side::Missing, new: Side::Missing }
 }
@@ -556,8 +634,15 @@ pub fn test_connection(server: &scry_server::Server) -> Arc<Connection> {
 /// A backend for any folder on a server, for tests.
 #[cfg(test)]
 pub fn test_remote_backend(connection: Arc<Connection>, root: impl Into<PathBuf>, cx: &App) -> Backend {
+    test_host_backend(connection, None, root, cx)
+}
+
+/// The same, as if the server were on `host` (an in-process server standing in for SSH).
+#[cfg(test)]
+pub fn test_host_backend(connection: Arc<Connection>, host: Option<&str>, root: impl Into<PathBuf>, cx: &App) -> Backend {
     let machine = Machine::Remote { connection, name: "test".into() };
-    Backend { inner: Arc::new(Inner { root: root.into(), machine, executor: cx.background_executor().clone() }) }
+    let host = host.map(str::to_string);
+    Backend { inner: Arc::new(Inner { host, root: root.into(), machine, executor: cx.background_executor().clone() }) }
 }
 
 #[cfg(test)]
@@ -577,7 +662,7 @@ mod tests {
         let file = dir.join("src/a.txt");
         backend.write_atomic(&file, "saved\n").unwrap();
         assert_eq!(backend.read_text(&file).unwrap(), "saved\n");
-        assert!(backend.exists(&file) && backend.is_file("src/a.txt") && !backend.is_file("src"));
+        assert!(backend.is_file("src/a.txt") && !backend.is_file("src"));
         assert_eq!(backend.list_dir("src", false).iter().map(|e| e.path.as_str()).collect::<Vec<_>>(), ["src/a.txt"]);
         let renamed = cx.foreground_executor().block_test(backend.rename("src/a.txt".into(), "b.txt".into())).unwrap();
         assert_eq!(renamed, "src/b.txt");
@@ -587,13 +672,66 @@ mod tests {
         backend.buffer_update(&file, "draft".into());
         backend.buffer_update(&dir.join("other"), "dropped".into());
         backend.buffer_clean(&dir.join("other"));
-        backend.exists(&file); // a round trip, so the notifications above have landed
+        backend.is_file(&file); // a round trip, so the notifications above have landed
         drop(backend);
         let backend = cx.update(|cx| test_remote_backend(test_connection(&server), &dir, cx));
         assert_eq!(backend.take_unsaved(&file).as_deref(), Some("draft"));
         assert_eq!(backend.take_unsaved(&file), None);
         assert_eq!(backend.take_unsaved(&dir.join("other")), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Closing a project tab with Detach (client-server.md 5.2): its shell keeps running and its
+    /// unsaved text stays on the server, and opening the folder again picks both up.
+    #[gpui::test]
+    fn a_detached_project_gets_its_work_back_when_reopened(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let dir = std::env::temp_dir();
+        let server = scry_server::Server::new(None);
+        let connection = test_connection(&server);
+        let backend = cx.update(|cx| test_remote_backend(connection.clone(), &dir, cx));
+        let (channel, _output) = backend.spawn_terminal((80, 24), Some("sleep 30"), Vec::new()).unwrap();
+        let id = channel.server_id().unwrap();
+        drop(channel); // the project tab goes; the shell doesn't
+        backend.keep_for_later(vec![id], vec![(dir.join("draft.txt"), "unsaved".into())]);
+
+        let reopened = cx.update(|cx| test_remote_backend(connection.clone(), &dir, cx));
+        assert_eq!(reopened.take_running_terminals(), [id]);
+        assert_eq!(reopened.take_unsaved(&dir.join("draft.txt")).as_deref(), Some("unsaved"));
+        let (mut channel, _output) = reopened.attach_terminal(id).unwrap();
+
+        // Another window sees the same, from the server.
+        let other = test_connection(&server);
+        assert!(other.welcome.terminals.iter().any(|t| t.id == id));
+        assert!(other.welcome.buffers.iter().any(|b| b.text == "unsaved"));
+        channel.kill();
+    }
+
+    #[gpui::test]
+    fn a_remote_project_reads_the_disk_async_and_uploads_finder_drops(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let base = std::env::temp_dir().join(format!("scry-backend-upload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (here, there) = (base.join("here"), base.join("there"));
+        std::fs::create_dir_all(here.join("folder")).unwrap();
+        std::fs::create_dir_all(there.join("src")).unwrap();
+        std::fs::write(here.join("folder/inner.txt"), "inner").unwrap();
+        std::fs::write(here.join("note.txt"), "note").unwrap();
+        let server = scry_server::Server::new(None);
+        let backend = cx.update(|cx| test_host_backend(test_connection(&server), Some("box"), &there, cx));
+        assert!(backend.is_remote());
+
+        let sources = vec![here.join("folder"), here.join("note.txt"), here.join("missing")];
+        let results = cx.foreground_executor().block_test(backend.copy_external(sources, "src".into()));
+        assert_eq!(results[0], Ok(("src/folder".into(), true)));
+        assert_eq!(results[1], Ok(("src/note.txt".into(), false)));
+        assert!(results[2].is_err());
+        assert_eq!(std::fs::read_to_string(there.join("src/folder/inner.txt")).unwrap(), "inner");
+
+        let disk = cx.foreground_executor().block_test(backend.read_disk(&there.join("src/note.txt")));
+        assert_eq!(disk, Some(Ok("note".into())));
+        assert_eq!(cx.foreground_executor().block_test(backend.read_disk(&there.join("gone"))), None);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
 

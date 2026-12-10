@@ -91,9 +91,9 @@ impl TabStrip {
             .hover(|s| s.bg(theme.button_hover_bg))
             .child(icon(icons::CLOSE, 14.).text_color(if is_active { theme.tab_active_fg } else { theme.tab_inactive_fg }))
             .when(!is_active, |d| d.invisible().group_hover(group.clone(), |s| s.visible()))
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
-                this.workspace.update(cx, |ws, cx| ws.close(index, cx)).ok();
+                this.workspace.update(cx, |ws, cx| ws.close(index, window, cx)).ok();
             }));
 
         // A background tab with unseen changes shows a dot until hovered.

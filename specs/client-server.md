@@ -5,8 +5,9 @@ the window detaches: agents, terminals and unsaved edits keep running on the ser
 can attach later and pick up where you left off. The server can also run on another machine,
 reached over SSH or Tailscale.
 
-Nothing here is built yet. Sections refer to the main spec as "scry.md N.M". When work starts,
-follow the main spec's rule: update this spec (and the affected scry.md sections) before the code.
+Phases 0 and 1 are built (8); the rest is not yet. Sections refer to the main spec as "scry.md
+N.M". When work starts, follow the main spec's rule: update this spec (and the affected scry.md
+sections) before the code.
 
 ## Contents
 
@@ -80,20 +81,36 @@ scry (client, GPUI)  ── framed messages ──  scry-server (headless, no GP
 |---|---|
 | `crates/scry-proto` | Message types (serde), framing, protocol version |
 | `crates/scry-server` | Binary `scry-server`. Depends on `scry-core` and `scry-proto`, not GPUI |
-| `crates/scry-app/src/backend.rs` | `Backend`: the client's one handle to a server |
-| `crates/scry-core/src/file_ops.rs` | Moved from `scry-app`, since it is plain file-system logic the server runs |
+| `crates/scry-app/src/backend.rs` | `Backend`: the client's one handle to a project on a server |
+| `crates/scry-core/src/file_ops.rs` | Explorer file operations, plus file read and atomic write (moved from `scry-app`) |
+| `crates/scry-core/src/pty.rs` | PTY spawn, reader thread, foreground-process lookup (moved from `terminal.rs`) |
 
-`Backend` is a cheap-to-clone handle that `Project` holds in place of `Repository`. It has async
-methods that mirror the protocol, plus an event stream. Every place the app touches the disk or a
-process today goes through it:
+`Backend` is a cheap-to-clone handle, one per project tab, that `Project` holds in place of
+`Repository`. Async methods return `gpui::Task<Result<T, String>>` (errors are strings because
+they cross a wire). Every place the app touches the disk or a process goes through it:
 
-- `project.rs`: `repository.*`, `RepoWatcher::start`, `file_ops::*`, `graph::*`
-- `explorer.rs`, `file_list.rs`: `Repository` and file-list calls
-- `file_editor.rs`: file read and atomic write, plus pushing buffer text
-- `terminal.rs`: `spawn()` (`portable_pty`) and the PTY reader become backend terminal channels.
-  Everything from the ghostty-vt engine down is unchanged
-- `lsp.rs`: `Client::spawn` becomes `Client::connect` over a tunnel (4.7)
-- `file_ops::reveal` (Reveal in Finder) stays in the client and is disabled for remote projects
+| Group | Methods |
+|---|---|
+| Open | `Backend::open(path)`, `root()`, `name()` |
+| Repo | `status`, `head`, `contents`, `commit_contents`, `index_text`, `files`, `list_dir`, `log`, `commit_files`, `stage`, `unstage`, `discard`, `commit`, `push`, `commit_message_changes`, `generate_commit_message` |
+| Files | `read_text`, `write_atomic`, `is_dir`, `create_file`, `create_folder`, `rename`, `move_path`, `copy_path`, `trash`, `copy_external` |
+| Watch | `watch()` → a guard and a stream of `WatchEvent` |
+| Terminals | `spawn_terminal(size, agent, env)` → a `TerminalChannel` (`write`, `resize`, `process_name`; kills on drop) and a stream of output chunks |
+| Language servers | `resolve_language_server(language, config)`, `start_language_server(spec)` → a `Client` (in-process: `Client::spawn`; over a server: `Client::connect` on the tunnel, 4.8) |
+
+- `project.rs`, `explorer.rs`, `quick_open.rs`, `file_editor.rs`, `terminal.rs`, `lsp.rs` hold a
+  `Backend` instead of a `Repository` or a root path; `workspace.rs` opens projects with
+  `Backend::open`. Only `main.rs`'s check of the launch folder still calls `Repository` directly
+- Everything from the ghostty-vt engine down in `terminal.rs` is unchanged
+- `reveal` (Reveal in Finder) stays in the client (`backend.rs`) and is disabled for remote projects
+- Phase 1 implements `Backend` in-process: it runs the `scry-core` call on GPUI's background
+  executor. Phase 2 adds a socket implementation behind the same methods
+- **Still synchronous** (called on the UI thread, as before Phase 1): `read_text`, `write_atomic`
+  and `exists` (the editor's load, save and disk check), `list_dir` (opening an Explorer folder),
+  `is_file` (session restore, Quick Open's pasted paths, opening a location), and
+  `spawn_terminal` / `start_language_server`. Fine over a local socket; before remote (Phase 3)
+  they become async, and the editor's save and conflict check change shape with buffers moving to
+  the server (4.6)
 
 ---
 
@@ -245,8 +262,8 @@ Each phase ships on its own with tests green.
 
 | Phase | Work | Rough size |
 |---|---|---|
-| 0 Spec | Promote this file's sections into the affected scry.md sections: 1.1, 1.2, 2.1, 2.8, 3.2, 3.4, Article 12 | ~200 lines |
-| 1 Seam | `Backend` with an in-process implementation that calls `scry-core` directly. Move `file_ops.rs` to core. Route every call site through it. No behaviour change | ~1.5k lines changed |
+| 0 Spec ✅ | Promote this file's sections into the affected scry.md sections: 1.1, 1.2, 2.1, 2.8, 3.2, 3.4, Article 12 | ~200 lines |
+| 1 Seam ✅ | `Backend` with an in-process implementation that calls `scry-core` directly. Move `file_ops.rs` to core. Route every call site through it. No behaviour change | ~1.5k lines changed |
 | 2 Local daemon | `scry-proto`, `scry-server`, socket `Backend`. Repo, files, buffers, LSP tunnel, terminals with snapshots. Detach and attach work locally. Layout moves to the server | ~3–4k new lines |
 | 3 SSH remote | `--stdio`, host in project identity, binary upload, Linux build, version-mismatch error, Reveal in Finder disabled remotely, Finder drops uploaded. Checked with plain SSH and Tailscale SSH | ~1–1.5k lines |
 | 4 Tailscale listener | 6.4 | ~700 lines |

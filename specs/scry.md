@@ -92,6 +92,7 @@ marked **Planned**. Update the spec before the code.
   - [12.2 Tabs](#122-tabs)
   - [12.3 Startup command](#123-startup-command)
   - [12.4 Terminal features](#124-terminal-features)
+  - [12.5 Detach — **Planned**](#125-detach--planned)
 - [Article 13 — Extensions — **Planned**](#article-13--extensions--planned)
 
 ---
@@ -108,8 +109,10 @@ Extensions will be supported (Article 13, **Planned**). Until then the features 
 are built in, and language servers bundled inside installed VS Code extensions are already used
 (11.1).
 
-Scry will split into a client and a server, so you can detach and reattach later and work on remote
-machines. The design is in [`client-server.md`](client-server.md) (**Planned**).
+Scry is splitting into a client (the window) and a server (the work), so you can close the window
+with your agents still running, reattach later, and work on remote machines over SSH or Tailscale.
+The design is in [`client-server.md`](client-server.md). The first step is built: the app reaches
+the disk and processes only through `Backend` (2.1); the daemon and remote hosts are **Planned**.
 
 ### 1.2 Goals
 
@@ -124,6 +127,9 @@ machines. The design is in [`client-server.md`](client-server.md) (**Planned**).
 - VS Code's source control actions: stage, unstage, discard, commit, amend, push (6.4–6.6)
 - One window, many projects, each in a tab, restored on relaunch (3.1, 3.4)
 - An agent terminal beside every project (Article 12)
+- Detach and attach: closing the window leaves terminals, agents and unsaved edits running; reopening
+  brings them back (**Planned**, [`client-server.md`](client-server.md))
+- Remote projects over SSH and Tailscale SSH, with typing as fast as local (**Planned**)
 
 ### 1.3 Constraints
 
@@ -142,8 +148,13 @@ machines. The design is in [`client-server.md`](client-server.md) (**Planned**).
 
 Rust (stable), Cargo workspace:
 - `crates/scry-core`: no UI (git, status, diff, watching, config, session, vim engine, LSP
-  client), unit-tested with `cargo test`
-- `crates/scry-app`: the GPUI application
+  client, file operations, file read and atomic write, the PTY), unit-tested with `cargo test`
+- `crates/scry-app`: the GPUI application. It reaches the project's disk and runs processes (git,
+  file IO, the watcher, terminals' PTYs, language servers) only through `Backend` (`backend.rs`),
+  one per project tab. Today `Backend` calls `scry-core` in-process on GPUI's background executor;
+  it is the seam where the server connection goes ([`client-server.md`](client-server.md) 3)
+- **Planned**: `crates/scry-proto` (client–server messages) and `crates/scry-server` (the headless
+  `scry-server` daemon, no GPUI)
 
 ### 2.2 UI toolkit
 
@@ -189,7 +200,9 @@ libghostty-vt (Ghostty's terminal core, MIT, stable 1.0 C ABI) via the `ghostty-
 links Ghostty's official prebuilt libghostty-vt 1.0.1 (downloaded at build time from
 release.files.ghostty.org and checked against pinned SHA-256s; no Zig needed on macOS).
 - VT parsing, screen state, scrollback, key and mouse encoding (incl. the Kitty keyboard protocol)
-- PTY: `portable-pty` (MIT, from WezTerm), since libghostty-vt doesn't spawn processes
+- PTY: `portable-pty` (MIT, from WezTerm), since libghostty-vt doesn't spawn processes; the PTY,
+  its reader thread and the foreground-process lookup live in `scry-core::pty` (server-side work),
+  libghostty-vt in the app
 - Scry's own GPUI element draws libghostty-vt's render state
 - `TERM=xterm-ghostty` with Ghostty's terminfo; VS Code's terminal ANSI colors
 - Known gaps in libghostty-vt today: Kitty graphics and OSC 52 clipboard; not needed for v1
@@ -201,6 +214,9 @@ release.files.ghostty.org and checked against pinned SHA-256s; no Zig needed on 
 /Applications). The icon is drawn by `scripts/make-icon.swift`. `scripts/install-cli.sh` links a
 `scry` command to the app's binary. The app registers as a folder viewer, so folders can be
 dropped on its Dock icon or opened with Finder's "Open With".
+- **Planned**: the bundle also carries `scry-server` for `aarch64-apple-darwin`,
+  `x86_64-apple-darwin` and `x86_64-unknown-linux-gnu`, uploaded to remote hosts on first connect
+  ([`client-server.md`](client-server.md) 6.2, 6.5)
 
 ---
 
@@ -225,6 +241,10 @@ Each tab holds one project (a git repository): its three pane cards and its stat
   replaced
 - `scry --new-instance` skips the hand-off and keeps no session: a throwaway window that never
   reads or writes the saved tabs
+- **Planned**: the window talks to a background `scry-server` daemon on `~/.config/scry/server.sock`
+  (`server-dev.sock` in debug builds), started on demand. Closing the window detaches; **Quit
+  Server** or `scry --kill-server` stops it. `scry ssh://user@host/path` opens a remote project.
+  The hand-off above stays as it is, for windows ([`client-server.md`](client-server.md) 5, 6)
 
 ### 3.3 Developing Scry with Scry
 
@@ -243,6 +263,8 @@ Quick Open's recently opened files (9.4).
 - On launch the saved tabs reopen (folders that are gone are skipped), then any paths from the
   command line are added
 - Diff tabs aren't saved; they follow the live status
+- **Planned**: the layout and unsaved edits move to the server, per host; this file keeps only the
+  window position and which hosts were open ([`client-server.md`](client-server.md) 5.4)
 
 ### 3.5 Configuration
 
@@ -950,6 +972,12 @@ Colors, mouse, scrollback, copy / paste, resize (engine: 2.7).
   protocol; hold Shift to select instead. Full-screen programs without mouse support get arrow
   keys from the wheel; otherwise the wheel scrolls the scrollback
 - Keys: all go to the program except ⌘ shortcuts and ⌃⇧ letter chords (5.3)
+
+### 12.5 Detach — **Planned**
+
+Terminals run on the server ([`client-server.md`](client-server.md) 4.7). Closing the window leaves
+them and their programs running; reattaching replays the screen (a libghostty-vt snapshot taken on
+the server) and continues the live output, so `claude` is just where you left it.
 
 ---
 

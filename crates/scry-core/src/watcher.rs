@@ -18,7 +18,7 @@ use crate::repository::Repository;
 /// How long to wait for a burst of file events to settle.
 pub const DEBOUNCE: Duration = Duration::from_millis(100);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum WatchEvent {
     /// Something that can change the status or the branch happened. Carries the work-tree files
     /// that changed (repo-relative, not ignored); empty when only git's own state changed.

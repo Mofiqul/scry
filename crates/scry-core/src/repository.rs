@@ -11,7 +11,7 @@ pub struct Repository {
 }
 
 /// What HEAD points at.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Head {
     Branch(String),
     /// Detached HEAD, carrying the short commit SHA.

@@ -197,7 +197,7 @@ pub fn move_path(root: &Path, from: &str, into: &str) -> Result<String, String> 
 pub const MAX_EDIT_SIZE: u64 = 8 * 1024 * 1024;
 
 /// Why a file can't be shown in the editor.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ReadError {
     Binary,
     TooLarge(u64),

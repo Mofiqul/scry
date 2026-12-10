@@ -9,7 +9,7 @@ use crate::git::{self, GitError};
 use crate::repository::Repository;
 
 /// One path in the work tree, relative to the root, `/`-separated (no trailing slash).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FileEntry {
     pub path: String,
     /// Matched by `.gitignore` (or inside an ignored folder).

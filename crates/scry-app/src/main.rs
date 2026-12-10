@@ -3,6 +3,7 @@
 mod actions;
 mod backend;
 mod completion;
+mod connection;
 mod diff_view;
 mod editor_area;
 mod file_editor;
@@ -43,10 +44,19 @@ fn main() {
     // `scry <path>...`: each path opens as a tab. `--new-instance` skips the single-instance
     // hand-off and keeps no session (a throwaway window). Debug builds are a separate instance
     // from the installed app anyway (their own socket and session file).
+    // `--server-daemon [socket]` runs the local daemon instead (client-server.md 5.1), and
+    // `--kill-server` stops it (5.2).
     let mut new_instance = false;
     let mut paths: Vec<PathBuf> = Vec::new();
-    for arg in std::env::args_os().skip(1) {
-        if arg == "--new-instance" {
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--server-daemon" {
+            let socket = args.next().map(PathBuf::from).or_else(scry_server::socket_path);
+            let Some(socket) = socket else { std::process::exit(1) };
+            std::process::exit(if scry_server::run_daemon(&socket).is_ok() { 0 } else { 1 });
+        } else if arg == "--kill-server" {
+            std::process::exit(kill_server());
+        } else if arg == "--new-instance" {
             new_instance = true;
         } else if let Ok(path) = PathBuf::from(&arg).canonicalize() {
             paths.push(path);
@@ -65,6 +75,19 @@ fn main() {
 
     let session = if new_instance { Session::default() } else { Session::load() };
 
+    // The server that owns the projects (client-server.md 5.1). If it can't be started, the app
+    // works in-process as before, without detach.
+    let (server, server_error) = match scry_server::socket_path().map(|socket| connection::Connection::connect_or_start(&socket)) {
+        Some(Ok(connection)) => (Some(connection), None),
+        Some(Err(error)) => (None, Some(error)),
+        None => (None, None),
+    };
+    // The layout lives on the server (5.4); the first time, it comes from the old session file.
+    let session = match server.as_ref().and_then(|c| c.welcome.layout.as_deref()).filter(|_| !new_instance) {
+        Some(layout) => Session { window: session.window, ..Session::from_toml(layout) },
+        None => session,
+    };
+
     // Folders dropped on the Dock icon or opened with Finder's "Open With" arrive as file URLs,
     // possibly before the window exists: queue them and open them once it does.
     let (url_tx, mut url_rx) = futures::channel::mpsc::unbounded::<Vec<PathBuf>>();
@@ -81,6 +104,7 @@ fn main() {
         gpui_kit::init(cx);
         Theme::dark_2026().install(cx);
         cx.set_global(Settings::load(cx));
+        cx.set_global(backend::ServerConnection(server));
         actions::bind_keys(cx);
         text_input::bind_keys(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
@@ -124,6 +148,10 @@ fn main() {
                     && Repository::discover(&cwd).is_ok()
                 {
                     workspace.open_path(&cwd, window, cx);
+                }
+                if let Some(error) = server_error {
+                    let detail = format!("{error}\n\nScry will run without it: closing the window stops terminals and language servers.");
+                    let _ = window.prompt(gpui::PromptLevel::Warning, "Couldn’t connect to the Scry server", Some(&detail), &["OK"], cx);
                 }
                 if let Some(error) = cx.global::<Settings>().error.clone() {
                     let detail = format!("{error}\n\nUsing the default settings.");
@@ -205,6 +233,28 @@ fn main() {
 }
 
 /// The saved window position, if it's still on a connected display; else centred.
+/// `scry --kill-server`: asks a running daemon to stop (client-server.md 5.2).
+fn kill_server() -> i32 {
+    let Some(socket) = scry_server::socket_path() else { return 1 };
+    match connection::Connection::connect_existing(&socket) {
+        None => {
+            eprintln!("No Scry server is running.");
+            0
+        }
+        Some(Err(error)) => {
+            eprintln!("{error}");
+            1
+        }
+        Some(Ok(connection)) => match connection.request_blocking(scry_proto::Request::Shutdown) {
+            Ok(_) => 0,
+            Err(error) => {
+                eprintln!("{error}");
+                1
+            }
+        },
+    }
+}
+
 fn restored_bounds(session: &Session, cx: &App) -> WindowBounds {
     let default = WindowBounds::Windowed(Bounds::centered(None, size(px(1280.), px(800.)), cx));
     let Some(w) = session.window.filter(|w| w.width >= 720. && w.height >= 420.) else { return default };
@@ -225,6 +275,7 @@ fn set_menus(cx: &mut App) {
             items: vec![
                 MenuItem::os_submenu("Services", SystemMenuType::Services),
                 MenuItem::separator(),
+                MenuItem::action("Quit Server", QuitServer),
                 MenuItem::action("Quit Scry", Quit),
             ],
         },

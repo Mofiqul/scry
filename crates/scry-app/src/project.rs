@@ -188,8 +188,20 @@ impl Project {
             active_terminal: 0,
         };
         let agent_command = cx.global::<Settings>().config.agent_command.clone();
-        let agent = cx.new(|cx| TerminalView::new(backend.clone(), agent_command, cx));
-        project.add_terminal(agent, cx);
+        // Terminals still running on the server in this folder come back (client-server.md 4.7);
+        // otherwise the agent shell starts.
+        let running = backend.take_running_terminals();
+        if running.is_empty() {
+            let agent = cx.new(|cx| TerminalView::new(backend.clone(), agent_command, cx));
+            project.add_terminal(agent, cx);
+        } else {
+            for (i, id) in running.into_iter().enumerate() {
+                let agent = agent_command.clone().filter(|_| i == 0);
+                let terminal = cx.new(|cx| TerminalView::attach(backend.clone(), id, agent, cx));
+                project.add_terminal(terminal, cx);
+            }
+            project.active_terminal = 0;
+        }
         cx.subscribe_in(&project.file_list, window, |this, _, event, window, cx| match event {
             // A file row opens its diff in a preview tab; Enter / double-click keeps the tab.
             FileListEvent::SelectionChanged(Some(change)) => this.open_diff_tab(change.clone(), true, cx),
@@ -717,6 +729,7 @@ impl Project {
 
     fn finish_close(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(EditorItem::File(editor)) = self.editor_tabs.tabs.get(index).map(|t| &t.item) {
+            editor.update(cx, |e, _| e.discard_unsaved());
             let abs = editor.read(cx).abs_path().to_path_buf();
             self.lsp.update(cx, |m, _| m.close(&abs));
         }
@@ -1034,6 +1047,7 @@ impl Project {
         if index >= self.terminals.len() {
             return;
         }
+        self.terminals[index].update(cx, |t, _| t.kill());
         if self.terminals.len() == 1 {
             let agent_command = cx.global::<Settings>().config.agent_command.clone();
             let terminal = cx.new(|cx| TerminalView::new(self.backend.clone(), agent_command, cx));
@@ -1052,6 +1066,19 @@ impl Project {
             self.active_terminal_view().clone().update(cx, |t, cx| t.focus_next_render(cx));
         }
         cx.notify();
+    }
+
+    /// The project tab is closing (not detaching): its terminals end and the server forgets its
+    /// unsaved buffers.
+    pub fn shut_down(&mut self, cx: &mut Context<Self>) {
+        for terminal in &self.terminals {
+            terminal.update(cx, |t, _| t.kill());
+        }
+        for tab in &self.editor_tabs.tabs {
+            if let EditorItem::File(editor) = &tab.item {
+                editor.update(cx, |e, _| e.discard_unsaved());
+            }
+        }
     }
 
     /// Selects the tab showing `terminal` (if it's still open) and focuses it.

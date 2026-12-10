@@ -79,6 +79,11 @@ impl Pty {
         Ok((Pty { writer, master: pair.master, child }, rx))
     }
 
+    /// Kills the shell now (dropping it does too); its output stream then ends.
+    pub fn kill(&mut self) {
+        let _ = self.child.kill();
+    }
+
     /// Sends input (typed keys, pastes, the engine's replies) to the shell.
     pub fn write(&mut self, bytes: &[u8]) {
         let _ = self.writer.write_all(bytes);

@@ -6183,6 +6183,9 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "raw-window-handle",
  "scry-core",
+ "scry-proto",
+ "scry-server",
+ "serde",
  "serde_json",
  "tree-sitter",
  "unicode-segmentation",
@@ -6219,6 +6222,28 @@ dependencies = [
  "tree-sitter-toml-ng",
  "tree-sitter-typescript",
  "tree-sitter-yaml",
+]
+
+[[package]]
+name = "scry-proto"
+version = "0.1.0"
+dependencies = [
+ "scry-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "scry-server"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "ghostty-vt",
+ "libc",
+ "scry-core",
+ "scry-proto",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

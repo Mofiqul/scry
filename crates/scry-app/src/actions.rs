@@ -6,6 +6,7 @@ actions!(
     scry,
     [
         Quit,
+        QuitServer,
         OpenProject,
         CloseTab,
         NextTab,

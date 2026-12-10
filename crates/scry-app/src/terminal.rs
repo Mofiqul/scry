@@ -98,6 +98,25 @@ impl TerminalView {
         view
     }
 
+    /// Picks up a terminal still running on the server (client-server.md 4.7); if it's gone,
+    /// starts a fresh agent shell instead.
+    pub fn attach(backend: Backend, id: u64, agent_command: Option<String>, cx: &mut Context<Self>) -> Self {
+        let mut view = Self::new_idle(backend, cx);
+        view.agent_command = agent_command;
+        match attach(&view.backend, view.size, id) {
+            Ok((session, output)) => view.run(session, output, cx),
+            Err(_) => view.start(true, cx),
+        }
+        view
+    }
+
+    /// Ends the shell on purpose (its tab or project is closing). Detaching just drops the view.
+    pub fn kill(&mut self) {
+        if let Some(session) = &mut self.session {
+            session.channel.kill();
+        }
+    }
+
     fn new_idle(backend: Backend, cx: &mut Context<Self>) -> Self {
         Self {
             backend,
@@ -167,33 +186,40 @@ impl TerminalView {
 
     /// Starts (or restarts) the shell. `run_agent` types `agent_command` into it.
     fn start(&mut self, run_agent: bool, cx: &mut Context<Self>) {
-        self.session = None; // kills the old shell
-        self._reader = None;
+        self.kill();
+        let agent = if run_agent { self.agent_command.clone().filter(|c| !c.trim().is_empty()) } else { None };
+        match spawn(&self.backend, self.size, agent.as_deref()) {
+            Ok((session, output)) => self.run(session, output, cx),
+            Err(error) => {
+                self.session = None;
+                self._reader = None;
+                self.error = Some(error);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Shows a running shell: feeds its output to the screen and polls its foreground process.
+    fn run(&mut self, session: Session, mut output: futures::channel::mpsc::UnboundedReceiver<Vec<u8>>, cx: &mut Context<Self>) {
         self.title = None;
         self.process = None;
         self.palette_dark = None;
-        let agent = if run_agent { self.agent_command.clone().filter(|c| !c.trim().is_empty()) } else { None };
-        match spawn(&self.backend, self.size, agent.as_deref()) {
-            Ok((session, mut output)) => {
-                self.session = Some(session);
-                self.error = None;
-                self._reader = Some(cx.spawn(async move |this, cx| {
-                    while let Some(mut chunk) = output.next().await {
-                        // Batch whatever else already arrived into one update.
-                        let mut exited = chunk.is_empty();
-                        while let Ok(more) = output.try_recv() {
-                            exited |= more.is_empty();
-                            chunk.extend_from_slice(&more);
-                        }
-                        let alive = this.update(cx, |this, cx| this.feed(&chunk, exited, cx)).is_ok();
-                        if !alive || exited {
-                            break;
-                        }
-                    }
-                }));
+        self.session = Some(session);
+        self.error = None;
+        self._reader = Some(cx.spawn(async move |this, cx| {
+            while let Some(mut chunk) = output.next().await {
+                // Batch whatever else already arrived into one update.
+                let mut exited = chunk.is_empty();
+                while let Ok(more) = output.try_recv() {
+                    exited |= more.is_empty();
+                    chunk.extend_from_slice(&more);
+                }
+                let alive = this.update(cx, |this, cx| this.feed(&chunk, exited, cx)).is_ok();
+                if !alive || exited {
+                    break;
+                }
             }
-            Err(error) => self.error = Some(error),
-        }
+        }));
         // No event says when the foreground process changes (VS Code polls too).
         self._process_poll = Some(cx.spawn(async move |this, cx| {
             loop {
@@ -584,6 +610,19 @@ fn spawn(
     Ok((Session { terminal, channel, exited: false }, output))
 }
 
+/// Attaches to a server's terminal with a fresh libghostty terminal, which the snapshot at the
+/// start of its output fills in.
+fn attach(
+    backend: &Backend,
+    (cols, rows): (u16, u16),
+    id: u64,
+) -> Result<(Session, futures::channel::mpsc::UnboundedReceiver<Vec<u8>>), String> {
+    let terminal = Terminal::new(TerminalOptions { cols, rows, ..Default::default() })
+        .map_err(|e| format!("couldn't create the terminal: {e:?}"))?;
+    let (channel, output) = backend.attach_terminal(id)?;
+    Ok((Session { terminal, channel, exited: false }, output))
+}
+
 /// GPUI key name → libghostty key code (physical key, US layout names).
 fn key_code(name: &str) -> Option<key::Key> {
     use key::Key as K;
@@ -932,6 +971,49 @@ mod tests {
         view.update_in(&mut cx, |v, window, cx| v.focus(window, cx));
         cx.simulate_keystrokes("e c h o space t y p e d _ o k enter");
         wait_for(&view, &mut cx, "typed_ok\n");
+    }
+
+    #[gpui::test]
+    fn a_server_terminal_survives_the_window_and_comes_back(cx: &mut TestAppContext) {
+        setup(cx);
+        let root = std::env::temp_dir();
+        let server = scry_server::Server::new(None);
+        let connection = crate::backend::test_connection(&server);
+        let backend = cx.update(|cx| crate::backend::test_remote_backend(connection, root.clone(), cx));
+        let window = cx.add_window(|_, cx| TerminalView::new(backend, Some("echo before_$((40+2))".into()), cx));
+        let view = window.root(cx).unwrap();
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        wait_for(&view, &mut vcx, "before_42");
+        view.update_in(&mut vcx, |v, window, cx| v.focus(window, cx));
+        vcx.simulate_keystrokes("e c h o space t y p e d _ o k enter");
+        wait_for(&view, &mut vcx, "typed_ok\n");
+
+        // Detach: the window goes, and with it this client's connection.
+        drop(view);
+        vcx.update(|window, _| window.remove_window());
+        drop(vcx);
+        cx.run_until_parked();
+
+        // A new client finds the terminal still running and gets its screen back.
+        let backend = cx.update(|cx| crate::backend::test_remote_backend(crate::backend::test_connection(&server), root, cx));
+        let running = backend.take_running_terminals();
+        assert_eq!(running.len(), 1);
+        let window = cx.add_window(|_, cx| TerminalView::attach(backend, running[0], None, cx));
+        let view = window.root(cx).unwrap();
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let screen = wait_for(&view, &mut vcx, "typed_ok");
+        assert!(screen.contains("before_42"), "{screen}");
+
+        // Live output continues after the snapshot, and closing the tab ends the shell.
+        view.update_in(&mut vcx, |v, window, cx| v.focus(window, cx));
+        vcx.simulate_keystrokes("e c h o space a f t e r _ o k enter");
+        wait_for(&view, &mut vcx, "after_ok\n");
+        view.update(&mut vcx, |v, _| v.kill());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !crate::backend::test_connection(&server).welcome.terminals.is_empty() {
+            assert!(std::time::Instant::now() < deadline, "the killed terminal is still listed");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
     }
 
     fn setup(cx: &mut TestAppContext) {

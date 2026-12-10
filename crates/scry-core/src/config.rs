@@ -41,7 +41,7 @@ pub struct Config {
 }
 
 /// `[lsp.<language>]`
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, serde::Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LspServerConfig {
     /// A program name (searched on PATH), a path, or a whole command line.

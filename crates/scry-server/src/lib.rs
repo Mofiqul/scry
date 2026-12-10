@@ -1,0 +1,519 @@
+//! Scry's server (client-server.md): owns everything that touches a project's disk or runs a
+//! process — repositories, file IO, watchers, terminals, language servers — plus the unsaved
+//! buffers and the workspace layout, so they outlive the window. A client talks to it with
+//! `scry-proto` frames over any byte stream.
+//!
+//! Plain threads, no async runtime: one reader and one writer per connection, a thread per slow
+//! request, and one per terminal (`terminal.rs`).
+
+mod terminal;
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+use scry_core::lsp::{Locator, servers};
+use scry_core::{RepoWatcher, Repository, file_ops, graph};
+use scry_proto::{Buffer, ClientMessage, Event, Frame, Opened, PROTOCOL_VERSION, Request, ServerMessage, TerminalInfo, VERSION, Welcome};
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::terminal::TerminalHandle;
+
+/// A server with no clients, terminals or unsaved buffers for this long exits (5.2).
+pub const IDLE_EXIT: Duration = Duration::from_secs(10 * 60);
+
+/// The daemon's socket: `server.sock` next to `config.toml` (`server-dev.sock` in debug builds).
+pub fn socket_path() -> Option<PathBuf> {
+    scry_core::Config::instance_file("server", "sock")
+}
+
+/// Where the layout snapshot is kept between server runs (4.3).
+pub fn layout_path() -> Option<PathBuf> {
+    scry_core::Config::instance_file("layout", "toml")
+}
+
+/// Frames queued for one connection's writer thread. Sending fails once the connection is gone.
+#[derive(Clone)]
+pub struct Outbox(mpsc::Sender<Frame>);
+
+impl Outbox {
+    pub fn send(&self, frame: Frame) -> bool {
+        self.0.send(frame).is_ok()
+    }
+
+    fn event(&self, event: Event) -> bool {
+        self.send(Frame::message(&ServerMessage::Event(event)))
+    }
+}
+
+#[derive(Default)]
+struct Lifecycle {
+    connections: usize,
+    shutdown: bool,
+}
+
+struct Shared {
+    layout_path: Option<PathBuf>,
+    layout: Mutex<Option<String>>,
+    buffers: Mutex<BTreeMap<PathBuf, String>>,
+    terminals: Mutex<HashMap<u64, Arc<TerminalHandle>>>,
+    next_id: AtomicU64,
+    lifecycle: Mutex<Lifecycle>,
+    changed: Condvar,
+}
+
+impl Shared {
+    fn next_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn notify(&self) {
+        self.changed.notify_all();
+    }
+
+    fn welcome(&self) -> Welcome {
+        let mut terminals: Vec<TerminalInfo> = self
+            .terminals
+            .lock()
+            .unwrap()
+            .values()
+            .map(|t| TerminalInfo { id: t.id, root: t.root.clone() })
+            .collect();
+        terminals.sort_by_key(|t| t.id);
+        Welcome {
+            server_version: VERSION.into(),
+            layout: self.layout.lock().unwrap().clone(),
+            buffers: self.buffers.lock().unwrap().iter().map(|(path, text)| Buffer { path: path.clone(), text: text.clone() }).collect(),
+            terminals,
+        }
+    }
+}
+
+/// The server's state, shared by all its connections. Cheap to clone.
+#[derive(Clone)]
+pub struct Server {
+    shared: Arc<Shared>,
+}
+
+impl Server {
+    /// A server keeping its layout in `layout_path` (none: in memory only, for tests).
+    pub fn new(layout_path: Option<PathBuf>) -> Server {
+        let layout = layout_path.as_ref().and_then(|p| std::fs::read_to_string(p).ok());
+        Server {
+            shared: Arc::new(Shared {
+                layout_path,
+                layout: Mutex::new(layout),
+                buffers: Mutex::default(),
+                terminals: Mutex::default(),
+                next_id: AtomicU64::new(1),
+                lifecycle: Mutex::default(),
+                changed: Condvar::new(),
+            }),
+        }
+    }
+
+    /// Serves one client until it disconnects. Blocks.
+    pub fn serve(&self, reader: impl Read + Send + 'static, writer: impl Write + Send + 'static) {
+        let (tx, frames) = mpsc::channel::<Frame>();
+        let outbox = Outbox(tx);
+        let writer_thread = std::thread::Builder::new().name("scry-server-writer".into()).spawn(move || {
+            let mut writer = BufWriter::new(writer);
+            for frame in frames {
+                if frame.write_to(&mut writer).is_err() {
+                    break;
+                }
+            }
+        });
+        if writer_thread.is_err() {
+            return;
+        }
+        let mut reader = BufReader::new(reader);
+
+        match Frame::read_from(&mut reader) {
+            Ok(Some(Frame::Message(body))) => match scry_proto::decode::<ClientMessage>(&body) {
+                Ok(ClientMessage::Hello { protocol_version, client_version }) if protocol_version == PROTOCOL_VERSION => {
+                    let _ = client_version;
+                    outbox.send(Frame::message(&ServerMessage::Welcome(self.shared.welcome())));
+                }
+                Ok(ClientMessage::Hello { protocol_version, client_version }) => {
+                    let reason = format!(
+                        "Scry {client_version} (protocol {protocol_version}) can't use this server, Scry {VERSION} (protocol {PROTOCOL_VERSION}). Quit the server (scry --kill-server) to start a matching one."
+                    );
+                    outbox.send(Frame::message(&ServerMessage::Refused { reason }));
+                    return;
+                }
+                _ => return,
+            },
+            _ => return,
+        }
+
+        self.shared.lifecycle.lock().unwrap().connections += 1;
+        self.shared.notify();
+        let connection = Arc::new(Connection {
+            id: self.shared.next_id(),
+            shared: self.shared.clone(),
+            outbox,
+            watchers: Mutex::default(),
+            lsp: Mutex::default(),
+            attached: Mutex::default(),
+        });
+
+        loop {
+            match Frame::read_from(&mut reader) {
+                Ok(Some(Frame::Message(body))) => match scry_proto::decode::<ClientMessage>(&body) {
+                    Ok(ClientMessage::Request { id, request }) => connection.clone().request(id, request),
+                    Ok(ClientMessage::Hello { .. }) => {}
+                    Err(e) => eprintln!("scry-server: bad message: {e}"),
+                },
+                Ok(Some(Frame::Terminal { id, data })) => {
+                    let terminal = self.shared.terminals.lock().unwrap().get(&id).cloned();
+                    if let Some(terminal) = terminal {
+                        terminal.write(&data);
+                    }
+                }
+                Ok(Some(Frame::Lsp { id, data })) => {
+                    if let Some(process) = connection.lsp.lock().unwrap().get_mut(&id) {
+                        let _ = process.stdin.write_all(&data).and_then(|_| process.stdin.flush());
+                    }
+                }
+                Ok(None) | Err(_) => break,
+            }
+        }
+
+        connection.close();
+        self.shared.lifecycle.lock().unwrap().connections -= 1;
+        self.shared.notify();
+    }
+
+    /// Whether a client asked the server to stop.
+    pub fn is_shut_down(&self) -> bool {
+        self.shared.lifecycle.lock().unwrap().shutdown
+    }
+
+    /// Waits until a client asks the server to stop, or it has been idle (no clients, terminals
+    /// or unsaved buffers) for `idle`. Then kills the terminals.
+    pub fn wait(&self, idle: Duration) {
+        let mut idle_since: Option<Instant> = None;
+        let mut lifecycle = self.shared.lifecycle.lock().unwrap();
+        loop {
+            if lifecycle.shutdown {
+                break;
+            }
+            let is_idle = lifecycle.connections == 0
+                && self.shared.terminals.lock().unwrap().is_empty()
+                && self.shared.buffers.lock().unwrap().is_empty();
+            let now = Instant::now();
+            idle_since = if is_idle { Some(idle_since.unwrap_or(now)) } else { None };
+            if idle_since.is_some_and(|since| now.duration_since(since) >= idle) {
+                break;
+            }
+            let wait = idle_since.map_or(Duration::from_secs(60), |since| idle.saturating_sub(now.duration_since(since)));
+            lifecycle = self.shared.changed.wait_timeout(lifecycle, wait.max(Duration::from_millis(10))).unwrap().0;
+        }
+        drop(lifecycle);
+        for terminal in self.shared.terminals.lock().unwrap().drain().map(|(_, t)| t) {
+            terminal.kill();
+        }
+    }
+}
+
+/// Runs the daemon on `socket` until it's told to stop or idles out (5.1, 5.2). Returns an error
+/// if another daemon already answers there.
+pub fn run_daemon(socket: &Path) -> std::io::Result<()> {
+    let listener = bind(socket)?;
+    let server = Server::new(layout_path());
+    let accepting = server.clone();
+    std::thread::Builder::new().name("scry-server-accept".into()).spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { continue };
+            let server = accepting.clone();
+            let _ = std::thread::Builder::new().name("scry-server-connection".into()).spawn(move || {
+                if let Ok(reader) = stream.try_clone() {
+                    server.serve(reader, stream);
+                }
+            });
+        }
+    })?;
+    server.wait(IDLE_EXIT);
+    let _ = std::fs::remove_file(socket);
+    Ok(())
+}
+
+/// Binds the socket with only the user able to connect. A leftover socket nobody answers on is
+/// replaced; one that answers means a daemon is already running.
+fn bind(socket: &Path) -> std::io::Result<UnixListener> {
+    use std::os::unix::fs::PermissionsExt as _;
+    if let Some(dir) = socket.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    if socket.exists() {
+        if UnixStream::connect(socket).is_ok() {
+            return Err(std::io::Error::new(std::io::ErrorKind::AddrInUse, "a Scry server is already running"));
+        }
+        std::fs::remove_file(socket)?;
+    }
+    // SAFETY: umask only changes this process's file-creation mask; bind creates the socket 0600.
+    let old = unsafe { libc::umask(0o077) };
+    let listener = UnixListener::bind(socket);
+    unsafe { libc::umask(old) };
+    let listener = listener?;
+    std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
+/// A language server started by a connection; killed when stopped or when the connection ends.
+struct LspProcess {
+    child: Child,
+    stdin: ChildStdin,
+}
+
+impl Drop for LspProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct Connection {
+    id: u64,
+    shared: Arc<Shared>,
+    outbox: Outbox,
+    watchers: Mutex<HashMap<u64, RepoWatcher>>,
+    lsp: Mutex<HashMap<u64, LspProcess>>,
+    /// Terminals this connection gets output from.
+    attached: Mutex<HashSet<u64>>,
+}
+
+fn ok(value: impl Serialize) -> Result<Value, String> {
+    serde_json::to_value(value).map_err(|e| e.to_string())
+}
+
+fn err(e: impl ToString) -> String {
+    e.to_string()
+}
+
+impl Connection {
+    fn request(self: Arc<Self>, id: u64, request: Request) {
+        if request.is_slow() {
+            let _ = std::thread::Builder::new().name("scry-server-request".into()).spawn(move || self.answer(id, request));
+        } else {
+            self.answer(id, request);
+        }
+    }
+
+    fn answer(&self, id: u64, request: Request) {
+        if let Some(result) = self.handle(id, request) {
+            self.outbox.send(Frame::message(&ServerMessage::Response { id, result }));
+        }
+    }
+
+    /// The request's result, or `None` when the response is sent elsewhere (an attach's, after
+    /// its snapshot).
+    fn handle(&self, request_id: u64, request: Request) -> Option<Result<Value, String>> {
+        let repo = |root: &PathBuf| Repository::new(root.clone());
+        Some(match request {
+            Request::Open { path } => Repository::discover(&path)
+                .map_err(err)
+                .and_then(|repo| ok(Opened { root: repo.root().to_path_buf(), name: repo.name() })),
+            Request::LayoutSet { toml } => {
+                if let Some(path) = &self.shared.layout_path {
+                    let _ = write_file(path, &toml);
+                }
+                *self.shared.layout.lock().unwrap() = Some(toml);
+                ok(())
+            }
+            Request::Shutdown => {
+                self.shared.lifecycle.lock().unwrap().shutdown = true;
+                self.shared.notify();
+                ok(())
+            }
+
+            Request::Head { root } => repo(&root).head().map_err(err).and_then(ok),
+            Request::Status { root } => repo(&root).status().map_err(err).and_then(ok),
+            Request::Contents { root, change } => ok(repo(&root).contents(&change)),
+            Request::CommitContents { root, commit, change } => ok(scry_core::content::load_commit(&root, &commit, &change)),
+            Request::IndexText { root, path } => ok(scry_core::content::index_text(&root, &path)),
+            Request::Files { root } => repo(&root).files().map_err(err).and_then(ok),
+            Request::ListDir { root, path, ignored } => ok(repo(&root).list_dir(&path, ignored)),
+            Request::Log { root } => graph::log(&root).map_err(err).and_then(ok),
+            Request::CommitFiles { root, id } => graph::commit_files(&root, &id).map_err(err).and_then(ok),
+            Request::Stage { root, changes } => repo(&root).stage(&changes).map_err(err).and_then(ok),
+            Request::Unstage { root, changes } => repo(&root).unstage(&changes).map_err(err).and_then(ok),
+            Request::Discard { root, changes } => repo(&root).discard(&changes, file_ops::move_to_trash).map_err(err).and_then(ok),
+            Request::Commit { root, message, options } => repo(&root).commit(&message, options).map_err(|e| e.0).and_then(ok),
+            Request::Push { root } => repo(&root).push().map_err(err).and_then(ok),
+            Request::GenerateCommitMessage { root, setting } => generate_commit_message(&root, setting).and_then(ok),
+
+            Request::ReadText { path } => ok(file_ops::read_text(&path)),
+            Request::WriteAtomic { path, text } => file_ops::write_atomic(&path, &text).map_err(err).and_then(ok),
+            Request::Exists { path } => ok(path.exists()),
+            Request::IsFile { path } => ok(path.is_file()),
+            Request::Create { root, parent, name, folder } => {
+                if folder { file_ops::create_folder(&root, &parent, &name) } else { file_ops::create_file(&root, &parent, &name) }.and_then(ok)
+            }
+            Request::Rename { root, path, name } => file_ops::rename_path(&root, &path, &name).and_then(ok),
+            Request::MovePath { root, from, into } => file_ops::move_path(&root, &from, &into).and_then(ok),
+            Request::CopyPath { root, from, into } => file_ops::copy_path(&root, &from, &into).and_then(|path| {
+                let is_dir = root.join(&path).is_dir();
+                ok((path, is_dir))
+            }),
+            Request::CopyExternal { root, sources, into } => ok(sources
+                .iter()
+                .map(|source| file_ops::copy_external(&root, source, &into).map(|path| (path, source.is_dir())))
+                .collect::<Vec<_>>()),
+            Request::Trash { root, path } => file_ops::move_to_trash(&root.join(&path)).map_err(err).and_then(ok),
+
+            Request::Watch { root } => {
+                let id = self.shared.next_id();
+                let outbox = self.outbox.clone();
+                RepoWatcher::start(&repo(&root), move |event| {
+                    outbox.event(Event::Watch { id, event });
+                })
+                .map_err(err)
+                .and_then(|watcher| {
+                    self.watchers.lock().unwrap().insert(id, watcher);
+                    ok(id)
+                })
+            }
+            Request::Unwatch { id } => {
+                self.watchers.lock().unwrap().remove(&id);
+                ok(())
+            }
+
+            Request::BufferUpdate { path, text } => {
+                self.shared.buffers.lock().unwrap().insert(path, text);
+                self.shared.notify();
+                ok(())
+            }
+            Request::BufferClean { path } => {
+                self.shared.buffers.lock().unwrap().remove(&path);
+                self.shared.notify();
+                ok(())
+            }
+
+            Request::TerminalSpawn { root, size, agent } => {
+                let id = self.shared.next_id();
+                let shared = Arc::downgrade(&self.shared);
+                let on_exit = move || {
+                    if let Some(shared) = shared.upgrade() {
+                        shared.terminals.lock().unwrap().remove(&id);
+                        shared.notify();
+                    }
+                };
+                TerminalHandle::spawn(id, &root, size, agent.as_deref(), on_exit).and_then(|terminal| {
+                    self.shared.terminals.lock().unwrap().insert(id, Arc::new(terminal));
+                    self.shared.notify();
+                    ok(id)
+                })
+            }
+            Request::TerminalAttach { id } => {
+                let terminal = self.shared.terminals.lock().unwrap().get(&id).cloned();
+                match terminal {
+                    Some(terminal) => match terminal.attach(self.id, self.outbox.clone(), request_id) {
+                        Ok(()) => {
+                            self.attached.lock().unwrap().insert(id);
+                            return None;
+                        }
+                        Err(e) => Err(e),
+                    },
+                    None => Err(format!("no terminal {id}")),
+                }
+            }
+            Request::TerminalResize { id, size: (cols, rows) } => {
+                if let Some(terminal) = self.shared.terminals.lock().unwrap().get(&id) {
+                    terminal.resize(cols, rows);
+                }
+                ok(())
+            }
+            Request::TerminalKill { id } => {
+                let terminal = self.shared.terminals.lock().unwrap().remove(&id);
+                if let Some(terminal) = terminal {
+                    terminal.kill();
+                }
+                self.shared.notify();
+                ok(())
+            }
+
+            Request::ResolveLanguageServer { language, config } => ok(servers::resolve(&language, &config, &Locator::system())),
+            Request::LspStart { root, spec } => self.start_language_server(&root, &spec.command, &spec.args).and_then(ok),
+            Request::LspStop { id } => {
+                self.lsp.lock().unwrap().remove(&id);
+                ok(())
+            }
+        })
+    }
+
+    /// Starts a language server whose stdout becomes the channel's Lsp frames.
+    fn start_language_server(&self, root: &Path, command: &Path, args: &[String]) -> Result<u64, String> {
+        let mut child = Command::new(command)
+            .args(args)
+            .current_dir(root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("couldn't start {}: {e}", command.display()))?;
+        let stdin = child.stdin.take().expect("piped stdin");
+        let mut stdout = child.stdout.take().expect("piped stdout");
+        let id = self.shared.next_id();
+        let outbox = self.outbox.clone();
+        std::thread::Builder::new()
+            .name(format!("scry-server-lsp-{id}"))
+            .spawn(move || {
+                let mut buf = vec![0u8; 64 * 1024];
+                loop {
+                    match stdout.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if !outbox.send(Frame::Lsp { id, data: buf[..n].to_vec() }) {
+                                return;
+                            }
+                        }
+                    }
+                }
+                outbox.event(Event::LspExited { id });
+            })
+            .map_err(err)?;
+        self.lsp.lock().unwrap().insert(id, LspProcess { child, stdin });
+        Ok(id)
+    }
+
+    /// The client went away: its watchers and language servers stop; terminals keep running.
+    fn close(&self) {
+        self.watchers.lock().unwrap().clear();
+        self.lsp.lock().unwrap().clear();
+        let terminals = self.shared.terminals.lock().unwrap();
+        for id in self.attached.lock().unwrap().drain() {
+            if let Some(terminal) = terminals.get(&id) {
+                terminal.detach(self.id);
+            }
+        }
+    }
+}
+
+/// Generate Commit Message (scry.md 6.5): the command (`setting`, else `claude -p` on this
+/// machine's PATH) run on the changes.
+fn generate_commit_message(root: &Path, setting: Option<String>) -> Result<String, String> {
+    use scry_core::commit_message as cm;
+    let changes = cm::changes(root).ok_or("No changes to describe")?;
+    let path = std::env::var("PATH").ok();
+    let (program, args) = cm::command(setting.as_deref(), path.as_deref())
+        .ok_or("No commit message command: set commit_message_command in config.toml (or install Claude Code)")?;
+    cm::generate(root, &program, &args, &changes)
+}
+
+/// Writes atomically (temp file + rename).
+fn write_file(path: &Path, text: &str) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, path)
+}

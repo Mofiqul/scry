@@ -60,7 +60,7 @@ impl Workspace {
         .detach();
         cx.on_app_quit(|this, cx| {
             let session = this.snapshot(cx);
-            this.write_session(&session);
+            this.write_session(&session, cx);
             async {}
         })
         .detach();
@@ -118,7 +118,7 @@ impl Workspace {
             cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
             this.update(cx, |this, cx| {
                 let session = this.snapshot(cx);
-                this.write_session(&session);
+                this.write_session(&session, cx);
             })
             .ok();
         }));
@@ -127,13 +127,22 @@ impl Workspace {
     /// Saves right away (window closing / app quitting).
     pub fn save_now(&mut self, cx: &mut Context<Self>) {
         let session = self.snapshot(cx);
-        self.write_session(&session);
+        self.write_session(&session, cx);
     }
 
-    fn write_session(&mut self, session: &Session) {
+    /// Saves the layout on the server (client-server.md 5.4) and the session file (the window,
+    /// and the tabs for when there's no server).
+    fn write_session(&mut self, session: &Session, cx: &gpui::App) {
         let Some(path) = &self.session_path else { return };
         let text = session.to_toml();
-        if text != self.last_saved && session.save_to(path).is_ok() {
+        if text == self.last_saved {
+            return;
+        }
+        if let Some(connection) = cx.try_global::<crate::backend::ServerConnection>().and_then(|s| s.0.as_ref()) {
+            let layout = Session { window: None, ..session.clone() };
+            connection.notify(scry_proto::Request::LayoutSet { toml: layout.to_toml() });
+        }
+        if session.save_to(path).is_ok() {
             self.last_saved = text;
         }
     }
@@ -212,6 +221,34 @@ impl Workspace {
     }
 
     /// Shows the folder picker; each chosen folder opens as a tab.
+    /// Quit Server (client-server.md 5.2): stops the daemon, and with it every terminal and the
+    /// unsaved buffers it kept, then quits. Asks first.
+    fn quit_server(&mut self, _: &QuitServer, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(connection) = cx.try_global::<crate::backend::ServerConnection>().and_then(|s| s.0.clone()) else {
+            cx.quit();
+            return;
+        };
+        let answer = window.prompt(
+            gpui::PromptLevel::Warning,
+            "Quit Scry and its server?",
+            Some("Terminals and agents still running stop, and unsaved changes are lost. Quit Scry alone to leave them running."),
+            &["Quit Server", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await.ok() != Some(0) {
+                return;
+            }
+            this.update(cx, |this, cx| {
+                this.save_now(cx);
+                connection.notify(scry_proto::Request::Shutdown);
+                cx.quit();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     pub fn prompt_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -261,7 +298,8 @@ impl Workspace {
         if index >= self.projects.len() {
             return;
         }
-        self.projects.remove(index);
+        let project = self.projects.remove(index);
+        project.update(cx, |p, cx| p.shut_down(cx));
         if self.active > index || self.active >= self.projects.len() {
             self.active = self.active.saturating_sub(1);
         }
@@ -364,6 +402,7 @@ impl Render for Workspace {
             .id("workspace")
             .key_context("Workspace")
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::quit_server))
             .on_action(cx.listener(Self::on_open))
             .on_action(cx.listener(Self::on_close))
             .on_action(cx.listener(Self::on_next))

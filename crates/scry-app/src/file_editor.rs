@@ -157,6 +157,8 @@ pub struct FileEditor {
     gutter: Option<(gpui_kit::base::input::GutterDecorationCollection, gpui_kit::base::input::OverviewRulerDecorationCollection)>,
     _gutter_task: Option<gpui::Task<()>>,
     _git_base_task: Option<gpui::Task<()>>,
+    /// Sends the unsaved text to the server a moment after the last edit (client-server.md 4.6).
+    _buffer_sync: Option<gpui::Task<()>>,
     /// Markdown preview (spec 9.6): off, beside the editor (⌘K V), or alone (⌘⇧V).
     preview: Preview,
     /// The tab's own focus (the preview alone has no editor to hold it).
@@ -187,15 +189,18 @@ impl FileEditor {
         let abs = backend.root().join(&path);
         let language = scry_core::highlight::language_name(&path).unwrap_or("text");
         let path_for_language = path.clone();
-        let mut this = Self { path, abs, state: None, blocked: None, saved: String::new(), dirty: false, deleted: false, applying: false, conflict: None, vim: Vim::editable(), applied_caret: None, applied_selection: None, click_count: 0, right_click_at: Default::default(), context_menu: None, _intercept: None, language: scry_core::highlight::language_name(&path_for_language), lsp, _lsp_sync: None, provider: None, rename: None, _rename_task: None, completion: None, completer: None, _completion_task: None, own_edit: None, hover: None, _hover_task: None, hover_pending: None, _hover_close: None, backend, git_base: None, gutter: None, _gutter_task: None, _git_base_task: None, preview: Preview::Off, focus_handle: cx.focus_handle(), after_cmd_k: false, md_preview: crate::markdown_preview::MarkdownPreview::new(), split: 0.5, split_dragging: false, split_bounds: Default::default(), last_editor_line: None, last_preview_line: None, editor_settle: 0, preview_settle: 0, preview_text_changed: false };
+        let mut this = Self { path, abs, state: None, blocked: None, saved: String::new(), dirty: false, deleted: false, applying: false, conflict: None, vim: Vim::editable(), applied_caret: None, applied_selection: None, click_count: 0, right_click_at: Default::default(), context_menu: None, _intercept: None, language: scry_core::highlight::language_name(&path_for_language), lsp, _lsp_sync: None, provider: None, rename: None, _rename_task: None, completion: None, completer: None, _completion_task: None, own_edit: None, hover: None, _hover_task: None, hover_pending: None, _hover_close: None, backend, git_base: None, gutter: None, _gutter_task: None, _git_base_task: None, _buffer_sync: None, preview: Preview::Off, focus_handle: cx.focus_handle(), after_cmd_k: false, md_preview: crate::markdown_preview::MarkdownPreview::new(), split: 0.5, split_dragging: false, split_bounds: Default::default(), last_editor_line: None, last_preview_line: None, editor_settle: 0, preview_settle: 0, preview_text_changed: false };
         let vim_mode = cx.global::<Settings>().config.vim_mode;
         match this.backend.read_text(&this.abs) {
             Ok(text) => {
+                // Unsaved text the server kept from an earlier window (client-server.md 4.6).
+                let unsaved = this.backend.take_unsaved(&this.abs).filter(|u| *u != text);
+                let initial = unsaved.clone().unwrap_or_else(|| text.clone());
                 // VS Code's gutter: line numbers, then the git change strip, then the fold icons.
                 let order = [gpui_kit::base::input::GutterColumn::FoldIcons, gpui_kit::base::input::GutterColumn::Decorations, gpui_kit::base::input::GutterColumn::LineNumbers];
                 let state = cx.new(|cx| {
                     let wrap = cx.global::<Settings>().config.soft_wrap;
-                    let mut state = EditorState::new(window, cx).soft_wrap(wrap).language(language).gutter_order(order).default_value(text.clone());
+                    let mut state = EditorState::new(window, cx).soft_wrap(wrap).language(language).gutter_order(order).default_value(initial);
                     // Long Markdown files keep their inline styling (see markdown_highlight).
                     if language == "markdown" {
                         state.set_highlighter_factory(crate::markdown_highlight::factory(), cx);
@@ -210,6 +215,7 @@ impl FileEditor {
                             cx.emit(FileEditorEvent::DirtyChanged);
                         }
                         cx.emit(FileEditorEvent::Edited);
+                        this.sync_buffer(cx);
                         this.sync_to_server(cx);
                         this.schedule_gutter(cx);
                         let own = this.own_edit.take().is_some_and(|own| own.as_str() == state.read(cx).value().as_ref());
@@ -221,6 +227,7 @@ impl FileEditor {
                 })
                 .detach();
                 this.saved = text;
+                this.dirty = unsaved.is_some();
                 if vim_mode {
                     // Normal mode: no typing, a block cursor on the first character.
                     state.update(cx, |s, cx| {
@@ -256,6 +263,33 @@ impl FileEditor {
 
     pub fn is_dirty(&self) -> bool {
         self.dirty
+    }
+
+    /// Keeps the server's copy of the unsaved text current: sent half a second after the last
+    /// edit, and cleared once the buffer is clean (client-server.md 4.6).
+    fn sync_buffer(&mut self, cx: &mut Context<Self>) {
+        if !self.dirty {
+            self._buffer_sync = None;
+            self.backend.buffer_clean(&self.abs);
+            return;
+        }
+        self._buffer_sync = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
+            this.update(cx, |this, cx| {
+                if let Some(state) = &this.state
+                    && this.dirty
+                {
+                    this.backend.buffer_update(&this.abs, state.read(cx).value().to_string());
+                }
+            })
+            .ok();
+        }));
+    }
+
+    /// The tab is closing without saving: the server forgets its unsaved text.
+    pub fn discard_unsaved(&mut self) {
+        self._buffer_sync = None;
+        self.backend.buffer_clean(&self.abs);
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut gpui::App) {
@@ -314,6 +348,10 @@ impl FileEditor {
             return;
         }
         let old_abs = std::mem::replace(&mut self.abs, self.backend.root().join(&path));
+        if self.dirty {
+            self.backend.buffer_clean(&old_abs);
+            self.sync_buffer(cx);
+        }
         if let Some(manager) = self.lsp.as_ref().and_then(|m| m.upgrade()) {
             manager.update(cx, |manager, _| manager.close(&old_abs));
         }
@@ -1336,6 +1374,7 @@ impl FileEditor {
         self.conflict = None;
         if self.dirty {
             self.dirty = false;
+            self.sync_buffer(cx);
             cx.emit(FileEditorEvent::DirtyChanged);
         }
         // The server gets the saved text right away, then `didSave`.
@@ -1402,6 +1441,7 @@ impl FileEditor {
         self.update_gutter(cx);
         if self.dirty {
             self.dirty = false;
+            self.sync_buffer(cx);
             cx.emit(FileEditorEvent::DirtyChanged);
         }
         cx.notify();

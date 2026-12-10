@@ -70,7 +70,12 @@ impl Session {
     }
 
     pub fn load_from(path: &Path) -> Self {
-        std::fs::read_to_string(path).ok().and_then(|text| toml::from_str(&text).ok()).unwrap_or_default()
+        std::fs::read_to_string(path).map(|text| Self::from_toml(&text)).unwrap_or_default()
+    }
+
+    /// Parses a session (the server's layout snapshot); broken text gives an empty one.
+    pub fn from_toml(text: &str) -> Self {
+        toml::from_str(text).unwrap_or_default()
     }
 
     pub fn to_toml(&self) -> String {

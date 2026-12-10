@@ -12,6 +12,9 @@
 //! command = "rust-analyzer"  # a name on PATH, a path, or a command line
 //! args = []
 //! enabled = true
+//!
+//! [tailscale]                # who may connect to `scry-server --listen tailscale` here
+//! allow = ["alice@example.com"]  # besides this machine's own Tailscale user
 //! ```
 
 use std::collections::HashMap;
@@ -38,6 +41,16 @@ pub struct Config {
     pub terminal_font_size: Option<f32>,
     /// Language server overrides by language name (`rust`, `typescript`, `python`…).
     pub lsp: HashMap<String, LspServerConfig>,
+    /// The Tailscale listener (client-server.md 6.4).
+    pub tailscale: TailscaleConfig,
+}
+
+/// `[tailscale]`
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TailscaleConfig {
+    /// Tailscale login names allowed besides this machine's owner.
+    pub allow: Vec<String>,
 }
 
 /// `[lsp.<language>]`
@@ -72,6 +85,7 @@ impl Default for Config {
             code_font_size: None,
             terminal_font_size: None,
             lsp: HashMap::new(),
+            tailscale: TailscaleConfig::default(),
         }
     }
 }

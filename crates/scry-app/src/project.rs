@@ -356,7 +356,7 @@ impl Project {
     /// The tab title: the folder's name, and the host for a remote project (6.1).
     pub fn name(&self) -> String {
         match self.backend.host() {
-            Some(host) => format!("{} — {host}", self.backend.name()),
+            Some(host) => format!("{} — {}", self.backend.name(), crate::hosts::Location::host_label(host)),
             None => self.backend.name(),
         }
     }

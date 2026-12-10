@@ -5,7 +5,7 @@ the window detaches: agents, terminals and unsaved edits keep running on the ser
 can attach later and pick up where you left off. The server can also run on another machine,
 reached over SSH or Tailscale.
 
-Phases 0–3 are built (8); Phase 3's checks through the window and over Tailscale SSH (9) are still to be done; the rest is not yet. Sections refer to the main spec as "scry.md
+Phases 0–4 are built (8); still to be checked by hand (9): Phases 3 and 4 through the window, over Tailscale SSH and on a real tailnet. Phase 5 is not started. Sections refer to the main spec as "scry.md
 N.M". When work starts, follow the main spec's rule: update this spec (and the affected scry.md
 sections) before the code.
 
@@ -291,14 +291,37 @@ server's refusal (4.2) in a dialog.
 Tailscale SSH is ordinary `ssh` from the client's side, so 6.2 covers it with no extra code. This
 is the first Tailscale path.
 
-### 6.4 Native Tailscale listener — later
+### 6.4 Native Tailscale listener
 
-`scry-server --listen tailscale` binds only to the machine's tailnet address (from `tailscale ip`).
-WireGuard encrypts the connection. Each connection is allowed only if `tailscale whois --json
-<peer>` names the same Tailscale user as the server's owner, or one on an allowlist in the server's
-`config.toml`. There is no TLS and no token. The server must already be running;
-`scry-server install-service` writes a launchd or systemd unit. Open with
-`scry tailscale://machine/path`.
+`scry-server --listen tailscale [--port 7319]` listens on this machine's Tailscale addresses only
+(IPv4 and IPv6, from `tailscale status --json`), never on other interfaces. WireGuard encrypts the
+connection; there is no TLS and no token. It's a small relay, like `--stdio`: each accepted
+connection is checked, then connected to this machine's daemon (started if needed) and its bytes
+copied both ways. So there is still one daemon per machine, shared by SSH, Tailscale and local
+windows, and the daemon's own lifecycle (5.2) is unchanged.
+
+Who may connect, checked per connection with `tailscale whois --json <peer ip>`:
+- The same Tailscale user as this machine's owner (`Self.UserID` in `tailscale status --json`)
+- Or a login name in `[tailscale] allow = ["alice@example.com"]` in this machine's `config.toml`
+  (read for each connection, so edits apply at once)
+- Never a tagged device (its login is `tagged-devices`, not a person), and on a tagged machine,
+  which has no owner, only the allowlist
+- A refused connection gets a `Refused` message naming the login, then is closed; the client shows
+  it in a dialog
+
+The `tailscale` CLI is found as `$SCRY_TAILSCALE`, `tailscale` on `PATH`, or the macOS app's
+`/Applications/Tailscale.app/Contents/MacOS/Tailscale`.
+
+The listener has to be running already (the client can't start it over Tailscale), so
+`scry-server install-service` installs it as a login service that restarts if it stops: a launchd
+agent `~/Library/LaunchAgents/dev.scry.server.plist` on macOS, a systemd user unit
+`~/.config/systemd/user/scry-server.service` on Linux (with a note that `loginctl enable-linger`
+keeps it running after logout). It loads the service and says what it wrote.
+`scry-server uninstall-service` removes it.
+
+Open with `scry tailscale://machine/path` (or `tailscale://machine:port/path`): the client connects
+over TCP to `machine` (MagicDNS) on port 7319. Nothing is uploaded; a server of another version is
+refused with the usual message (4.2). The project's host is `tailscale://machine:port`.
 
 ### 6.5 Builds
 
@@ -320,7 +343,7 @@ emulation.
 | Side | Keys |
 |---|---|
 | Client | theme, `ui_font`, `code_font`, font sizes, `vim_mode`, `soft_wrap`, key bindings |
-| Server (per host) | `agent_command`, `commit_message_command`, `[lsp.*]` |
+| Server (per host) | `agent_command`, `commit_message_command`, `[lsp.*]`, `[tailscale] allow` |
 
 ---
 
@@ -334,7 +357,7 @@ Each phase ships on its own with tests green.
 | 1 Seam ✅ | `Backend` with an in-process implementation that calls `scry-core` directly. Move `file_ops.rs` to core. Route every call site through it. No behaviour change | ~1.5k lines changed |
 | 2 Local daemon ✅ | `scry-proto`, `scry-server`, socket `Backend`. Repo, files, buffers, LSP tunnel, terminals with snapshots. Detach and attach work locally. Layout moves to the server. Steps: 2a protocol crate; 2b server with its tests; 2c the app's connection, daemon start and socket `Backend`; 2d terminal attach, buffers and layout on the server; 2e Quit Server, `--kill-server`, idle exit | ~3–4k new lines |
 | 3 SSH remote ✅ | `--stdio`, host in project identity, binary upload, Linux build, version-mismatch error, Reveal in Finder disabled remotely, Finder drops uploaded. Checked with plain SSH and Tailscale SSH | ~1–1.5k lines |
-| 4 Tailscale listener | 6.4 | ~700 lines |
+| 4 Tailscale listener ✅ | 6.4: `--listen tailscale`, the per-connection check, `install-service`, `tailscale://` in the client. Tested with a fake `tailscale` CLI | ~700 lines |
 | 5 Hardening | Reconnect with backoff and a "Reconnecting…" status, large files and slow links | varies |
 
 **Agreed scope:** Phases 0–3 first, which give local detach/attach and remote over SSH, with
@@ -369,4 +392,8 @@ to keep context small, and check the real cost after Phase 1 against this estima
 - Manual remote: a Linux x86_64 VM over `ssh://`, with plain SSH and with Tailscale SSH (the first
   connect uploads the server). Edit, save, stage, commit and run a terminal; close the window,
   reopen it, and check the remote terminal and unsaved edits are still there.
-- Phase 4: a connection from a different Tailscale user is refused.
+- Phase 4: a connection from a different Tailscale user is refused. `scry-server/tests/tailscale.rs`
+  runs the real listener on loopback with a fake `tailscale` CLI: the owner reaches the daemon
+  (which keeps state between connections), another user is refused and told why until the
+  allowlist names them, and a tagged device is refused. Still to try on a real tailnet, with
+  `install-service` on macOS and Linux.

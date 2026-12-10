@@ -247,10 +247,10 @@ impl Workspace {
         if !cx.has_global::<Hosts>() {
             cx.set_global(Hosts::new(None));
         }
-        self.show_message(format!("Connecting to {host}…"), false, cx);
+        self.show_message(format!("Connecting to {}…", Location::host_label(&host)), false, cx);
         let task = cx.background_executor().spawn({
             let host = host.clone();
-            async move { crate::hosts::connect_ssh(&host) }
+            async move { crate::hosts::connect(&host) }
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
@@ -264,7 +264,8 @@ impl Workspace {
                         }
                     }
                     Err(error) => {
-                        let _ = window.prompt(PromptLevel::Warning, &format!("Can’t connect to {host}"), Some(&error), &["OK"], cx);
+                        let title = format!("Can’t connect to {}", Location::host_label(&host));
+                        let _ = window.prompt(PromptLevel::Warning, &title, Some(&error), &["OK"], cx);
                     }
                 }
                 cx.notify();

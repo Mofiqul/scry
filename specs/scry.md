@@ -113,7 +113,7 @@ Scry is splitting into a client (the window) and a server (the work), so you can
 with your agents still running, reattach later, and work on remote machines over SSH or Tailscale.
 The design is in [`client-server.md`](client-server.md). The window talks to a background daemon
 that owns terminals, files and unsaved edits (2.1, 3.2), and opens projects on other machines over
-SSH (3.2); Tailscale's own listener is **Planned**.
+SSH or Tailscale (3.2).
 
 ### 1.2 Goals
 
@@ -253,6 +253,9 @@ Each tab holds one project (a git repository): its three pane cards and its stat
 - `scry ssh://user@host/path` opens a project on another machine over SSH (keys or agent; no
   password prompts), installing the server there on first connect. Its tab shows the host, and
   Reveal in Finder is disabled for it ([`client-server.md`](client-server.md) 6)
+- `scry tailscale://machine/path` opens one through the machine's Tailscale listener
+  (`scry-server install-service` there), which lets in only that machine's own Tailscale user and
+  an allowlist ([`client-server.md`](client-server.md) 6.4)
 
 ### 3.3 Developing Scry with Scry
 

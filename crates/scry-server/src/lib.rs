@@ -7,6 +7,7 @@
 //! request, and one per terminal (`terminal.rs`).
 
 pub mod launch;
+pub mod tailscale;
 mod terminal;
 
 use std::collections::{BTreeMap, HashMap, HashSet};

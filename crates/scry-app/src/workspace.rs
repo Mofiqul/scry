@@ -138,7 +138,7 @@ impl Workspace {
         if text == self.last_saved {
             return;
         }
-        if let Some(connection) = cx.try_global::<Hosts>().and_then(|h| h.local.as_ref()) {
+        if let Some(connection) = cx.try_global::<Hosts>().and_then(|h| h.local.as_ref()).map(|link| link.connection()) {
             let layout = Session { window: None, ..session.clone() };
             connection.notify(scry_proto::Request::LayoutSet { toml: layout.to_toml() });
         }
@@ -210,7 +210,7 @@ impl Workspace {
     /// connected first, in the background (client-server.md 6.1).
     pub fn open_location(&mut self, location: Location, state: Option<TabState>, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(host) = location.host.clone() {
-            let connected = cx.try_global::<Hosts>().is_some_and(|h| h.connection(Some(&host)).is_some());
+            let connected = cx.try_global::<Hosts>().is_some_and(|h| h.link(Some(&host)).is_some());
             if !connected {
                 let waiting = self.connecting.entry(host.clone()).or_default();
                 waiting.push((location, state));
@@ -257,8 +257,8 @@ impl Workspace {
             this.update_in(cx, |this, window, cx| {
                 let waiting = this.connecting.remove(&host).unwrap_or_default();
                 match result {
-                    Ok(connection) => {
-                        cx.global::<Hosts>().add(host, connection);
+                    Ok(link) => {
+                        cx.global::<Hosts>().add(host, link);
                         for (location, state) in waiting {
                             this.open_location(location, state, window, cx);
                         }
@@ -278,7 +278,7 @@ impl Workspace {
     /// Quit Server (client-server.md 5.2): stops the daemon, and with it every terminal and the
     /// unsaved buffers it kept, then quits. Asks first.
     fn quit_server(&mut self, _: &QuitServer, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(connection) = cx.try_global::<Hosts>().and_then(|h| h.local.clone()) else {
+        let Some(link) = cx.try_global::<Hosts>().and_then(|h| h.local.clone()) else {
             cx.quit();
             return;
         };
@@ -295,7 +295,9 @@ impl Workspace {
             }
             this.update(cx, |this, cx| {
                 this.save_now(cx);
-                connection.notify(scry_proto::Request::Shutdown);
+                // Or the link would start the daemon again (6A.3).
+                link.stop();
+                link.connection().notify(scry_proto::Request::Shutdown);
                 cx.quit();
             })
             .ok();

@@ -9,6 +9,7 @@ mod editor_area;
 mod file_editor;
 mod file_icons_table;
 mod hosts;
+mod link;
 mod hover;
 mod markdown_highlight;
 mod markdown_preview;
@@ -80,14 +81,15 @@ fn main() {
 
     // The server that owns the projects (client-server.md 5.1). If it can't be started, the app
     // works in-process as before, without detach.
-    let (server, server_error) = match scry_server::socket_path().map(|socket| connection::Connection::connect_or_start(&socket)) {
-        Some(Ok(connection)) => (Some(connection), None),
+    let (server, server_error) = match scry_server::socket_path().map(hosts::connect_local) {
+        Some(Ok(link)) => (Some(link), None),
         Some(Err(error)) => (None, Some(error)),
         None => (None, None),
     };
     // The layout lives on the server (5.4); the first time, it comes from the old session file.
-    let session = match server.as_ref().and_then(|c| c.welcome.layout.as_deref()).filter(|_| !new_instance) {
-        Some(layout) => Session { window: session.window, ..Session::from_toml(layout) },
+    let layout = server.as_ref().and_then(|link| link.connection().welcome.layout.clone()).filter(|_| !new_instance);
+    let session = match layout {
+        Some(layout) => Session { window: session.window, ..Session::from_toml(&layout) },
         None => session,
     };
 

@@ -32,6 +32,8 @@ impl Transport {
                 // pass as an option. The remote login shell may not be POSIX, so `sh -c` it.
                 command
                     .args(["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15"])
+                    // A dead link is noticed in about 45 seconds (client-server.md 6A.2).
+                    .args(["-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"])
                     .args(options)
                     .args(["--", destination])
                     .arg(format!("sh -c {}", quote(script)));

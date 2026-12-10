@@ -22,7 +22,7 @@ use gpui::{
 use std::cell::Cell;
 use std::rc::Rc;
 
-use crate::backend::{Backend, TerminalChannel};
+use crate::backend::{Backend, TerminalChannel, TerminalOutput};
 use crate::settings::Fonts;
 use crate::theme::Theme;
 
@@ -80,6 +80,10 @@ pub struct TerminalView {
     palette_dark: Option<bool>,
     scroll_remainder: f32,
     _reader: Option<Task<()>>,
+    /// The connection the shell's session came over (its link's generation), and the wait for a
+    /// new one after it's lost (6A.3).
+    session_generation: u64,
+    _reconnect: Option<Task<()>>,
 }
 
 impl TerminalView {
@@ -151,6 +155,8 @@ impl TerminalView {
             palette_dark: None,
             scroll_remainder: 0.0,
             _reader: None,
+            session_generation: 0,
+            _reconnect: None,
         }
     }
 
@@ -205,22 +211,32 @@ impl TerminalView {
     }
 
     /// Shows a running shell: feeds its output to the screen and polls its foreground process.
-    fn run(&mut self, session: Session, mut output: futures::channel::mpsc::UnboundedReceiver<Vec<u8>>, cx: &mut Context<Self>) {
+    fn run(&mut self, session: Session, mut output: futures::channel::mpsc::UnboundedReceiver<TerminalOutput>, cx: &mut Context<Self>) {
         self.title = None;
         self.process = None;
         self.palette_dark = None;
         self.session = Some(session);
+        self.session_generation = self.backend.link_generation();
+        self._reconnect = None;
         self.error = None;
         self._reader = Some(cx.spawn(async move |this, cx| {
-            while let Some(mut chunk) = output.next().await {
+            while let Some(first) = output.next().await {
                 // Batch whatever else already arrived into one update.
-                let mut exited = chunk.is_empty();
+                let (mut chunk, mut exited, mut lost) = (Vec::new(), false, false);
+                let mut take = |item: TerminalOutput| match item {
+                    TerminalOutput::Bytes(bytes) => chunk.extend_from_slice(&bytes),
+                    TerminalOutput::Exited => exited = true,
+                    TerminalOutput::Lost => lost = true,
+                };
+                take(first);
                 while let Ok(more) = output.try_recv() {
-                    exited |= more.is_empty();
-                    chunk.extend_from_slice(&more);
+                    take(more);
                 }
                 let alive = this.update(cx, |this, cx| this.feed(&chunk, exited, cx)).is_ok();
-                if !alive || exited {
+                if lost && !exited {
+                    this.update(cx, |this, cx| this.connection_lost(cx)).ok();
+                }
+                if !alive || exited || lost {
                     break;
                 }
             }
@@ -235,6 +251,45 @@ impl TerminalView {
             }
         }));
         cx.notify();
+    }
+
+    /// The server connection dropped (6A.3): keep the screen, say so, and re-attach once the
+    /// link is back.
+    fn connection_lost(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = &mut self.session else { return };
+        session.terminal.vt_write(b"\r\n\x1b[2m[Connection lost. Reconnecting\xe2\x80\xa6]\x1b[0m\r\n");
+        cx.notify();
+        let Some(mut changes) = self.backend.link_changes() else { return };
+        self._reconnect = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let back = this
+                    .update(cx, |this, _| this.backend.is_connected() && this.backend.link_generation() != this.session_generation)
+                    .unwrap_or(false);
+                if back {
+                    this.update(cx, |this, cx| this.reattach(cx)).ok();
+                    return;
+                }
+                if changes.next().await.is_none() {
+                    return;
+                }
+            }
+        }));
+    }
+
+    /// Picks the shell up again over the new connection: a fresh screen from the server's
+    /// snapshot, or the exited message if the server no longer has it.
+    fn reattach(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.session.as_ref().and_then(|s| s.channel.server_id()) else { return };
+        match attach(&self.backend, self.size, id) {
+            Ok((session, output)) => self.run(session, output, cx),
+            Err(_) => {
+                if let Some(session) = &mut self.session {
+                    session.exited = true;
+                    session.terminal.vt_write(b"\r\n\x1b[2m[The terminal ended while disconnected. Press Enter for a new shell.]\x1b[0m\r\n");
+                }
+                cx.notify();
+            }
+        }
     }
 
     pub fn restart(&mut self, cx: &mut Context<Self>) {
@@ -601,7 +656,7 @@ fn spawn(
     backend: &Backend,
     (cols, rows): (u16, u16),
     agent: Option<&str>,
-) -> Result<(Session, futures::channel::mpsc::UnboundedReceiver<Vec<u8>>), String> {
+) -> Result<(Session, futures::channel::mpsc::UnboundedReceiver<TerminalOutput>), String> {
     let terminal = Terminal::new(TerminalOptions { cols, rows, ..Default::default() })
         .map_err(|e| format!("couldn't create the terminal: {e:?}"))?;
     // Ghostty's own terminfo describes exactly what libghostty supports.
@@ -621,7 +676,7 @@ fn attach(
     backend: &Backend,
     (cols, rows): (u16, u16),
     id: u64,
-) -> Result<(Session, futures::channel::mpsc::UnboundedReceiver<Vec<u8>>), String> {
+) -> Result<(Session, futures::channel::mpsc::UnboundedReceiver<TerminalOutput>), String> {
     let terminal = Terminal::new(TerminalOptions { cols, rows, ..Default::default() })
         .map_err(|e| format!("couldn't create the terminal: {e:?}"))?;
     let (channel, output) = backend.attach_terminal(id)?;
@@ -983,8 +1038,7 @@ mod tests {
         setup(cx);
         let root = std::env::temp_dir();
         let server = scry_server::Server::new(None);
-        let connection = crate::backend::test_connection(&server);
-        let backend = cx.update(|cx| crate::backend::test_remote_backend(connection, root.clone(), cx));
+        let backend = cx.update(|cx| crate::backend::test_remote_backend(crate::backend::test_link(&server), root.clone(), cx));
         let window = cx.add_window(|_, cx| TerminalView::new(backend, Some("echo before_$((40+2))".into()), cx));
         let view = window.root(cx).unwrap();
         let mut vcx = VisualTestContext::from_window(window.into(), cx);
@@ -1000,7 +1054,7 @@ mod tests {
         cx.run_until_parked();
 
         // A new client finds the terminal still running and gets its screen back.
-        let backend = cx.update(|cx| crate::backend::test_remote_backend(crate::backend::test_connection(&server), root, cx));
+        let backend = cx.update(|cx| crate::backend::test_remote_backend(crate::backend::test_link(&server), root, cx));
         let running = backend.take_running_terminals();
         assert_eq!(running.len(), 1);
         let window = cx.add_window(|_, cx| TerminalView::attach(backend, running[0], None, cx));
@@ -1019,6 +1073,39 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "the killed terminal is still listed");
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
+    }
+
+    /// The connection drops under a running terminal (6A.3): it says so, keeps its screen, and
+    /// re-attaches when the link is back, with the server's snapshot and live input again.
+    #[gpui::test]
+    fn a_terminal_reattaches_after_the_connection_drops(cx: &mut TestAppContext) {
+        setup(cx);
+        let server = scry_server::Server::new(None);
+        let link = crate::backend::test_link(&server);
+        let backend = cx.update(|cx| crate::backend::test_remote_backend(link.clone(), std::env::temp_dir(), cx));
+        let window = cx.add_window(|_, cx| TerminalView::new(backend, Some("echo before_$((40+2))".into()), cx));
+        let view = window.root(cx).unwrap();
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        wait_for(&view, &mut vcx, "before_42");
+
+        link.connection().close();
+        wait_for(&view, &mut vcx, "Connection lost");
+        // Re-attached: a fresh screen from the snapshot (the notice was only on the old one).
+        for _ in 0..200 {
+            vcx.run_until_parked();
+            let screen = view.update(&mut vcx, |v, _| v.screen_text());
+            if link.generation() == 2 && screen.contains("before_42") && !screen.contains("Connection lost") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        let screen = view.update(&mut vcx, |v, _| v.screen_text());
+        assert!(screen.contains("before_42") && !screen.contains("Connection lost"), "{screen}");
+
+        view.update_in(&mut vcx, |v, window, cx| v.focus(window, cx));
+        vcx.simulate_keystrokes("e c h o space a f t e r _ o k enter");
+        wait_for(&view, &mut vcx, "after_ok\n");
+        view.update(&mut vcx, |v, _| v.kill());
     }
 
     fn setup(cx: &mut TestAppContext) {

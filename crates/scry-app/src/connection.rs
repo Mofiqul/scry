@@ -10,6 +10,7 @@ use std::path::Path;
 use std::process::Child;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
+use std::time::Instant;
 
 use futures::channel::{mpsc as async_mpsc, oneshot};
 use scry_core::WatchEvent;
@@ -43,13 +44,15 @@ pub struct Connection {
     routes: Mutex<Routes>,
     /// What the server had when this client attached.
     pub welcome: Welcome,
-    /// The welcome's unsaved buffers not yet taken by a file tab.
-    restored_buffers: Mutex<HashMap<std::path::PathBuf, String>>,
-    /// The welcome's terminals not yet adopted by a project tab.
-    restored_terminals: Mutex<Vec<scry_proto::TerminalInfo>>,
+    /// When the last frame arrived (the heartbeat's measure of a link gone quiet, 6A.2).
+    last_frame: Mutex<Instant>,
+    /// Closes the stream on purpose (a silent link): the reader then sees it end.
+    closer: Box<dyn Fn() + Send + Sync>,
+    /// Told why, once, when the connection ends (its link reconnects).
+    on_closed: Mutex<Option<Box<dyn FnOnce(String) + Send>>>,
 }
 
-pub const CLOSED: &str = "The Scry server closed the connection";
+pub const CLOSED: &str = "Not connected to the Scry server";
 
 impl Connection {
     /// Connects to the daemon at `socket`, starting it (`scry --server-daemon`) if nothing
@@ -69,13 +72,24 @@ impl Connection {
 
     /// Says hello on a fresh socket and starts the reader thread.
     pub fn handshake(stream: UnixStream) -> Result<Arc<Connection>, String> {
-        let writer = stream.try_clone().map_err(|e| format!("Couldn't talk to the Scry server: {e}"))?;
-        Self::handshake_io(Box::new(stream), Box::new(writer), None)
+        let error = |e: io::Error| format!("Couldn't talk to the Scry server: {e}");
+        let writer = stream.try_clone().map_err(error)?;
+        let closing = stream.try_clone().map_err(error)?;
+        let closer = Box::new(move || {
+            let _ = closing.shutdown(std::net::Shutdown::Both);
+        });
+        Self::handshake_io(Box::new(stream), Box::new(writer), None, closer)
     }
 
-    /// Says hello over any byte streams (`ssh`'s stdout and stdin, with its process) and starts
-    /// the reader thread.
-    pub fn handshake_io(reader: Box<dyn Read + Send>, mut writer: Box<dyn Write + Send>, process: Option<Child>) -> Result<Arc<Connection>, String> {
+    /// Says hello over any byte streams (`ssh`'s stdout and stdin, with its process, or a TCP
+    /// stream) and starts the reader thread. `closer` ends the stream on purpose; an `ssh`
+    /// process is killed instead.
+    pub fn handshake_io(
+        reader: Box<dyn Read + Send>,
+        mut writer: Box<dyn Write + Send>,
+        process: Option<Child>,
+        closer: Box<dyn Fn() + Send + Sync>,
+    ) -> Result<Arc<Connection>, String> {
         let io_error = |e: io::Error| format!("Couldn't talk to the Scry server: {e}");
         Frame::message(&ClientMessage::Hello { protocol_version: PROTOCOL_VERSION, client_version: VERSION.into() })
             .write_to(&mut writer)
@@ -89,16 +103,15 @@ impl Connection {
             },
             _ => return Err(CLOSED.into()),
         };
-        let restored_buffers = Mutex::new(welcome.buffers.iter().map(|b| (b.path.clone(), b.text.clone())).collect());
-        let restored_terminals = Mutex::new(welcome.terminals.clone());
         let connection = Arc::new(Connection {
             writer: Mutex::new(writer),
             process: Mutex::new(process),
             next_id: AtomicU64::new(1),
             routes: Mutex::default(),
             welcome,
-            restored_buffers,
-            restored_terminals,
+            last_frame: Mutex::new(Instant::now()),
+            closer,
+            on_closed: Mutex::new(None),
         });
         let routing = connection.clone();
         std::thread::Builder::new()
@@ -109,7 +122,13 @@ impl Connection {
     }
 
     fn read_loop(&self, mut reader: BufReader<Box<dyn Read + Send>>) {
-        while let Ok(Some(frame)) = Frame::read_from(&mut reader) {
+        let error = loop {
+            let frame = match Frame::read_from(&mut reader) {
+                Ok(Some(frame)) => frame,
+                Ok(None) => break CLOSED.to_string(),
+                Err(e) => break format!("The connection to the Scry server failed: {e}"),
+            };
+            *self.last_frame.lock().unwrap() = Instant::now();
             let mut routes = self.routes.lock().unwrap();
             match frame {
                 Frame::Message(body) => match scry_proto::decode::<ServerMessage>(&body) {
@@ -152,7 +171,7 @@ impl Connection {
                     }
                 }
             }
-        }
+        };
         // Dropping every route fails the pending requests and ends every stream.
         let mut routes = self.routes.lock().unwrap();
         *routes = Routes { closed: true, ..Routes::default() };
@@ -161,6 +180,34 @@ impl Connection {
             let _ = process.kill();
             let _ = process.wait();
         }
+        if let Some(on_closed) = self.on_closed.lock().unwrap().take() {
+            on_closed(error);
+        }
+    }
+
+    /// Runs `f` with the reason once the connection has ended (at once if it already has).
+    pub fn on_closed(&self, f: impl FnOnce(String) + Send + 'static) {
+        let mut slot = self.on_closed.lock().unwrap();
+        if self.is_closed() {
+            drop(slot);
+            f(CLOSED.into());
+        } else {
+            *slot = Some(Box::new(f));
+        }
+    }
+
+    /// How long since the server last sent anything.
+    pub fn silent_for(&self) -> std::time::Duration {
+        self.last_frame.lock().unwrap().elapsed()
+    }
+
+    /// Ends the connection on purpose (it went quiet): the reader sees it end, and the link
+    /// reconnects.
+    pub fn close(&self) {
+        (self.closer)();
+        if let Some(process) = self.process.lock().unwrap().as_mut() {
+            let _ = process.kill();
+        }
     }
 
     /// Whether the server has gone (a new request would fail at once).
@@ -168,25 +215,8 @@ impl Connection {
         self.routes.lock().unwrap().closed
     }
 
-    /// The unsaved text the server kept for `path`, once (4.6).
-    pub fn take_buffer(&self, path: &Path) -> Option<String> {
-        self.restored_buffers.lock().unwrap().remove(path)
-    }
 
-    /// A project tab detached (5.2): its terminals and unsaved text wait here for the folder to be
-    /// reopened, as if they had been in the welcome.
-    pub fn keep_for_later(&self, root: &Path, terminals: Vec<u64>, buffers: Vec<(std::path::PathBuf, String)>) {
-        self.restored_terminals.lock().unwrap().extend(terminals.into_iter().map(|id| scry_proto::TerminalInfo { id, root: root.to_path_buf() }));
-        self.restored_buffers.lock().unwrap().extend(buffers);
-    }
 
-    /// The terminals that were running in `root` when this client attached, once (4.7).
-    pub fn take_terminals(&self, root: &Path) -> Vec<u64> {
-        let mut terminals = self.restored_terminals.lock().unwrap();
-        let (taken, kept) = terminals.drain(..).partition::<Vec<_>, _>(|t| t.root == root);
-        *terminals = kept;
-        taken.into_iter().map(|t| t.id).collect()
-    }
 
     /// Sends a request; the receiver gets its result (or is cancelled if the connection drops).
     pub fn request(&self, request: Request) -> oneshot::Receiver<Result<Value, String>> {

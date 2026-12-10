@@ -21,6 +21,14 @@ use scry_proto::{Event, Frame, ServerMessage};
 
 use crate::Outbox;
 
+/// Output stops being read from the PTY while a connection has this much waiting (6A.4)...
+const MAX_BACKLOG: usize = 2 * 1024 * 1024;
+/// ...for at most this long, after which that connection stops getting this terminal's output.
+const STALL_LIMIT: Duration = Duration::from_secs(30);
+/// Output chunks queued between the PTY reader and the mirror: when full, the reader waits, so the
+/// program blocks instead of the server buffering without limit.
+const QUEUED_CHUNKS: usize = 64;
+
 /// How often the foreground process is checked (no event says when it changes).
 const PROCESS_POLL: Duration = Duration::from_millis(500);
 /// Snapshots go out in frames of at most this much.
@@ -42,7 +50,7 @@ pub struct TerminalHandle {
     pub id: u64,
     pub root: PathBuf,
     pty: Arc<Mutex<Pty>>,
-    commands: mpsc::Sender<Command>,
+    commands: mpsc::SyncSender<Command>,
 }
 
 impl TerminalHandle {
@@ -57,7 +65,7 @@ impl TerminalHandle {
     ) -> Result<TerminalHandle, String> {
         let (pty, mut output) = Pty::spawn(root, (cols, rows), agent, &terminal_env())?;
         let pty = Arc::new(Mutex::new(pty));
-        let (commands, inbox) = mpsc::channel();
+        let (commands, inbox) = mpsc::sync_channel(QUEUED_CHUNKS);
 
         let forward = commands.clone();
         std::thread::Builder::new()
@@ -177,6 +185,7 @@ impl Mirror {
                 pty.write(&reply);
             }
         }
+        self.wait_for_slow_connections();
         self.broadcast(Frame::Terminal { id: self.id, data: bytes });
     }
 
@@ -222,8 +231,43 @@ impl Mirror {
         }
     }
 
+    /// Flow control (6A.4): waits while a connection is far behind, so the PTY isn't read and the
+    /// program blocks. One that stays behind too long stops getting this terminal's output.
+    fn wait_for_slow_connections(&mut self) {
+        let started = Instant::now();
+        while self.attached.values().any(|outbox| outbox.backlog() > MAX_BACKLOG) {
+            if started.elapsed() >= STALL_LIMIT {
+                self.attached.retain(|_, outbox| outbox.backlog() <= MAX_BACKLOG);
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// Sends a frame to every attached connection, forgetting the ones that have gone.
     fn broadcast(&mut self, frame: Frame) {
         self.attached.retain(|_, outbox| outbox.send(frame.clone()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A client that stops reading doesn't make the server buffer without limit: `yes` writes as
+    /// fast as it can, and the output queued for that client stays near the cap (6A.4).
+    #[test]
+    fn a_client_that_stops_reading_pauses_the_terminal() {
+        let terminal = TerminalHandle::spawn(1, &std::env::temp_dir(), (80, 24), Some("yes scry_flow_control"), || {}).unwrap();
+        let (tx, frames) = mpsc::channel();
+        let outbox = crate::Outbox { tx, queued: Default::default() };
+        terminal.attach(7, outbox.clone(), 1).unwrap();
+        std::thread::sleep(Duration::from_millis(1500));
+        let backlog = outbox.backlog();
+        assert!(backlog > 0, "yes produced nothing");
+        assert!(backlog <= MAX_BACKLOG + 64 * 1024, "{backlog} bytes queued");
+        let queued_frames = frames.try_iter().count();
+        assert!(queued_frames > 0);
+        terminal.kill();
     }
 }

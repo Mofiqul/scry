@@ -9,6 +9,7 @@ use gpui::Global;
 use scry_server::launch::{self, Transport};
 
 use crate::connection::Connection;
+use crate::link::Link;
 
 /// Where a project lives: a path on this machine (`host` is `None`) or on an SSH host.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,35 +74,48 @@ impl Location {
     }
 }
 
-/// The app's connections: the local daemon (if it started) and the SSH hosts connected so far.
+/// The app's links: the local daemon (if it started) and the remote hosts connected so far. A
+/// link reconnects by itself when its connection drops (6A).
 pub struct Hosts {
-    pub local: Option<Arc<Connection>>,
-    remote: Mutex<HashMap<String, Arc<Connection>>>,
+    pub local: Option<Arc<Link>>,
+    remote: Mutex<HashMap<String, Arc<Link>>>,
 }
 
 impl Global for Hosts {}
 
 impl Hosts {
-    pub fn new(local: Option<Arc<Connection>>) -> Self {
+    pub fn new(local: Option<Arc<Link>>) -> Self {
         Self { local, remote: Mutex::default() }
     }
 
-    /// The connection serving `host` (`None`: this machine), if it's up.
-    pub fn connection(&self, host: Option<&str>) -> Option<Arc<Connection>> {
+    /// The link to `host` (`None`: this machine), once it has connected.
+    pub fn link(&self, host: Option<&str>) -> Option<Arc<Link>> {
         match host {
             None => self.local.clone(),
-            Some(host) => self.remote.lock().unwrap().get(host).filter(|c| !c.is_closed()).cloned(),
+            Some(host) => self.remote.lock().unwrap().get(host).cloned(),
         }
     }
 
-    pub fn add(&self, host: String, connection: Arc<Connection>) {
-        self.remote.lock().unwrap().insert(host, connection);
+    pub fn add(&self, host: String, link: Arc<Link>) {
+        self.remote.lock().unwrap().insert(host, link);
     }
 }
 
-/// Connects to a remote host: a Tailscale listener (6.4) or SSH (6.2). Blocks: run it off the UI
-/// thread.
-pub fn connect(host: &str) -> Result<Arc<Connection>, String> {
+/// The link to the local daemon at `socket`, starting it if needed (5.1).
+pub fn connect_local(socket: PathBuf) -> Result<Arc<Link>, String> {
+    let connection = Connection::connect_or_start(&socket)?;
+    Ok(Link::new(connection, move || Connection::connect_or_start(&socket)))
+}
+
+/// Connects to a remote host and keeps it connected. Blocks: run it off the UI thread.
+pub fn connect(host: &str) -> Result<Arc<Link>, String> {
+    let connection = connect_once(host)?;
+    let again = host.to_string();
+    Ok(Link::new(connection, move || connect_once(&again)))
+}
+
+/// One connection to a remote host: a Tailscale listener (6.4) or SSH (6.2).
+fn connect_once(host: &str) -> Result<Arc<Connection>, String> {
     match host.strip_prefix("tailscale://") {
         Some(address) => connect_tailscale(address),
         None => connect_ssh(host),
@@ -118,8 +132,13 @@ fn connect_tailscale(address: &str) -> Result<Arc<Connection>, String> {
         match TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(10)) {
             Ok(stream) => {
                 let _ = stream.set_nodelay(true);
+                keep_alive(&stream);
                 let reader = stream.try_clone().map_err(|e| e.to_string())?;
-                return Connection::handshake_io(Box::new(reader), Box::new(stream), None);
+                let closing = stream.try_clone().map_err(|e| e.to_string())?;
+                let closer = Box::new(move || {
+                    let _ = closing.shutdown(std::net::Shutdown::Both);
+                });
+                return Connection::handshake_io(Box::new(reader), Box::new(stream), None, closer);
             }
             Err(e) => last = Some(e),
         }
@@ -132,7 +151,25 @@ fn connect_tailscale(address: &str) -> Result<Arc<Connection>, String> {
 pub fn connect_ssh(host: &str) -> Result<Arc<Connection>, String> {
     let transport = Transport::Ssh { destination: host.to_string(), options: Vec::new() };
     let launched = launch::launch(&transport, find_server_binary, |_| {})?;
-    Connection::handshake_io(launched.reader, launched.writer, Some(launched.child)).map_err(|e| format!("{host}: {e}"))
+    Connection::handshake_io(launched.reader, launched.writer, Some(launched.child), Box::new(|| {})).map_err(|e| format!("{host}: {e}"))
+}
+
+/// TCP keepalive after 15 seconds idle (6A.2), so a vanished peer is noticed by the kernel too.
+fn keep_alive(stream: &std::net::TcpStream) {
+    use std::os::fd::AsRawFd as _;
+    let fd = stream.as_raw_fd();
+    let on: libc::c_int = 1;
+    let idle: libc::c_int = 15;
+    let size = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    #[cfg(target_os = "macos")]
+    let idle_option = libc::TCP_KEEPALIVE;
+    #[cfg(not(target_os = "macos"))]
+    let idle_option = libc::TCP_KEEPIDLE;
+    // SAFETY: setsockopt reads `size` bytes from the given ints on a socket we own.
+    unsafe {
+        libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE, (&on as *const libc::c_int).cast(), size);
+        libc::setsockopt(fd, libc::IPPROTO_TCP, idle_option, (&idle as *const libc::c_int).cast(), size);
+    }
 }
 
 /// The `scry-server` to upload for a target: `$SCRY_SERVER_BINARIES/<target>/scry-server`, the app
@@ -169,8 +206,8 @@ mod tests {
             let (stream, _) = listener.accept().unwrap();
             server.serve(stream.try_clone().unwrap(), stream);
         });
-        let connection = connect(&format!("tailscale://127.0.0.1:{port}")).unwrap();
-        assert!(connection.request_blocking(scry_proto::Request::BufferClean { path: "/x".into() }).is_ok());
+        let link = connect(&format!("tailscale://127.0.0.1:{port}")).unwrap();
+        assert!(link.connection().request_blocking(scry_proto::Request::BufferClean { path: "/x".into() }).is_ok());
 
         // A listener that turns the user away: its reason is the error.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

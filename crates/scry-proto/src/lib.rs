@@ -12,7 +12,7 @@ use scry_core::{Change, CommitOptions, LspServerConfig, WatchEvent};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// Bumped whenever a message changes shape; client and server must agree (4.2).
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// The build's version, sent in the handshake and shown when versions don't match.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -25,6 +25,10 @@ pub const STDIO_GREETING: &[u8] = b"SCRY-STDIO 1\n";
 
 /// Frames larger than this are refused: a corrupt length shouldn't allocate gigabytes.
 pub const MAX_FRAME: usize = 64 * 1024 * 1024;
+
+/// The most a Finder drop may upload at once (base64 makes it a third larger on the wire, which
+/// must stay under `MAX_FRAME`; client-server.md 6A.4).
+pub const MAX_UPLOAD: usize = 32 * 1024 * 1024;
 
 const KIND_MESSAGE: u8 = 0;
 const KIND_TERMINAL: u8 = 1;
@@ -154,7 +158,63 @@ pub struct TerminalInfo {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UploadItem {
     pub name: String,
+    /// File bytes travel as base64 strings, not JSON arrays of numbers.
+    #[serde(with = "base64_entries")]
     pub entries: Vec<(String, Option<Vec<u8>>)>,
+}
+
+/// Base64 (standard alphabet, padded) for upload bytes.
+pub mod base64 {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    pub fn encode(bytes: &[u8]) -> String {
+        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for chunk in bytes.chunks(3) {
+            let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+            let n = (b[0] as u32) << 16 | (b[1] as u32) << 8 | b[2] as u32;
+            for i in 0..4 {
+                if i <= chunk.len() {
+                    out.push(ALPHABET[(n >> (18 - 6 * i) & 63) as usize] as char);
+                } else {
+                    out.push('=');
+                }
+            }
+        }
+        out
+    }
+
+    pub fn decode(text: &str) -> Result<Vec<u8>, String> {
+        let text = text.trim_end_matches('=');
+        let mut out = Vec::with_capacity(text.len() * 3 / 4);
+        let (mut acc, mut bits) = (0u32, 0);
+        for c in text.bytes() {
+            let value = ALPHABET.iter().position(|&a| a == c).ok_or_else(|| format!("bad base64 character {:?}", c as char))?;
+            acc = acc << 6 | value as u32;
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push((acc >> bits) as u8);
+            }
+        }
+        Ok(out)
+    }
+}
+
+mod base64_entries {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(entries: &[(String, Option<Vec<u8>>)], serializer: S) -> Result<S::Ok, S::Error> {
+        let encoded: Vec<(&str, Option<String>)> = entries.iter().map(|(path, data)| (path.as_str(), data.as_deref().map(super::base64::encode))).collect();
+        encoded.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<(String, Option<Vec<u8>>)>, D::Error> {
+        let encoded = Vec::<(String, Option<String>)>::deserialize(deserializer)?;
+        encoded
+            .into_iter()
+            .map(|(path, data)| Ok((path, data.map(|d| super::base64::decode(&d)).transpose().map_err(serde::de::Error::custom)?)))
+            .collect()
+    }
 }
 
 /// `open`'s answer.
@@ -187,6 +247,8 @@ pub enum Request {
     Open { path: PathBuf },
     LayoutSet { toml: String },
     Shutdown,
+    /// The heartbeat (6A.2): answered at once.
+    Ping,
 
     // Repo (4.4); `root` is an opened project's root.
     /// → `Head`
@@ -274,6 +336,7 @@ impl Request {
         !matches!(
             self,
             Request::Open { .. }
+                | Request::Ping
                 | Request::LayoutSet { .. }
                 | Request::Shutdown
                 | Request::Watch { .. }
@@ -351,6 +414,7 @@ mod tests {
             Request::Open { path: root.clone() },
             Request::LayoutSet { toml: "active = 0\n".into() },
             Request::Shutdown,
+            Request::Ping,
             Request::Head { root: root.clone() },
             Request::Status { root: root.clone() },
             Request::Contents { root: root.clone(), change: change.clone() },
@@ -413,6 +477,20 @@ mod tests {
         ] {
             message_round_trip(ServerMessage::Event(event));
         }
+    }
+
+    #[test]
+    fn base64_round_trips_and_is_what_uploads_send() {
+        for len in 0..300 {
+            let bytes: Vec<u8> = (0..len).map(|i| (i * 37 + 11) as u8).collect();
+            assert_eq!(base64::decode(&base64::encode(&bytes)).unwrap(), bytes);
+        }
+        assert_eq!(base64::encode(b"Man"), "TWFu");
+        assert_eq!(base64::encode(b"Ma"), "TWE=");
+        assert_eq!(base64::encode(b"M"), "TQ==");
+        assert!(base64::decode("T!==").is_err());
+        let item = UploadItem { name: "x".into(), entries: vec![("".into(), Some(b"Man".to_vec()))] };
+        assert!(serde_json::to_string(&item).unwrap().contains("\"TWFu\""));
     }
 
     #[test]

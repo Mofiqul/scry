@@ -42,12 +42,24 @@ pub fn layout_path() -> Option<PathBuf> {
 }
 
 /// Frames queued for one connection's writer thread. Sending fails once the connection is gone.
+/// Counts the terminal output waiting to be written, for flow control (6A.4).
 #[derive(Clone)]
-pub struct Outbox(mpsc::Sender<Frame>);
+pub struct Outbox {
+    tx: mpsc::Sender<Frame>,
+    queued: Arc<std::sync::atomic::AtomicUsize>,
+}
 
 impl Outbox {
     pub fn send(&self, frame: Frame) -> bool {
-        self.0.send(frame).is_ok()
+        if let Frame::Terminal { data, .. } = &frame {
+            self.queued.fetch_add(data.len(), Ordering::Relaxed);
+        }
+        self.tx.send(frame).is_ok()
+    }
+
+    /// Terminal output bytes not yet written to the connection.
+    pub fn backlog(&self) -> usize {
+        self.queued.load(Ordering::Relaxed)
     }
 
     fn event(&self, event: Event) -> bool {
@@ -124,11 +136,18 @@ impl Server {
     /// Serves one client until it disconnects. Blocks.
     pub fn serve(&self, reader: impl Read + Send + 'static, writer: impl Write + Send + 'static) {
         let (tx, frames) = mpsc::channel::<Frame>();
-        let outbox = Outbox(tx);
+        let outbox = Outbox { tx, queued: Arc::default() };
+        let queued = outbox.queued.clone();
         let writer_thread = std::thread::Builder::new().name("scry-server-writer".into()).spawn(move || {
             let mut writer = BufWriter::new(writer);
             for frame in frames {
-                if frame.write_to(&mut writer).is_err() {
+                let terminal_bytes = match &frame {
+                    Frame::Terminal { data, .. } => data.len(),
+                    _ => 0,
+                };
+                let written = frame.write_to(&mut writer);
+                queued.fetch_sub(terminal_bytes, Ordering::Relaxed);
+                if written.is_err() {
                     break;
                 }
             }
@@ -407,6 +426,7 @@ impl Connection {
                 *self.shared.layout.lock().unwrap() = Some(toml);
                 ok(())
             }
+            Request::Ping => ok(()),
             Request::Shutdown => {
                 self.shared.lifecycle.lock().unwrap().shutdown = true;
                 self.shared.notify();

@@ -5,7 +5,7 @@ the window detaches: agents, terminals and unsaved edits keep running on the ser
 can attach later and pick up where you left off. The server can also run on another machine,
 reached over SSH or Tailscale.
 
-Phases 0–4 are built (8); still to be checked by hand (9): Phases 3 and 4 through the window, over Tailscale SSH and on a real tailnet. Phase 5 is not started. Sections refer to the main spec as "scry.md
+Phases 0–5 are built (8); still to be checked by hand (9): Phases 3–5 through the window, over Tailscale SSH and on a real tailnet. Sections refer to the main spec as "scry.md
 N.M". When work starts, follow the main spec's rule: update this spec (and the affected scry.md
 sections) before the code.
 
@@ -17,6 +17,7 @@ sections) before the code.
 - [4 Protocol](#4-protocol)
 - [5 Lifecycle](#5-lifecycle)
 - [6 Remote](#6-remote)
+- [6A Staying connected](#6a-staying-connected-phase-5)
 - [7 Settings split](#7-settings-split)
 - [8 Phases](#8-phases)
 - [9 Verification](#9-verification)
@@ -82,6 +83,7 @@ scry (client, GPUI)  ── framed messages ──  scry-server (headless, no GP
 | `crates/scry-proto` | Message types (serde), framing, protocol version |
 | `crates/scry-server` | Library (the daemon: state, request handling, terminal mirrors) and binary `scry-server`. Depends on `scry-core`, `scry-proto` and `ghostty-vt`, not GPUI |
 | `crates/scry-app/src/connection.rs` | The client's side of one server connection (a socket, or `ssh`'s stdin/stdout): request ids, pending replies, event fan-out |
+| `crates/scry-app/src/link.rs` | A host's link: the current connection, heartbeat, reconnecting with backoff, and what waits for a project tab (6A) |
 | `crates/scry-app/src/hosts.rs` | The app's connections, one per host: the local daemon and each SSH host, connected on first use (6.2) |
 | `crates/scry-app/src/backend.rs` | `Backend`: the client's one handle to a project on a server |
 | `crates/scry-core/src/file_ops.rs` | Explorer file operations, plus file read and atomic write (moved from `scry-app`) |
@@ -336,6 +338,50 @@ emulation.
 
 ---
 
+## 6A Staying connected (Phase 5)
+
+### 6A.1 Links
+
+Each host (the local daemon, each SSH or Tailscale host) has a **link**: the current connection,
+plus what the client keeps across connections (the terminals and unsaved text waiting to be
+picked up, 4.6, 4.7). Backends, terminals and watchers reach the server through the link, so a new
+connection serves them all.
+
+### 6A.2 Noticing a dead connection
+
+- The reader sees the stream end (the daemon exited, `ssh` died)
+- Heartbeat: the client sends `ping` every 10 seconds; when nothing at all has arrived for 30
+  seconds, it closes the connection itself (a link that hangs instead of failing)
+- `ssh` gets `ServerAliveInterval=15` and `ServerAliveCountMax=3`; a Tailscale connection gets TCP
+  keepalive
+
+### 6A.3 Reconnecting
+
+The link reconnects in the background: after 1 second, then doubling up to every 30 seconds, until
+it's back or the window closes. The local daemon is started again if it's gone (its terminals are
+lost then; unsaved text in open tabs isn't, since the tabs still have it). Meanwhile:
+- Each project on that host shows **Reconnecting to ‹host›…** (with the last error) in its status
+  bar; requests fail at once with "Not connected", so a save says so and can be retried
+- A terminal shows a dim `[Connection lost. Reconnecting…]` line and keeps its screen
+
+When the link is back:
+- Each terminal re-attaches with a fresh engine and the server's snapshot; one the server no
+  longer has shows the exited message (Enter starts a new shell)
+- Each project restarts its watcher, refreshes, sends its unsaved text again, and restarts its
+  language servers
+- Quit Server stops the local link from reconnecting before it shuts the daemon down
+
+### 6A.4 Slow links and large files
+
+- Terminal output has flow control: the server counts the output bytes queued for each
+  connection, and while one has more than 2 MB waiting, the terminal pauses (the PTY isn't read,
+  so the program blocks, as on a slow serial line). A connection that stays that full for 30
+  seconds stops getting that terminal's output
+- Uploaded file bytes are base64 in the JSON, not arrays of numbers. A Finder drop onto a remote
+  project of more than 32 MB is refused with a message (the 64 MB frame limit, 4.1)
+- `read_text` already refuses files over the editor's limit and diffs skip large files (scry.md
+  8.1), so neither sends a huge body
+
 ## 7 Settings split
 
 `config.toml` keeps one format (scry.md 3.5), and each side reads the keys it owns.
@@ -358,7 +404,7 @@ Each phase ships on its own with tests green.
 | 2 Local daemon ✅ | `scry-proto`, `scry-server`, socket `Backend`. Repo, files, buffers, LSP tunnel, terminals with snapshots. Detach and attach work locally. Layout moves to the server. Steps: 2a protocol crate; 2b server with its tests; 2c the app's connection, daemon start and socket `Backend`; 2d terminal attach, buffers and layout on the server; 2e Quit Server, `--kill-server`, idle exit | ~3–4k new lines |
 | 3 SSH remote ✅ | `--stdio`, host in project identity, binary upload, Linux build, version-mismatch error, Reveal in Finder disabled remotely, Finder drops uploaded. Checked with plain SSH and Tailscale SSH | ~1–1.5k lines |
 | 4 Tailscale listener ✅ | 6.4: `--listen tailscale`, the per-connection check, `install-service`, `tailscale://` in the client. Tested with a fake `tailscale` CLI | ~700 lines |
-| 5 Hardening | Reconnect with backoff and a "Reconnecting…" status, large files and slow links | varies |
+| 5 Hardening ✅ | 6A: links, heartbeat, reconnect with backoff and a "Reconnecting…" status, terminal re-attach, flow control, base64 uploads | varies |
 
 **Agreed scope:** Phases 0–3 first, which give local detach/attach and remote over SSH, with
 Tailscale through Tailscale SSH. Phases 4–5 come later.
@@ -392,6 +438,13 @@ to keep context small, and check the real cost after Phase 1 against this estima
 - Manual remote: a Linux x86_64 VM over `ssh://`, with plain SSH and with Tailscale SSH (the first
   connect uploads the server). Edit, save, stage, commit and run a terminal; close the window,
   reopen it, and check the remote terminal and unsaved edits are still there.
+- Phase 5: `link.rs` tests reconnect after a drop, keep trying with the last error until stopped,
+  and close a connection that goes silent (a fake server that answers nothing); a terminal shows
+  the lost notice and re-attaches with the server's snapshot, then takes input again; a terminal
+  whose client stops reading pauses `yes` with about 2 MB queued; a Finder drop over the limit is
+  refused. Manual: drop Wi-Fi (or `sudo ifconfig` the interface down) during an SSH session and
+  bring it back; `scry --kill-server` with the window open (a fresh daemon starts, terminals show
+  the ended message).
 - Phase 4: a connection from a different Tailscale user is refused. `scry-server/tests/tailscale.rs`
   runs the real listener on loopback with a fake `tailscale` CLI: the owner reaches the daemon
   (which keeps state between connections), another user is refused and told why until the

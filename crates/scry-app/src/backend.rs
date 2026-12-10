@@ -30,6 +30,7 @@ use serde::de::DeserializeOwned;
 
 use crate::connection::{CLOSED, Connection, LspReader, LspWriter, TerminalUpdate};
 use crate::hosts::{Hosts, Location};
+use crate::link::Link;
 
 /// A running terminal's process side: write input, resize, read the foreground process's name,
 /// kill. A local one dies when dropped; a server's keeps running until killed (4.7).
@@ -89,6 +90,15 @@ impl Drop for TerminalChannel {
     }
 }
 
+/// What a terminal's output stream carries.
+pub enum TerminalOutput {
+    Bytes(Vec<u8>),
+    /// The shell exited.
+    Exited,
+    /// The connection to its server dropped; the shell may still be running there (6A.3).
+    Lost,
+}
+
 /// Keeps the project's file watcher running; dropping it stops the watcher.
 pub enum WatchGuard {
     Local(#[allow(dead_code)] RepoWatcher),
@@ -106,7 +116,7 @@ impl Drop for WatchGuard {
 
 enum Machine {
     Local(Repository),
-    Remote { connection: Arc<Connection>, name: String },
+    Remote { link: Arc<Link>, name: String },
 }
 
 struct Inner {
@@ -135,11 +145,11 @@ impl Backend {
     /// local path runs in-process.
     pub fn open(location: &Location, cx: &App) -> Result<Self, String> {
         let executor = cx.background_executor().clone();
-        let connection = cx.try_global::<Hosts>().and_then(|h| h.connection(location.host.as_deref()));
-        match (connection, &location.host) {
-            (Some(connection), host) => {
-                let opened: Opened = decode(connection.request_blocking(Request::Open { path: location.path.clone() }))?;
-                let machine = Machine::Remote { connection, name: opened.name };
+        let link = cx.try_global::<Hosts>().and_then(|h| h.link(location.host.as_deref()));
+        match (link, &location.host) {
+            (Some(link), host) => {
+                let opened: Opened = decode(link.connection().request_blocking(Request::Open { path: location.path.clone() }))?;
+                let machine = Machine::Remote { link, name: opened.name };
                 Ok(Self { inner: Arc::new(Inner { host: host.clone(), root: opened.root, machine, executor }) })
             }
             (None, Some(host)) => Err(format!("Not connected to {host}")),
@@ -178,11 +188,36 @@ impl Backend {
         }
     }
 
-    fn connection(&self) -> Option<&Arc<Connection>> {
+    fn link(&self) -> Option<&Arc<Link>> {
         match &self.inner.machine {
             Machine::Local(_) => None,
-            Machine::Remote { connection, .. } => Some(connection),
+            Machine::Remote { link, .. } => Some(link),
         }
+    }
+
+    /// The server connection to use now (a new one after a reconnect).
+    fn connection(&self) -> Option<Arc<Connection>> {
+        self.link().map(|link| link.connection())
+    }
+
+    /// Whether the project's server is reachable now (in-process: always).
+    pub fn is_connected(&self) -> bool {
+        self.link().is_none_or(|link| link.is_connected())
+    }
+
+    /// Why the project's server isn't reachable, while it's reconnecting (6A.3).
+    pub fn link_state(&self) -> Option<crate::link::LinkState> {
+        self.link().map(|link| link.state()).filter(|state| *state != crate::link::LinkState::Connected)
+    }
+
+    /// Hears the link's changes: lost, retrying, back (none for an in-process project).
+    pub fn link_changes(&self) -> Option<UnboundedReceiver<()>> {
+        self.link().map(|link| link.subscribe())
+    }
+
+    /// Bumped by every new connection, so a view can tell it reconnected.
+    pub fn link_generation(&self) -> u64 {
+        self.link().map_or(0, |link| link.generation())
     }
 
     /// Runs `local` on the repository off the UI thread, or asks the server with `remote`.
@@ -196,8 +231,8 @@ impl Backend {
                 let repository = repository.clone();
                 self.inner.executor.spawn(async move { local(&repository) })
             }
-            Machine::Remote { connection, .. } => {
-                let reply = connection.request(remote(self.inner.root.clone()));
+            Machine::Remote { link, .. } => {
+                let reply = link.connection().request(remote(self.inner.root.clone()));
                 self.inner.executor.spawn(async move { decode(reply.await.unwrap_or_else(|_| Err(CLOSED.into()))) })
             }
         }
@@ -260,8 +295,8 @@ impl Backend {
     pub fn list_dir(&self, path: &str, ignored: bool) -> Vec<FileEntry> {
         match &self.inner.machine {
             Machine::Local(repository) => repository.list_dir(path, ignored),
-            Machine::Remote { connection, .. } => self
-                .blocking(connection, Request::ListDir { root: self.inner.root.clone(), path: path.into(), ignored })
+            Machine::Remote { link, .. } => self
+                .blocking(&link.connection(), Request::ListDir { root: self.inner.root.clone(), path: path.into(), ignored })
                 .unwrap_or_default(),
         }
     }
@@ -327,7 +362,7 @@ impl Backend {
         match self.connection() {
             None => file_ops::read_text(path),
             Some(connection) => self
-                .blocking::<Result<String, ReadError>>(connection, Request::ReadText { path: path.to_path_buf() })
+                .blocking::<Result<String, ReadError>>(&connection, Request::ReadText { path: path.to_path_buf() })
                 .unwrap_or_else(|e| Err(ReadError::Unreadable(e))),
         }
     }
@@ -337,7 +372,7 @@ impl Backend {
         match self.connection() {
             None => file_ops::write_atomic(path, text),
             Some(connection) => self
-                .blocking::<()>(connection, Request::WriteAtomic { path: path.to_path_buf(), text: text.into() })
+                .blocking::<()>(&connection, Request::WriteAtomic { path: path.to_path_buf(), text: text.into() })
                 .map_err(std::io::Error::other),
         }
     }
@@ -360,7 +395,7 @@ impl Backend {
         let path = self.root().join(path);
         match self.connection() {
             None => path.is_file(),
-            Some(connection) => self.blocking(connection, Request::IsFile { path }).unwrap_or(false),
+            Some(connection) => self.blocking(&connection, Request::IsFile { path }).unwrap_or(false),
         }
     }
 
@@ -400,7 +435,7 @@ impl Backend {
     /// it's a folder, or the error. On another machine they're read here and uploaded (4.5).
     pub fn copy_external(&self, sources: Vec<PathBuf>, into: String) -> Task<Vec<Result<(String, bool), String>>> {
         if self.is_remote()
-            && let Some(connection) = self.connection().cloned()
+            && let Some(connection) = self.connection()
         {
             let root = self.inner.root.clone();
             return self.inner.executor.spawn(async move { upload(&connection, root, sources, into).await });
@@ -430,7 +465,7 @@ impl Backend {
     /// The unsaved text the server kept for a file (an absolute path) from before this client
     /// attached. Each is handed out once.
     pub fn take_unsaved(&self, path: &Path) -> Option<String> {
-        self.connection().and_then(|c| c.take_buffer(path))
+        self.link().and_then(|link| link.take_buffer(path))
     }
 
     /// Tells the server a file's latest unsaved text.
@@ -459,10 +494,11 @@ impl Backend {
                 .map_err(|e| e.to_string())?;
                 Ok((WatchGuard::Local(watcher), rx))
             }
-            Machine::Remote { connection, .. } => {
-                let id: u64 = self.blocking(connection, Request::Watch { root: self.inner.root.clone() })?;
+            Machine::Remote { link, .. } => {
+                let connection = link.connection();
+                let id: u64 = self.blocking(&connection, Request::Watch { root: self.inner.root.clone() })?;
                 connection.route_watch(id, tx);
-                Ok((WatchGuard::Remote { connection: connection.clone(), id }, rx))
+                Ok((WatchGuard::Remote { connection, id }, rx))
             }
         }
     }
@@ -477,12 +513,28 @@ impl Backend {
         size: (u16, u16),
         agent: Option<&str>,
         env: Vec<(String, String)>,
-    ) -> Result<(TerminalChannel, UnboundedReceiver<Vec<u8>>), String> {
+    ) -> Result<(TerminalChannel, UnboundedReceiver<TerminalOutput>), String> {
         match self.connection() {
-            None => Pty::spawn(self.root(), size, agent, &env).map(|(pty, output)| (TerminalChannel::Local(pty), output)),
+            None => {
+                let (pty, mut chunks) = Pty::spawn(self.root(), size, agent, &env)?;
+                let (tx, output) = unbounded();
+                self.inner
+                    .executor
+                    .spawn(async move {
+                        while let Some(chunk) = chunks.next().await {
+                            let exited = chunk.is_empty();
+                            let item = if exited { TerminalOutput::Exited } else { TerminalOutput::Bytes(chunk) };
+                            if tx.unbounded_send(item).is_err() || exited {
+                                break;
+                            }
+                        }
+                    })
+                    .detach();
+                Ok((TerminalChannel::Local(pty), output))
+            }
             Some(connection) => {
                 let request = Request::TerminalSpawn { root: self.inner.root.clone(), size, agent: agent.map(str::to_string) };
-                let id: u64 = self.blocking(connection, request)?;
+                let id: u64 = self.blocking(&connection, request)?;
                 self.attach_terminal(id)
             }
         }
@@ -490,8 +542,8 @@ impl Backend {
 
     /// Picks up a terminal running on the server: its output starts with a snapshot of the
     /// screen and scrollback (4.7).
-    pub fn attach_terminal(&self, id: u64) -> Result<(TerminalChannel, UnboundedReceiver<Vec<u8>>), String> {
-        let connection = self.connection().ok_or("Only a server's terminals can be attached")?.clone();
+    pub fn attach_terminal(&self, id: u64) -> Result<(TerminalChannel, UnboundedReceiver<TerminalOutput>), String> {
+        let connection = self.connection().ok_or("Only a server's terminals can be attached")?;
         let (updates_tx, mut updates) = unbounded();
         connection.route_terminal(id, updates_tx);
         if let Err(e) = self.blocking::<()>(&connection, Request::TerminalAttach { id }) {
@@ -507,16 +559,20 @@ impl Backend {
                 while let Some(update) = updates.next().await {
                     match update {
                         TerminalUpdate::Output(bytes) if !bytes.is_empty() => {
-                            if output_tx.unbounded_send(bytes).is_err() {
+                            if output_tx.unbounded_send(TerminalOutput::Bytes(bytes)).is_err() {
                                 return;
                             }
                         }
                         TerminalUpdate::Output(_) => {}
                         TerminalUpdate::Process(name) => *process_name.lock().unwrap() = name,
-                        TerminalUpdate::Exited => break,
+                        TerminalUpdate::Exited => {
+                            let _ = output_tx.unbounded_send(TerminalOutput::Exited);
+                            return;
+                        }
                     }
                 }
-                let _ = output_tx.unbounded_send(Vec::new());
+                // The routes went with the connection (or the channel was dropped).
+                let _ = output_tx.unbounded_send(TerminalOutput::Lost);
             })
             .detach();
         Ok((TerminalChannel::Remote { connection, id, process }, output))
@@ -530,18 +586,18 @@ impl Backend {
     /// The project tab is detaching: keeps its terminals and unsaved text, here and on the
     /// server, for when the folder is opened again.
     pub fn keep_for_later(&self, terminals: Vec<u64>, buffers: Vec<(PathBuf, String)>) {
-        if let Some(connection) = self.connection() {
+        if let Some(link) = self.link() {
             for (path, text) in &buffers {
-                connection.notify(Request::BufferUpdate { path: path.clone(), text: text.clone() });
+                link.connection().notify(Request::BufferUpdate { path: path.clone(), text: text.clone() });
             }
-            connection.keep_for_later(&self.inner.root, terminals, buffers);
+            link.keep_for_later(&self.inner.root, terminals, buffers);
         }
     }
 
     /// The server's terminals running in this project from before this client attached, oldest
     /// first. Each is handed out once.
     pub fn take_running_terminals(&self) -> Vec<u64> {
-        self.connection().map(|c| c.take_terminals(&self.inner.root)).unwrap_or_default()
+        self.link().map(|link| link.take_terminals(&self.inner.root)).unwrap_or_default()
     }
 
     // MARK: Language servers (Article 11)
@@ -562,7 +618,7 @@ impl Backend {
         match self.connection() {
             None => Client::spawn(&spec.command, &spec.args, self.root()).map_err(|e| e.to_string()),
             Some(connection) => {
-                let id: u64 = self.blocking(connection, Request::LspStart { root: self.inner.root.clone(), spec: spec.clone() })?;
+                let id: u64 = self.blocking(&connection, Request::LspStart { root: self.inner.root.clone(), spec: spec.clone() })?;
                 let (tx, rx) = std::sync::mpsc::channel();
                 connection.route_lsp(id, tx);
                 let (client, events) = Client::connect(LspReader::new(rx), LspWriter { connection: connection.clone(), id });
@@ -585,10 +641,18 @@ fn decode<T: DeserializeOwned>(result: Result<serde_json::Value, String>) -> Res
 async fn upload(connection: &Connection, root: PathBuf, sources: Vec<PathBuf>, into: String) -> Vec<Result<(String, bool), String>> {
     let mut items = Vec::new();
     let mut results: Vec<Option<Result<(String, bool), String>>> = Vec::new();
+    let mut total = 0;
     for source in &sources {
         let name = source.file_name().and_then(|n| n.to_str()).map(str::to_string);
         match (name, file_ops::read_upload(source)) {
             (Some(name), Ok(entries)) => {
+                let size: usize = entries.iter().filter_map(|(_, data)| data.as_ref().map(Vec::len)).sum();
+                if total + size > scry_proto::MAX_UPLOAD {
+                    let limit = scry_proto::MAX_UPLOAD / (1024 * 1024);
+                    results.push(Some(Err(format!("{} is too large to copy to a remote project (over {limit} MB in one drop)", source.display()))));
+                    continue;
+                }
+                total += size;
                 items.push(scry_proto::UploadItem { name, entries });
                 results.push(None);
             }
@@ -619,6 +683,13 @@ pub fn test_backend(root: impl Into<PathBuf>, cx: &App) -> Backend {
     Backend::new(Repository::new(root), cx.background_executor().clone())
 }
 
+/// A link to an in-process server over socket pairs (a new pair on each reconnect), for tests.
+#[cfg(test)]
+pub fn test_link(server: &scry_server::Server) -> Arc<Link> {
+    let again = server.clone();
+    Link::new(test_connection(server), move || Ok(test_connection(&again)))
+}
+
 /// A connection to an in-process server over a socket pair, for tests.
 #[cfg(test)]
 pub fn test_connection(server: &scry_server::Server) -> Arc<Connection> {
@@ -633,14 +704,14 @@ pub fn test_connection(server: &scry_server::Server) -> Arc<Connection> {
 
 /// A backend for any folder on a server, for tests.
 #[cfg(test)]
-pub fn test_remote_backend(connection: Arc<Connection>, root: impl Into<PathBuf>, cx: &App) -> Backend {
-    test_host_backend(connection, None, root, cx)
+pub fn test_remote_backend(link: Arc<Link>, root: impl Into<PathBuf>, cx: &App) -> Backend {
+    test_host_backend(link, None, root, cx)
 }
 
 /// The same, as if the server were on `host` (an in-process server standing in for SSH).
 #[cfg(test)]
-pub fn test_host_backend(connection: Arc<Connection>, host: Option<&str>, root: impl Into<PathBuf>, cx: &App) -> Backend {
-    let machine = Machine::Remote { connection, name: "test".into() };
+pub fn test_host_backend(link: Arc<Link>, host: Option<&str>, root: impl Into<PathBuf>, cx: &App) -> Backend {
+    let machine = Machine::Remote { link, name: "test".into() };
     let host = host.map(str::to_string);
     Backend { inner: Arc::new(Inner { host, root: root.into(), machine, executor: cx.background_executor().clone() }) }
 }
@@ -657,7 +728,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("src")).unwrap();
         let server = scry_server::Server::new(None);
-        let backend = cx.update(|cx| test_remote_backend(test_connection(&server), &dir, cx));
+        let backend = cx.update(|cx| test_remote_backend(test_link(&server), &dir, cx));
 
         let file = dir.join("src/a.txt");
         backend.write_atomic(&file, "saved\n").unwrap();
@@ -674,7 +745,7 @@ mod tests {
         backend.buffer_clean(&dir.join("other"));
         backend.is_file(&file); // a round trip, so the notifications above have landed
         drop(backend);
-        let backend = cx.update(|cx| test_remote_backend(test_connection(&server), &dir, cx));
+        let backend = cx.update(|cx| test_remote_backend(test_link(&server), &dir, cx));
         assert_eq!(backend.take_unsaved(&file).as_deref(), Some("draft"));
         assert_eq!(backend.take_unsaved(&file), None);
         assert_eq!(backend.take_unsaved(&dir.join("other")), None);
@@ -688,14 +759,14 @@ mod tests {
         cx.executor().allow_parking();
         let dir = std::env::temp_dir();
         let server = scry_server::Server::new(None);
-        let connection = test_connection(&server);
-        let backend = cx.update(|cx| test_remote_backend(connection.clone(), &dir, cx));
+        let link = test_link(&server);
+        let backend = cx.update(|cx| test_remote_backend(link.clone(), &dir, cx));
         let (channel, _output) = backend.spawn_terminal((80, 24), Some("sleep 30"), Vec::new()).unwrap();
         let id = channel.server_id().unwrap();
         drop(channel); // the project tab goes; the shell doesn't
         backend.keep_for_later(vec![id], vec![(dir.join("draft.txt"), "unsaved".into())]);
 
-        let reopened = cx.update(|cx| test_remote_backend(connection.clone(), &dir, cx));
+        let reopened = cx.update(|cx| test_remote_backend(link.clone(), &dir, cx));
         assert_eq!(reopened.take_running_terminals(), [id]);
         assert_eq!(reopened.take_unsaved(&dir.join("draft.txt")).as_deref(), Some("unsaved"));
         let (mut channel, _output) = reopened.attach_terminal(id).unwrap();
@@ -718,7 +789,7 @@ mod tests {
         std::fs::write(here.join("folder/inner.txt"), "inner").unwrap();
         std::fs::write(here.join("note.txt"), "note").unwrap();
         let server = scry_server::Server::new(None);
-        let backend = cx.update(|cx| test_host_backend(test_connection(&server), Some("box"), &there, cx));
+        let backend = cx.update(|cx| test_host_backend(test_link(&server), Some("box"), &there, cx));
         assert!(backend.is_remote());
 
         let sources = vec![here.join("folder"), here.join("note.txt"), here.join("missing")];
@@ -727,6 +798,13 @@ mod tests {
         assert_eq!(results[1], Ok(("src/note.txt".into(), false)));
         assert!(results[2].is_err());
         assert_eq!(std::fs::read_to_string(there.join("src/folder/inner.txt")).unwrap(), "inner");
+
+        // Over the limit for one drop: refused with a message, nothing sent.
+        let big = here.join("big.bin");
+        std::fs::File::create(&big).unwrap().set_len(scry_proto::MAX_UPLOAD as u64 + 1).unwrap();
+        let results = cx.foreground_executor().block_test(backend.copy_external(vec![big], "".into()));
+        assert!(results[0].as_ref().is_err_and(|e| e.contains("too large")), "{results:?}");
+        assert!(!there.join("big.bin").exists());
 
         let disk = cx.foreground_executor().block_test(backend.read_disk(&there.join("src/note.txt")));
         assert_eq!(disk, Some(Ok("note".into())));

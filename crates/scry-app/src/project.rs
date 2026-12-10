@@ -132,6 +132,10 @@ pub struct Project {
     /// Terminal tabs in the agent panel: the agent's shell first, then + shells and editors.
     pub terminals: Vec<Entity<TerminalView>>,
     pub active_terminal: usize,
+    /// The server connection the watcher and language servers run on (its link's generation),
+    /// and the task hearing the link's changes (client-server.md 6A.3).
+    link_generation: u64,
+    _link_task: Option<Task<()>>,
     /// A short message in the status bar (e.g. "Opened in code"), and whether it's an error.
     message: Option<(String, bool)>,
     _message_task: Option<Task<()>>,
@@ -186,7 +190,18 @@ impl Project {
             quick_open_files: Vec::new(),
             terminals: Vec::new(),
             active_terminal: 0,
+            link_generation: backend.link_generation(),
+            _link_task: None,
         };
+        if let Some(mut changes) = backend.link_changes() {
+            project._link_task = Some(cx.spawn(async move |this, cx| {
+                while changes.next().await.is_some() {
+                    if this.update(cx, |this, cx| this.link_changed(cx)).is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
         let agent_command = cx.global::<Settings>().config.agent_command.clone();
         // Terminals still running on the server in this folder come back (client-server.md 4.7);
         // otherwise the agent shell starts.
@@ -353,6 +368,11 @@ impl Project {
         project
     }
 
+    /// Where the project's server is, for messages: the host, or "the Scry server" for this machine.
+    fn host_label(&self) -> String {
+        self.backend.host().map_or("the Scry server".into(), |h| crate::hosts::Location::host_label(h).to_string())
+    }
+
     /// The tab title: the folder's name, and the host for a remote project (6.1).
     pub fn name(&self) -> String {
         match self.backend.host() {
@@ -366,6 +386,27 @@ impl Project {
     }
 
     /// Starts the file watcher; each relevant change triggers a refresh (spec 6.3).
+    /// The server's link changed (6A.3): the status bar follows; once it's back on a new
+    /// connection, the watcher and language servers start again, the status refreshes, and the
+    /// unsaved text is sent again.
+    fn link_changed(&mut self, cx: &mut Context<Self>) {
+        cx.notify();
+        let generation = self.backend.link_generation();
+        if !self.backend.is_connected() || generation == self.link_generation {
+            return;
+        }
+        self.link_generation = generation;
+        self.start_watching(cx);
+        self.refresh(cx);
+        for editor in self.file_editors() {
+            let editor = editor.read(cx);
+            if let Some(text) = editor.unsaved_text(cx) {
+                self.backend.buffer_update(editor.abs_path(), text);
+            }
+        }
+        self.lsp.update(cx, |m, cx| m.restart_all(cx));
+    }
+
     fn start_watching(&mut self, cx: &mut Context<Self>) {
         let mut rx = match self.backend.watch() {
             Ok((watcher, rx)) => {
@@ -2018,14 +2059,22 @@ impl Project {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .map(|d| match &self.watch_state {
-                        WatchState::Live => d
+                    .map(|d| match (&self.watch_state, self.backend.link_state()) {
+                        (_, Some(crate::link::LinkState::Reconnecting { attempt, error })) => d
+                            .text_color(theme.git_deleted)
+                            .child(icon(icons::CIRCLE_FILLED, 8.).text_color(theme.git_deleted))
+                            .child(format!("Reconnecting to {}… (attempt {attempt}: {})", self.host_label(), short(&error))),
+                        (_, Some(crate::link::LinkState::Stopped)) => d
+                            .text_color(theme.git_deleted)
+                            .child(icon(icons::CIRCLE_FILLED, 8.).text_color(theme.git_deleted))
+                            .child("Server stopped"),
+                        (WatchState::Live, _) => d
                             .child(icon(icons::CIRCLE_FILLED, 8.).text_color(theme.live))
                             .child("Live"),
-                        WatchState::Starting => d
+                        (WatchState::Starting, _) => d
                             .child(icon(icons::CIRCLE_FILLED, 8.).text_color(theme.disabled))
                             .child("Starting…"),
-                        WatchState::Error(message) => d
+                        (WatchState::Error(message), _) => d
                             .text_color(theme.git_deleted)
                             .child(icon(icons::CIRCLE_FILLED, 8.).text_color(theme.git_deleted))
                             .child(format!("Not watching: {message}")),
@@ -2198,5 +2247,14 @@ mod tests {
         assert_eq!(recent, ["b.rs"], "Quick Open's recent list follows the file");
         drop(vcx);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// An error's first line, cut to fit the status bar.
+fn short(error: &str) -> String {
+    let line = error.lines().next().unwrap_or_default();
+    match line.char_indices().nth(80) {
+        Some((cut, _)) => format!("{}…", &line[..cut]),
+        None => line.to_string(),
     }
 }

@@ -6,9 +6,10 @@ use gpui::{
     Context, Entity, FocusHandle, Focusable, IntoElement, PathPromptOptions, PromptLevel, Render, Window,
     div, prelude::*, px,
 };
-use scry_core::{Repository, Session, TabState, WindowState};
+use scry_core::{Session, TabState, WindowState};
 
 use crate::actions::*;
+use crate::backend::Backend;
 use crate::project::{DiffMode, Project};
 use crate::tab_strip::{TabInfo, TabStrip};
 use crate::icons::{self, icon};
@@ -85,7 +86,7 @@ impl Workspace {
         for tab in &tabs {
             self.open_path(&tab.path, window, cx);
             if let Some(project) = self.projects.last().cloned() {
-                if project.read(cx).repository.root() == tab.path {
+                if project.read(cx).backend.root() == tab.path {
                     project.update(cx, |p, cx| p.apply_tab_state(tab, window, cx));
                 }
             }
@@ -192,19 +193,18 @@ impl Workspace {
 
     /// Opens the repository containing `path` as a tab, or focuses its tab if already open.
     pub fn open_path(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
-        let repository = match Repository::discover(path) {
-            Ok(repository) => repository,
-            Err(error) => {
-                let message = error.to_string();
+        let backend = match Backend::open(path, cx) {
+            Ok(backend) => backend,
+            Err(message) => {
                 let _ = window.prompt(PromptLevel::Warning, "Can’t Open Folder", Some(&message), &["OK"], cx);
                 return;
             }
         };
-        if let Some(index) = self.projects.iter().position(|p| p.read(cx).repository == repository) {
+        if let Some(index) = self.projects.iter().position(|p| p.read(cx).backend == backend) {
             self.activate(index, cx);
             return;
         }
-        let project = cx.new(|cx| Project::new(repository, window, cx));
+        let project = cx.new(|cx| Project::new(backend, window, cx));
         cx.observe(&project, |_, _, cx| cx.notify()).detach();   // title and tabs follow project state
         project.update(cx, |p, cx| p.focus_file_list(window, cx));
         self.projects.push(project);

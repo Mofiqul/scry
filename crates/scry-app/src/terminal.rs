@@ -1,11 +1,8 @@
-//! The AI agent panel's terminal (spec Article 12). A login shell runs in a PTY
-//! (`portable-pty`) in the repository root; libghostty-vt (`ghostty-vt`) parses its output, keeps
-//! the screen and scrollback, and encodes keys (legacy and Kitty keyboard protocol). Scry draws the
-//! screen with GPUI. libghostty handles are `!Send`, so the terminal lives on the UI thread and a
-//! reader thread forwards PTY output over a channel.
-
-use std::io::{Read, Write};
-use std::path::PathBuf;
+//! The AI agent panel's terminal (spec Article 12). A login shell runs in a PTY in the repository
+//! root, reached through the project's [`Backend`]; libghostty-vt (`ghostty-vt`) parses its output,
+//! keeps the screen and scrollback, and encodes keys (legacy and Kitty keyboard protocol). Scry
+//! draws the screen with GPUI. libghostty handles are `!Send`, so the terminal lives on the UI
+//! thread and the PTY's output arrives over a channel.
 
 use futures::StreamExt as _;
 use ghostty_vt::key::{self, Action, Mods};
@@ -21,29 +18,21 @@ use gpui::{
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render, ScrollEvent, SharedString, StrikethroughStyle, StyledText, Task, UnderlineStyle, Window,
     canvas, div, font, prelude::*, px,
 };
-use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 use std::cell::Cell;
 use std::rc::Rc;
 
+use crate::backend::{Backend, TerminalChannel};
 use crate::settings::Fonts;
 use crate::theme::Theme;
 
 const PADDING: f32 = 8.0;
 
-/// A running shell: the PTY, the child process and libghostty's terminal state.
+/// A running shell: its PTY channel (dropping it kills the shell) and libghostty's terminal state.
 struct Session {
     terminal: Terminal,
-    writer: Box<dyn Write + Send>,
-    master: Box<dyn MasterPty + Send>,
-    child: Box<dyn Child + Send + Sync>,
+    channel: TerminalChannel,
     exited: bool,
-}
-
-impl Drop for Session {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-    }
 }
 
 /// Something the project should react to.
@@ -55,7 +44,7 @@ pub enum TerminalEvent {
 impl EventEmitter<TerminalEvent> for TerminalView {}
 
 pub struct TerminalView {
-    root: PathBuf,
+    backend: Backend,
     /// Run when the shell starts (the agent), then the shell stays open.
     agent_command: Option<String>,
     /// Take keyboard focus the first time it's drawn (new shells, replacement tabs).
@@ -94,24 +83,24 @@ pub struct TerminalView {
 }
 
 impl TerminalView {
-    pub fn new(root: PathBuf, agent_command: Option<String>, cx: &mut Context<Self>) -> Self {
-        let mut view = Self::new_idle(root, cx);
+    pub fn new(backend: Backend, agent_command: Option<String>, cx: &mut Context<Self>) -> Self {
+        let mut view = Self::new_idle(backend, cx);
         view.agent_command = agent_command;
         view.start(true, cx);
         view
     }
 
     /// A plain login shell, opened from the panel's + button (run anything in it).
-    pub fn new_shell(root: PathBuf, cx: &mut Context<Self>) -> Self {
-        let mut view = Self::new_idle(root, cx);
+    pub fn new_shell(backend: Backend, cx: &mut Context<Self>) -> Self {
+        let mut view = Self::new_idle(backend, cx);
         view.focus_on_start = true;
         view.start(true, cx);
         view
     }
 
-    fn new_idle(root: PathBuf, cx: &mut Context<Self>) -> Self {
+    fn new_idle(backend: Backend, cx: &mut Context<Self>) -> Self {
         Self {
-            root,
+            backend,
             agent_command: None,
             focus_on_start: false,
             default_title: shell_name(),
@@ -168,8 +157,7 @@ impl TerminalView {
             .session
             .as_ref()
             .filter(|s| !s.exited)
-            .and_then(|s| foreground_process(s.master.process_group_leader()?, s.child.process_id()? as libc::pid_t))
-            .and_then(process_name);
+            .and_then(|s| s.channel.process_name());
         if process != self.process {
             self.process = process;
             cx.emit(TerminalEvent::TitleChanged);
@@ -185,7 +173,7 @@ impl TerminalView {
         self.process = None;
         self.palette_dark = None;
         let agent = if run_agent { self.agent_command.clone().filter(|c| !c.trim().is_empty()) } else { None };
-        match spawn(&self.root, self.size, agent.as_deref()) {
+        match spawn(&self.backend, self.size, agent.as_deref()) {
             Ok((session, mut output)) => {
                 self.session = Some(session);
                 self.error = None;
@@ -226,7 +214,7 @@ impl TerminalView {
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         if let Some(session) = &mut self.session {
             session.terminal.vt_write(b"\x1b[H\x1b[2J\x1b[3J");
-            let _ = session.writer.write_all(b"\x0c");
+            session.channel.write(b"\x0c");
         }
         cx.notify();
     }
@@ -239,7 +227,7 @@ impl TerminalView {
         for event in events {
             match event {
                 Event::PtyWrite(reply) => {
-                    let _ = session.writer.write_all(&reply);
+                    session.channel.write(&reply);
                 }
                 Event::TitleChanged(title) => {
                     let title = Some(title).filter(|t| !t.is_empty());
@@ -263,7 +251,7 @@ impl TerminalView {
             // Typing brings the view back to the live screen and drops any selection.
             session.terminal.scroll_viewport(ScrollViewport::Bottom);
             let _ = session.terminal.set_selection(None);
-            let _ = session.writer.write_all(bytes);
+            session.channel.write(bytes);
         }
     }
 
@@ -273,7 +261,7 @@ impl TerminalView {
         }
         self.size = (cols, rows);
         if let Some(session) = &mut self.session {
-            let _ = session.master.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 });
+            session.channel.resize(cols, rows);
             let _ = session.terminal.resize(cols, rows, cell_width.round() as u32, self.line_height as u32);
         }
     }
@@ -409,7 +397,7 @@ impl TerminalView {
             };
             let bytes = key.repeat(count);
             if let Some(session) = &mut self.session {
-                let _ = session.writer.write_all(&bytes);
+                session.channel.write(&bytes);
             }
         } else if let Some(session) = &mut self.session {
             // Wheel down (negative delta) moves toward the live screen.
@@ -439,7 +427,7 @@ impl TerminalView {
         if let Some(session) = &mut self.session
             && !bytes.is_empty()
         {
-            let _ = session.writer.write_all(&bytes);
+            session.channel.write(&bytes);
         }
     }
 
@@ -575,68 +563,25 @@ impl TerminalView {
     }
 }
 
-/// Opens a PTY and starts a login shell in `root`. Returns the session and a stream of output
-/// chunks; an empty chunk means the shell exited.
-/// With `agent`, the shell runs it first (with the user's interactive setup, so aliases work) and
-/// then stays open as a normal shell when it exits.
+/// Starts a login shell through the backend and a libghostty terminal for its screen. Returns the
+/// session and a stream of output chunks; an empty chunk means the shell exited.
+/// With `agent`, the shell runs it first, then stays open as a normal shell (spec 12.3).
 fn spawn(
-    root: &PathBuf,
+    backend: &Backend,
     (cols, rows): (u16, u16),
     agent: Option<&str>,
 ) -> Result<(Session, futures::channel::mpsc::UnboundedReceiver<Vec<u8>>), String> {
     let terminal = Terminal::new(TerminalOptions { cols, rows, ..Default::default() })
         .map_err(|e| format!("couldn't create the terminal: {e:?}"))?;
-    let pair = native_pty_system()
-        .openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
-        .map_err(|e| format!("couldn't open a pty: {e}"))?;
-
-    let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/zsh".into());
-    let mut command = CommandBuilder::new(&shell);
-    command.arg("-l");
-    if let Some(agent) = agent {
-        let quoted_shell = shlex::try_quote(&shell).map(|q| q.into_owned()).unwrap_or_else(|_| shell.clone());
-        let script = format!("{agent}; exec {quoted_shell} -l");
-        command.args(["-i", "-c", &script]);
-    }
-    command.cwd(root);
     // Ghostty's own terminfo describes exactly what libghostty supports.
-    match ghostty_vt::terminfo::dir() {
-        Ok(dir) => {
-            command.env("TERM", "xterm-ghostty");
-            command.env("TERMINFO", dir);
-        }
-        Err(_) => command.env("TERM", "xterm-256color"),
-    }
-    command.env("COLORTERM", "truecolor");
-    command.env("TERM_PROGRAM", "scry");
-
-    let child = pair.slave.spawn_command(command).map_err(|e| format!("couldn't start {shell}: {e}"))?;
-    drop(pair.slave);
-    let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
-    let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
-
-    let (tx, rx) = futures::channel::mpsc::unbounded();
-    std::thread::Builder::new()
-        .name("scry-pty-reader".into())
-        .spawn(move || {
-            let mut buf = vec![0u8; 64 * 1024];
-            loop {
-                match reader.read(&mut buf) {
-                    Ok(0) | Err(_) => {
-                        let _ = tx.unbounded_send(Vec::new());
-                        break;
-                    }
-                    Ok(n) => {
-                        if tx.unbounded_send(buf[..n].to_vec()).is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-        })
-        .map_err(|e| e.to_string())?;
-
-    Ok((Session { terminal, writer, master: pair.master, child, exited: false }, rx))
+    let mut env = match ghostty_vt::terminfo::dir() {
+        Ok(dir) => vec![("TERM".to_string(), "xterm-ghostty".to_string()), ("TERMINFO".to_string(), dir.to_string_lossy().into_owned())],
+        Err(_) => vec![("TERM".to_string(), "xterm-256color".to_string())],
+    };
+    env.push(("COLORTERM".into(), "truecolor".into()));
+    env.push(("TERM_PROGRAM".into(), "scry".into()));
+    let (channel, output) = backend.spawn_terminal((cols, rows), agent, env)?;
+    Ok((Session { terminal, channel, exited: false }, output))
 }
 
 /// GPUI key name → libghostty key code (physical key, US layout names).
@@ -687,62 +632,8 @@ fn title_of(process: Option<&str>, title: Option<&str>, default: &str) -> String
 
 /// The login shell's name (`zsh`), from `$SHELL`.
 fn shell_name() -> String {
-    let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/zsh".into());
+    let shell = scry_core::pty::login_shell();
     shell.rsplit('/').next().unwrap_or(&shell).to_string()
-}
-
-/// The process to name a tab after: the foreground process group's leader, except when that's
-/// our own shell running a startup command (`zsh -i -c 'claude; exec zsh -l'` has no job control,
-/// so the command stays in the shell's group): then the shell's newest child in that group.
-fn foreground_process(leader: libc::pid_t, shell: libc::pid_t) -> Option<libc::pid_t> {
-    if leader != shell {
-        return Some(leader);
-    }
-    // SAFETY: getpgid only reads the process table.
-    let in_group = |pid: libc::pid_t| unsafe { libc::getpgid(pid) } == leader;
-    Some(child_pids(shell).into_iter().filter(|&pid| in_group(pid)).max().unwrap_or(shell))
-}
-
-/// A process's direct children.
-fn child_pids(pid: libc::pid_t) -> Vec<libc::pid_t> {
-    #[cfg(target_os = "macos")]
-    {
-        let mut buffer = [0 as libc::pid_t; 64];
-        let size = std::mem::size_of_val(&buffer) as libc::c_int;
-        // SAFETY: the call fills at most `size` bytes of the zeroed buffer.
-        let result = unsafe { libc::proc_listchildpids(pid, buffer.as_mut_ptr().cast(), size) };
-        if result <= 0 {
-            return Vec::new();
-        }
-        buffer.into_iter().filter(|&p| p > 0).collect()
-    }
-    #[cfg(target_os = "linux")]
-    {
-        std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
-            .map(|s| s.split_whitespace().filter_map(|p| p.parse().ok()).collect())
-            .unwrap_or_default()
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        let _ = pid;
-        Vec::new()
-    }
-}
-
-/// A process's name (its executable's, as `ps -o comm` shows it), without a login shell's `-`.
-fn process_name(pid: libc::pid_t) -> Option<String> {
-    #[cfg(target_os = "macos")]
-    let name = {
-        let mut buffer = [0u8; 256];
-        // SAFETY: proc_name writes at most `buffer.len()` bytes and returns how many it wrote.
-        let written = unsafe { libc::proc_name(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
-        (written > 0).then(|| String::from_utf8_lossy(&buffer[..written as usize]).into_owned())
-    };
-    #[cfg(target_os = "linux")]
-    let name = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok();
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    let name: Option<String> = { let _ = pid; None };
-    name.map(|n| n.trim().trim_start_matches('-').to_string()).filter(|n| !n.is_empty())
 }
 
 fn hsla(c: RgbColor) -> Hsla {
@@ -1000,7 +891,7 @@ mod tests {
             cx.set_global(crate::settings::Settings::defaults());
         });
         let root = std::env::temp_dir();
-        let window = cx.add_window(|_, cx| TerminalView::new(root, Some("sleep 2".into()), cx));
+        let window = cx.add_window(|_, cx| TerminalView::new(crate::backend::test_backend(root, cx), Some("sleep 2".into()), cx));
         let view = window.root(cx).unwrap();
         let mut cx = VisualTestContext::from_window(window.into(), cx);
         let mut titles = Vec::new();
@@ -1030,7 +921,7 @@ mod tests {
             cx.set_global(crate::settings::Settings::defaults());
         });
         let root = std::env::temp_dir();
-        let window = cx.add_window(|_, cx| TerminalView::new(root, Some("echo agent_started_$((40+2))".into()), cx));
+        let window = cx.add_window(|_, cx| TerminalView::new(crate::backend::test_backend(root, cx), Some("echo agent_started_$((40+2))".into()), cx));
         let view = window.root(cx).unwrap();
         let mut cx = VisualTestContext::from_window(window.into(), cx);
 
@@ -1055,7 +946,7 @@ mod tests {
     fn quiet_terminal(cx: &mut TestAppContext) -> (gpui::Entity<TerminalView>, VisualTestContext) {
         setup(cx);
         let root = std::env::temp_dir();
-        let window = cx.add_window(|_, cx| TerminalView::new(root, Some("sleep 30".into()), cx));
+        let window = cx.add_window(|_, cx| TerminalView::new(crate::backend::test_backend(root, cx), Some("sleep 30".into()), cx));
         let view = window.root(cx).unwrap();
         let vcx = VisualTestContext::from_window(window.into(), cx);
         (view, vcx)

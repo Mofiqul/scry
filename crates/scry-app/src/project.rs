@@ -8,8 +8,9 @@ use gpui::{
 use std::sync::Arc;
 
 use futures::StreamExt as _;
-use scry_core::{Change, FileDiff, FileStatus, Head, RepoWatcher, Repository, Side, Status, TabState, WatchEvent};
+use scry_core::{Change, FileDiff, FileStatus, Head, Side, Status, TabState, WatchEvent};
 
+use crate::backend::{Backend, WatchGuard};
 use crate::diff_view::{DiffContent, DiffData, DiffView, DiffViewEvent};
 use crate::settings::Settings;
 use crate::card_tabs;
@@ -89,7 +90,7 @@ pub enum WatchState {
 }
 
 pub struct Project {
-    pub repository: Repository,
+    pub backend: Backend,
     pub head: Option<Head>,
     /// Latest `git status`; `None` until the first load finishes.
     pub status: Option<Status>,
@@ -126,7 +127,7 @@ pub struct Project {
     refresh_again: bool,
     /// Files the watcher saw change since the last refresh, flashed in the list after it.
     pending_flash: Vec<String>,
-    _watcher: Option<RepoWatcher>,
+    _watcher: Option<WatchGuard>,
     _watch_task: Option<Task<()>>,
     /// Terminal tabs in the agent panel: the agent's shell first, then + shells and editors.
     pub terminals: Vec<Entity<TerminalView>>,
@@ -146,11 +147,9 @@ pub struct Project {
 }
 
 impl Project {
-    pub fn new(repository: Repository, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let terminal_root = repository.root().to_path_buf();
-        let explorer_repository = repository.clone();
+    pub fn new(backend: Backend, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut project = Self {
-            repository,
+            backend: backend.clone(),
             head: None,
             status: None,
             status_error: None,
@@ -165,10 +164,10 @@ impl Project {
             agent_width: 400.0,
             dragging: None,
             file_list: cx.new(FileList::new),
-            explorer: cx.new(|cx| Explorer::new(explorer_repository.clone(), cx)),
+            explorer: cx.new(|cx| Explorer::new(backend.clone(), cx)),
             left_view: LeftView::SourceControl,
             editor_tabs: Tabs::default(),
-            lsp: cx.new(|_| LspManager::new(explorer_repository.root().to_path_buf())),
+            lsp: cx.new(|_| LspManager::new(backend.clone())),
             window: window.window_handle(),
             selected: None,
             diff_view: cx.new(DiffView::new),
@@ -189,7 +188,7 @@ impl Project {
             active_terminal: 0,
         };
         let agent_command = cx.global::<Settings>().config.agent_command.clone();
-        let agent = cx.new(|cx| TerminalView::new(terminal_root, agent_command, cx));
+        let agent = cx.new(|cx| TerminalView::new(backend.clone(), agent_command, cx));
         project.add_terminal(agent, cx);
         cx.subscribe_in(&project.file_list, window, |this, _, event, window, cx| match event {
             // A file row opens its diff in a preview tab; Enter / double-click keeps the tab.
@@ -209,9 +208,9 @@ impl Project {
                     this.open_file_tab(change.path.clone(), false, None, true, window, cx);
                 }
             }
-            FileListEvent::Stage(changes) => this.run_git_action(changes.clone(), |repo, changes| repo.stage(changes), cx),
-            FileListEvent::Unstage(changes) => this.run_git_action(changes.clone(), |repo, changes| repo.unstage(changes), cx),
-            FileListEvent::Discard(changes) => this.run_git_action(changes.clone(), |repo, changes| repo.discard(changes, crate::file_ops::move_to_trash), cx),
+            FileListEvent::Stage(changes) => this.run_git_action(this.backend.stage(changes.clone()), cx),
+            FileListEvent::Unstage(changes) => this.run_git_action(this.backend.unstage(changes.clone()), cx),
+            FileListEvent::Discard(changes) => this.run_git_action(this.backend.discard(changes.clone()), cx),
             FileListEvent::Commit { message, stage_all, mode } => this.commit(message.clone(), *stage_all, *mode, cx),
             FileListEvent::Notice(text) => this.show_message(text.clone(), false, cx),
             FileListEvent::GenerateMessage => this.generate_commit_message(cx),
@@ -237,23 +236,16 @@ impl Project {
             // A kept tab for now; a real side group comes with split editors (spec 9.8).
             ExplorerEvent::OpenToSide(path) => this.open_file_tab(path.clone(), false, None, true, window, cx),
             ExplorerEvent::Reveal(path) => {
-                let root = this.repository.root();
+                let root = this.backend.root();
                 let target = if path.is_empty() { root.to_path_buf() } else { root.join(path) };
-                if let Err(error) = crate::file_ops::reveal(&target) {
+                if let Err(error) = crate::backend::reveal(&target) {
                     this.show_message(error, true, cx);
                 }
             }
             ExplorerEvent::Create { parent, name, folder } => {
                 let (parent, name, folder) = (parent.clone(), name.clone(), *folder);
-                let root = this.repository.root().to_path_buf();
                 let handle = this.window;
-                let task = cx.background_executor().spawn(async move {
-                    if folder {
-                        crate::file_ops::create_folder(&root, &parent, &name)
-                    } else {
-                        crate::file_ops::create_file(&root, &parent, &name)
-                    }
-                });
+                let task = this.backend.create(parent, name, folder);
                 cx.spawn(async move |this, cx| {
                     let result = task.await;
                     cx.update_window(handle, |_, window, cx| {
@@ -278,9 +270,7 @@ impl Project {
             }
             ExplorerEvent::Rename { path, name } => {
                 let (path, name) = (path.clone(), name.clone());
-                let root = this.repository.root().to_path_buf();
-                let (task_path, task_name) = (path.clone(), name.clone());
-                let task = cx.background_executor().spawn(async move { crate::file_ops::rename_path(&root, &task_path, &task_name) });
+                let task = this.backend.rename(path.clone(), name);
                 cx.spawn(async move |this, cx| {
                     let result = task.await;
                     this.update(cx, |this, cx| match result {
@@ -296,9 +286,7 @@ impl Project {
             }
             ExplorerEvent::Delete(path) => {
                 let path = path.clone();
-                let root = this.repository.root().to_path_buf();
-                let target = root.join(&path);
-                let task = cx.background_executor().spawn(async move { crate::file_ops::move_to_trash(&target) });
+                let task = this.backend.trash(path.clone());
                 cx.spawn(async move |this, cx| {
                     let result = task.await;
                     this.update(cx, |this, cx| match result {
@@ -318,13 +306,11 @@ impl Project {
             ExplorerEvent::Paste { from, into, cut: true } => this.move_entry(from.clone(), into.clone(), cx),
             ExplorerEvent::Paste { from, into, cut: false } => {
                 let (from, into) = (from.clone(), into.clone());
-                let root = this.repository.root().to_path_buf();
-                let task = cx.background_executor().spawn(async move { crate::file_ops::copy_path(&root, &from, &into) });
+                let task = this.backend.copy_path(from, into);
                 cx.spawn(async move |this, cx| {
                     let result = task.await;
                     this.update(cx, |this, cx| match result {
-                        Ok(path) => {
-                            let is_dir = this.repository.root().join(&path).is_dir();
+                        Ok((path, is_dir)) => {
                             this.explorer.update(cx, |explorer, cx| explorer.note_created(&path, is_dir, cx));
                             this.refresh(cx);
                             this.explorer.update(cx, |explorer, cx| explorer.reveal(&path, cx));
@@ -356,7 +342,7 @@ impl Project {
     }
 
     pub fn name(&self) -> String {
-        self.repository.name()
+        self.backend.name()
     }
 
     pub fn branch(&self) -> String {
@@ -365,19 +351,17 @@ impl Project {
 
     /// Starts the file watcher; each relevant change triggers a refresh (spec 6.3).
     fn start_watching(&mut self, cx: &mut Context<Self>) {
-        let (tx, mut rx) = futures::channel::mpsc::unbounded::<WatchEvent>();
-        match RepoWatcher::start(&self.repository, move |event| {
-            let _ = tx.unbounded_send(event);
-        }) {
-            Ok(watcher) => {
+        let mut rx = match self.backend.watch() {
+            Ok((watcher, rx)) => {
                 self._watcher = Some(watcher);
                 self.watch_state = WatchState::Live;
+                rx
             }
             Err(error) => {
-                self.watch_state = WatchState::Error(error.to_string());
+                self.watch_state = WatchState::Error(error);
                 return;
             }
-        }
+        };
         self._watch_task = Some(cx.spawn(async move |this, cx| {
             while let Some(mut event) = rx.next().await {
                 // Collapse a backlog into one refresh (merging changed paths), keeping an error if any.
@@ -424,10 +408,9 @@ impl Project {
 
     /// An expanded Graph commit: list its files in the background.
     fn load_commit_files(&mut self, id: String, cx: &mut Context<Self>) {
-        let root = self.repository.root().to_path_buf();
+        let task = self.backend.commit_files(id.clone());
         cx.spawn(async move |this, cx| {
-            let lookup = id.clone();
-            let files = cx.background_executor().spawn(async move { scry_core::graph::commit_files(&root, &lookup) }).await;
+            let files = task.await;
             this.update(cx, |this, cx| match files {
                 Ok(files) => this.file_list.update(cx, |list, cx| list.set_commit_files(id, files, cx)),
                 Err(error) => {
@@ -442,22 +425,11 @@ impl Project {
 
     /// ✨: run the commit message command on the changes and put its reply in the message field.
     fn generate_commit_message(&mut self, cx: &mut Context<Self>) {
-        let root = self.repository.root().to_path_buf();
         let setting = cx.global::<Settings>().config.commit_message_command.clone();
+        let task = self.backend.generate_commit_message(setting);
         self.file_list.update(cx, |list, cx| list.set_generating(true, cx));
         cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    use scry_core::commit_message as cm;
-                    let changes = cm::changes(&root).ok_or("No changes to describe")?;
-                    let path = std::env::var("PATH").ok();
-                    let (program, args) = cm::command(setting.as_deref(), path.as_deref()).ok_or(
-                        "No commit message command: set commit_message_command in config.toml (or install Claude Code)",
-                    )?;
-                    cm::generate(&root, &program, &args, &changes)
-                })
-                .await;
+            let result = task.await;
             this.update(cx, |this, cx| {
                 this.file_list.update(cx, |list, cx| list.set_generating(false, cx));
                 match result {
@@ -483,11 +455,11 @@ impl Project {
     /// Opens a repo-relative file in a tab, optionally at a 1-based line and focused.
     pub fn open_file_tab(&mut self, path: String, preview: bool, line: Option<usize>, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
         let key = format!("file:{path}");
-        let root = self.repository.root().to_path_buf();
+        let backend = self.backend.clone();
         let mut created = None;
         let index = self.editor_tabs.open(key, preview, || {
             let lsp = Some(self.lsp.downgrade());
-            let editor = cx.new(|cx| FileEditor::new(&root, path.clone(), lsp, window, cx));
+            let editor = cx.new(|cx| FileEditor::new(backend.clone(), path.clone(), lsp, window, cx));
             created = Some(editor.clone());
             EditorItem::File(editor)
         });
@@ -521,8 +493,8 @@ impl Project {
             FileEditorEvent::Cycle(forward) => this.cycle_editor_tabs(*forward, window, cx),
             // A definition in another file (inside the repo or not, e.g. the standard library).
             FileEditorEvent::OpenLocation { path, line, character } => {
-                let root = this.repository.root().to_path_buf();
-                let relative = path.strip_prefix(&root).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| path.to_string_lossy().into_owned());
+                let root = this.backend.root();
+                let relative = path.strip_prefix(root).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| path.to_string_lossy().into_owned());
                 this.open_file_tab(relative.clone(), false, None, true, window, cx);
                 if let Some(index) = this.editor_tabs.position(&format!("file:{relative}"))
                     && let EditorItem::File(editor) = &this.editor_tabs.tabs[index].item
@@ -532,10 +504,9 @@ impl Project {
                 }
             }
             FileEditorEvent::OpenFile(path) => {
-                let root = this.repository.root().to_path_buf();
                 let path = std::path::Path::new(path);
-                let relative = path.strip_prefix(&root).unwrap_or(path).to_string_lossy().into_owned();
-                if root.join(&relative).is_file() {
+                let relative = path.strip_prefix(this.backend.root()).unwrap_or(path).to_string_lossy().into_owned();
+                if this.backend.is_file(&relative) {
                     this.open_file_tab(relative, false, None, true, window, cx);
                 } else {
                     this.show_message(format!("Can't open {relative}"), true, cx);
@@ -559,9 +530,7 @@ impl Project {
     /// Moves a file or folder into the folder `into` (a cut's Paste, or a drag and drop in the
     /// Explorer, spec 7.2), then follows it everywhere.
     fn move_entry(&mut self, from: String, into: String, cx: &mut Context<Self>) {
-        let root = self.repository.root().to_path_buf();
-        let task_from = from.clone();
-        let task = cx.background_executor().spawn(async move { crate::file_ops::move_path(&root, &task_from, &into) });
+        let task = self.backend.move_path(from.clone(), into);
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| match result {
@@ -581,13 +550,7 @@ impl Project {
     /// Copies files and folders dropped from Finder into the folder `into` (spec 7.2) and shows
     /// them in the Explorer; every item is tried, and the first failure is reported.
     fn copy_in(&mut self, paths: Vec<std::path::PathBuf>, into: String, cx: &mut Context<Self>) {
-        let root = self.repository.root().to_path_buf();
-        let task = cx.background_executor().spawn(async move {
-            paths
-                .iter()
-                .map(|source| crate::file_ops::copy_external(&root, source, &into).map(|path| (path, source.is_dir())))
-                .collect::<Vec<_>>()
-        });
+        let task = self.backend.copy_external(paths, into);
         cx.spawn(async move |this, cx| {
             let results = task.await;
             this.update(cx, |this, cx| {
@@ -635,13 +598,12 @@ impl Project {
         {
             change.path = path;
         }
-        let root = self.repository.root().to_path_buf();
         for tab in &mut self.editor_tabs.tabs {
             match &mut tab.item {
                 EditorItem::File(editor) => {
                     let path = editor.read(cx).path.clone();
                     if let Some(new) = moved(&path) {
-                        editor.update(cx, |editor, cx| editor.renamed(&root, new.clone(), cx));
+                        editor.update(cx, |editor, cx| editor.renamed(new.clone(), cx));
                         tab.key = format!("file:{new}");
                     }
                 }
@@ -685,9 +647,9 @@ impl Project {
                 let (commit, change) = (commit.clone(), change.clone());
                 self.selected = None;
                 self.diff_view.update(cx, |view, cx| view.set_content(DiffContent::Loading, cx));
-                let root = self.repository.root().to_path_buf();
                 let path = change.path.clone();
-                self.load_diff_from(change, false, move |change| scry_core::content::load_commit(&root, &commit, change), cx);
+                let contents = self.backend.commit_contents(commit, change.clone());
+                self.load_diff_from(change, false, contents, cx);
                 Some(path)
             }
             None => {
@@ -830,20 +792,14 @@ impl Project {
 
     // MARK: Source control actions (spec 6.4, 6.6)
 
-    /// Runs a stage / unstage / discard off the UI thread, then refreshes the list straight away
-    /// (the watcher would notice too, a little later). Failures show git's message.
-    fn run_git_action(
-        &mut self,
-        changes: Vec<Change>,
-        action: fn(&Repository, &[Change]) -> Result<(), scry_core::git::GitError>,
-        cx: &mut Context<Self>,
-    ) {
-        let repository = self.repository.clone();
+    /// Waits for a stage / unstage / discard running off the UI thread, then refreshes the list
+    /// straight away (the watcher would notice too, a little later). Failures show git's message.
+    fn run_git_action(&mut self, task: Task<Result<(), String>>, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            let result = cx.background_executor().spawn(async move { action(&repository, &changes) }).await;
+            let result = task.await;
             this.update(cx, |this, cx| {
                 if let Err(error) = result {
-                    this.show_message(error.to_string(), true, cx);
+                    this.show_message(error, true, cx);
                 }
                 this.refresh(cx);
             })
@@ -857,20 +813,17 @@ impl Project {
     /// complaints) in a dialog. A failed push keeps the commit.
     fn commit(&mut self, message: String, stage_all: bool, mode: CommitMode, cx: &mut Context<Self>) {
         self.file_list.update(cx, |list, cx| list.set_committing(true, cx));
-        let repository = self.repository.clone();
+        let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
             let options = scry_core::CommitOptions { stage_all, amend: mode == CommitMode::Amend };
             // (commit id, push result when asked to push)
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    let id = repository.commit(&message, options)?;
-                    let pushed = (mode == CommitMode::CommitAndPush).then(|| repository.push());
-                    Ok::<_, scry_core::GitError>((id, pushed))
-                })
-                .await;
+            let result = match backend.commit(message, options).await {
+                Ok(id) if mode == CommitMode::CommitAndPush => Ok((id, Some(backend.push().await))),
+                Ok(id) => Ok((id, None)),
+                Err(error) => Err(error),
+            };
             let failure: Option<(&str, String)> = match &result {
-                Err(error) => Some((if mode == CommitMode::Amend { "Amend failed" } else { "Commit failed" }, error.0.clone())),
+                Err(error) => Some((if mode == CommitMode::Amend { "Amend failed" } else { "Commit failed" }, error.clone())),
                 Ok((id, Some(Err(error)))) => Some(("Push failed", format!("Committed {id}, but the push failed:\n\n{error}"))),
                 Ok(_) => None,
             };
@@ -911,18 +864,14 @@ impl Project {
             return;
         }
         self.refreshing = true;
-        let repository = self.repository.clone();
+        let backend = self.backend.clone();
         // The file tree is only listed while the Explorer is on screen.
         let want_files = self.left_view == LeftView::Explorer;
         cx.spawn(async move |this, cx| {
-            let (head, status, files, graph) = cx
-                .background_executor()
-                .spawn(async move {
-                    let files = want_files.then(|| repository.files().map_err(|e| e.to_string()));
-                    let graph = scry_core::graph::log(repository.root()).unwrap_or_default();
-                    (repository.head().ok(), repository.status(), files, graph)
-                })
-                .await;
+            let files = if want_files { Some(backend.files().await) } else { None };
+            let graph = backend.log().await.unwrap_or_default();
+            let head = backend.head().await.ok();
+            let status = backend.status().await;
             this.update(cx, |this, cx| {
                 this.head = head;
                 this.file_list.update(cx, |list, cx| list.set_graph(graph, cx));
@@ -949,7 +898,7 @@ impl Project {
                         this.status_error = None;
                     }
                     Err(error) => {
-                        let message = error.to_string();
+                        let message = error;
                         this.file_list.update(cx, |list, cx| list.set_error(message.clone(), cx));
                         this.status_error = Some(message);
                     }
@@ -994,8 +943,8 @@ impl Project {
 
     /// Diffs `change` in the background. A live `update` keeps the diff view's scroll position.
     fn load_diff(&mut self, change: Change, update: bool, cx: &mut Context<Self>) {
-        let repository = self.repository.clone();
-        self.load_diff_from(change, update, move |change| repository.contents(change), cx);
+        let contents = self.backend.contents(change.clone());
+        self.load_diff_from(change, update, contents, cx);
     }
 
     /// Diffs `change` with the two sides `contents` reads (the working tree and index, or a commit).
@@ -1003,14 +952,14 @@ impl Project {
         &mut self,
         change: Change,
         update: bool,
-        contents: impl FnOnce(&Change) -> scry_core::Contents + Send + 'static,
+        contents: Task<scry_core::Contents>,
         cx: &mut Context<Self>,
     ) {
         self._diff_task = Some(cx.spawn(async move |this, cx| {
+            let contents = contents.await;
             let content = cx
                 .background_executor()
                 .spawn(async move {
-                    let contents = contents(&change);
                     match (&contents.old, &contents.new) {
                         (Side::TooLarge(n), _) | (_, Side::TooLarge(n)) => DiffContent::TooLarge(*n),
                         (Side::Binary, _) | (_, Side::Binary) => DiffContent::Binary,
@@ -1075,7 +1024,7 @@ impl Project {
 
     /// Opens a new plain login shell in the panel (spec 12.2).
     pub fn new_terminal(&mut self, cx: &mut Context<Self>) {
-        let terminal = cx.new(|cx| TerminalView::new_shell(self.repository.root().to_path_buf(), cx));
+        let terminal = cx.new(|cx| TerminalView::new_shell(self.backend.clone(), cx));
         self.add_terminal(terminal, cx);
     }
 
@@ -1087,7 +1036,7 @@ impl Project {
         }
         if self.terminals.len() == 1 {
             let agent_command = cx.global::<Settings>().config.agent_command.clone();
-            let terminal = cx.new(|cx| TerminalView::new(self.repository.root().to_path_buf(), agent_command, cx));
+            let terminal = cx.new(|cx| TerminalView::new(self.backend.clone(), agent_command, cx));
             self.terminals[0] = terminal.clone();
             self.active_terminal = 0;
             terminal.update(cx, |t, cx| t.focus_next_render(cx));
@@ -1138,12 +1087,12 @@ impl Project {
     /// gets its changes unsaved, as one undo step, for review (spec 11.7).
     fn apply_workspace_edit(&mut self, edit: &serde_json::Value, encoding: scry_core::lsp::Encoding, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let (files, skipped) = crate::lsp::edits_by_file(edit);
-        let root = self.repository.root().to_path_buf();
+        let root = self.backend.root().to_path_buf();
         let previous = self.editor_tabs.active_tab().map(|t| t.key.clone());
         let mut changed = 0;
         for (uri, edits) in &files {
             let Some(path) = scry_core::lsp::uri_path(uri) else { continue };
-            if !path.is_file() {
+            if !self.backend.is_file(&path) {
                 continue;
             }
             let relative = path.strip_prefix(&root).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| path.to_string_lossy().into_owned());
@@ -1202,7 +1151,7 @@ impl Project {
 
     pub fn tab_state(&self, cx: &gpui::App) -> TabState {
         TabState {
-            path: self.repository.root().to_path_buf(),
+            path: self.backend.root().to_path_buf(),
             inline: self.diff_mode == DiffMode::Inline,
             show_files: self.show_files,
             show_agent: self.show_agent,
@@ -1242,8 +1191,8 @@ impl Project {
         self.file_list.update(cx, |list, cx| list.set_tree(state.tree, cx));
         self.set_left_view(if state.explorer { LeftView::Explorer } else { LeftView::SourceControl }, cx);
         // Saved file tabs that still exist.
-        let root = self.repository.root().to_path_buf();
-        for path in state.files.iter().filter(|p| root.join(p).is_file()) {
+        let backend = self.backend.clone();
+        for path in state.files.iter().filter(|p| backend.is_file(p)) {
             self.open_file_tab(path.clone(), false, None, false, window, cx);
         }
         if let Some(path) = state.active_file.and_then(|i| state.files.get(i))
@@ -1253,7 +1202,7 @@ impl Project {
             self.after_tab_change(cx);
         }
         // Opening the tabs above reordered the list; the saved order wins (the active file first).
-        let mut recent: Vec<String> = state.recent.iter().filter(|p| root.join(p).is_file()).cloned().collect();
+        let mut recent: Vec<String> = state.recent.iter().filter(|p| backend.is_file(p)).cloned().collect();
         if let Some(active) = self.active_file_path(cx) {
             recent.retain(|p| *p != active);
             recent.insert(0, active);
@@ -1286,23 +1235,18 @@ impl Project {
             view.update(cx, |v, cx| v.select_next(cx));
             return;
         }
-        let root = self.repository.root().to_path_buf();
-        let view = cx.new(|cx| QuickOpen::new(root, self.recent_files.clone(), self.quick_open_files.clone(), self.active_file_path(cx), cx));
+        let backend = self.backend.clone();
+        let view = cx.new(|cx| QuickOpen::new(backend, self.recent_files.clone(), self.quick_open_files.clone(), self.active_file_path(cx), cx));
         cx.subscribe_in(&view, window, Self::on_quick_open_event).detach();
         // Where focus goes back to, taken before the field takes it.
         let restore = window.focused(cx);
         view.update(cx, |v, cx| v.focus(window, cx));
         self.quick_open = Some((view.clone(), restore));
         // Re-list the work tree's files (gitignored ones left out) in the background.
-        let repository = self.repository.clone();
+        let task = self.backend.files();
         let weak_view = view.downgrade();
         self._quick_open_tasks = vec![cx.spawn(async move |this, cx| {
-            let files = cx
-                .background_executor()
-                .spawn(async move {
-                    repository.files().map(|entries| entries.into_iter().filter(|e| !e.ignored && !e.is_dir).map(|e| e.path).collect::<Vec<_>>())
-                })
-                .await;
+            let files = task.await.map(|entries| entries.into_iter().filter(|e| !e.ignored && !e.is_dir).map(|e| e.path).collect::<Vec<_>>());
             let Ok(files) = files else { return };
             this.update(cx, |this, _| this.quick_open_files = files.clone()).ok();
             weak_view.update(cx, |v, cx| v.set_files(files, cx)).ok();
@@ -2105,8 +2049,8 @@ mod tests {
             crate::theme::Theme::dark_2026().install(cx);
             crate::actions::bind_keys(cx);
         });
-        let repository = Repository::new(&dir);
-        let window = cx.add_window(|window, cx| Project::new(repository, window, cx));
+        let backend = Backend::new(scry_core::Repository::new(&dir), cx.executor());
+        let window = cx.add_window(|window, cx| Project::new(backend, window, cx));
         let project = window.root(cx).unwrap();
         let vcx = VisualTestContext::from_window(window.into(), cx);
         vcx.run_until_parked();

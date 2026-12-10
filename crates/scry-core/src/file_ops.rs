@@ -1,11 +1,11 @@
-//! The Explorer's file operations (spec 7.2): create, rename, copy, move and reveal, plus the
-//! Trash helper shared with the Source Control discard action.
+//! File-system work the server side does: the Explorer's file operations (spec 7.2: create,
+//! rename, copy, move), the Trash helper shared with the Source Control discard action, and the
+//! editor's file read and atomic write (spec 9.2).
 //!
-//! Paths are repo-relative, `/`-separated strings (like [`scry_core::FileEntry::path`]); the
+//! Paths are repo-relative, `/`-separated strings (like [`crate::FileEntry::path`]); the
 //! helpers reject names that would leave the repository.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// `parent/name`, with the root as the empty parent.
 pub fn join(parent: &str, name: &str) -> String {
@@ -193,27 +193,43 @@ pub fn move_path(root: &Path, from: &str, into: &str) -> Result<String, String> 
     Ok(join(into, name))
 }
 
-/// Shows `path` in the system's file manager (selecting it where the platform allows).
-pub fn reveal(path: &Path) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    let mut command = {
-        let mut command = Command::new("open");
-        command.arg("-R").arg(path);
-        command
-    };
-    #[cfg(target_os = "windows")]
-    let mut command = {
-        let mut command = Command::new("explorer");
-        command.arg(format!("/select,{}", path.display()));
-        command
-    };
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let mut command = {
-        let mut command = Command::new("xdg-open");
-        command.arg(path.parent().unwrap_or(path));
-        command
-    };
-    command.spawn().map(|_| ()).map_err(|e| format!("Couldn't reveal {}: {e}", path.display()))
+/// Files larger than this aren't opened in the editor.
+pub const MAX_EDIT_SIZE: u64 = 8 * 1024 * 1024;
+
+/// Why a file can't be shown in the editor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReadError {
+    Binary,
+    TooLarge(u64),
+    Unreadable(String),
+}
+
+/// Reads a file for the editor: its text, or why it can't be shown.
+pub fn read_text(path: &Path) -> Result<String, ReadError> {
+    let size = std::fs::metadata(path).map_err(|e| ReadError::Unreadable(e.to_string()))?.len();
+    if size > MAX_EDIT_SIZE {
+        return Err(ReadError::TooLarge(size));
+    }
+    let bytes = std::fs::read(path).map_err(|e| ReadError::Unreadable(e.to_string()))?;
+    if bytes.iter().take(8000).any(|&b| b == 0) {
+        return Err(ReadError::Binary);
+    }
+    String::from_utf8(bytes).map_err(|_| ReadError::Binary)
+}
+
+/// Writes `text` to `path` atomically: a temp file in the same folder, then a rename (keeping the
+/// file's permissions).
+pub fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = dir.join(format!(".{name}.scry-{}.tmp", std::process::id()));
+    std::fs::write(&tmp, text)?;
+    if let Ok(meta) = std::fs::metadata(path) {
+        let _ = std::fs::set_permissions(&tmp, meta.permissions());
+    }
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
 }
 
 /// Moves a file or folder to the Trash (spec 6.6). Uses the system's file manager call rather
@@ -316,5 +332,32 @@ mod tests {
         assert!(root.join("b/a").is_dir());
         assert!(move_path(&root, "b/a", "b/a").unwrap_err().contains("itself"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn atomic_write_replaces_the_file_and_keeps_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("scry-save-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("script.sh");
+        std::fs::write(&file, "old").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_atomic(&file, "new").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "new");
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temp file left behind");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn binary_and_huge_files_are_not_opened() {
+        let dir = std::env::temp_dir().join(format!("scry-read-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.bin"), [0u8, 1, 2]).unwrap();
+        std::fs::write(dir.join("a.txt"), "hi").unwrap();
+        assert_eq!(read_text(&dir.join("a.bin")), Err(ReadError::Binary));
+        assert_eq!(read_text(&dir.join("a.txt")), Ok("hi".to_string()));
+        assert!(matches!(read_text(&dir.join("missing")), Err(ReadError::Unreadable(_))));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

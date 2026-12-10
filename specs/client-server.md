@@ -338,6 +338,33 @@ emulation.
 
 ---
 
+### 6.6 Servers in the app
+
+Remote projects open from the app too, not only from the command line.
+
+- **Saved servers** live in `servers.toml` next to `config.toml` (`servers-dev.toml` in debug
+  builds): each server's address (the host as a project stores it: `me@box`, an SSH config alias,
+  or `tailscale://box:7319`), an optional name, and its recently opened folders (most recent
+  first, up to 10). Opening a remote project any way (command line, restore, the picker) adds its
+  server and folder, so servers used from the command line show up too.
+- **File → Open Remote…** (⌘⇧O, and a button on the empty window) shows a picker over the window,
+  in Quick Open's style:
+  1. **Servers**: This Mac, then each saved server with its status (connected, reconnecting with
+     the attempt, not connected) and its recent folders under it. Typing filters; typing an
+     address (`ssh://…`, `tailscale://…`, `user@host`) offers **Connect to ‹address›**, which
+     saves it. Hovering a server shows **Disconnect** and **Stop Server** (when connected) and
+     **Remove**. Enter on a recent folder opens it; on a server, browses it.
+  2. **Folders on ‹server›**: connects first if needed (errors show in the picker), then lists the
+     folder, starting at the server's home: **Open ‹folder›**, `..`, and its subfolders, repos
+     marked. Enter on a repo or on Open opens it as a project; on another folder, goes into it.
+     Typing a path (`/…` or `~…`) and Enter goes there. Esc goes back, then closes.
+- `list_folders { path }` → `{ path, parent, entries: [{ name, is_repo }] }`: subfolders only,
+  sorted, no dot-folders; `~` and an empty path are the home folder (protocol 4).
+- **Disconnect** closes that server's project tabs by detaching them (their terminals and unsaved
+  edits stay on the server, 5.2), asking first if there are any, then stops the link. **Stop
+  Server** asks, stops its projects' work, and shuts the server down. For This Mac it is Quit
+  Server.
+
 ## 6A Staying connected (Phase 5)
 
 ### 6A.1 Links

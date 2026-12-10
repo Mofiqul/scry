@@ -8,6 +8,7 @@ actions!(
         Quit,
         QuitServer,
         OpenProject,
+        OpenRemote,
         CloseTab,
         NextTab,
         PreviousTab,
@@ -92,6 +93,7 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-o", OpenProject, None),
+        KeyBinding::new("cmd-shift-o", OpenRemote, None),
         KeyBinding::new("cmd-t", OpenProject, None),
         KeyBinding::new("cmd-w", CloseTab, None),
         // ⌃Tab cycles editor tabs (spec 9.1); project tabs keep ⌘⇧] / ⌘⇧[.

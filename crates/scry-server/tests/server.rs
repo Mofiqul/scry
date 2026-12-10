@@ -300,3 +300,23 @@ fn waits_for_shutdown_or_idles_out() {
     Server::new(None).wait(Duration::from_millis(50));
     assert!(started.elapsed() < Duration::from_secs(5));
 }
+
+#[test]
+fn lists_folders_for_the_remote_picker() {
+    let dir = TempDir::new();
+    std::fs::create_dir_all(dir.0.join("b-repo/.git")).unwrap();
+    std::fs::create_dir_all(dir.0.join("A-plain")).unwrap();
+    std::fs::create_dir_all(dir.0.join(".hidden")).unwrap();
+    std::fs::write(dir.0.join("file.txt"), "").unwrap();
+    let server = Server::new(None);
+    let mut client = Client::connect(&server);
+    let folder: scry_proto::Folder = client.call(Request::ListFolders { path: dir.0.clone() }).unwrap();
+    assert_eq!(folder.path, dir.0);
+    assert_eq!(folder.parent.as_deref(), dir.0.parent());
+    let names: Vec<(&str, bool)> = folder.entries.iter().map(|e| (e.name.as_str(), e.is_repo)).collect();
+    assert_eq!(names, [("A-plain", false), ("b-repo", true)], "folders only, sorted, no dot-folders");
+
+    let home: scry_proto::Folder = client.call(Request::ListFolders { path: "".into() }).unwrap();
+    assert_eq!(home.path, PathBuf::from(std::env::var("HOME").unwrap()));
+    assert!(client.call::<scry_proto::Folder>(Request::ListFolders { path: dir.0.join("missing") }).is_err());
+}

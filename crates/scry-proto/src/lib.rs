@@ -12,7 +12,7 @@ use scry_core::{Change, CommitOptions, LspServerConfig, WatchEvent};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// Bumped whenever a message changes shape; client and server must agree (4.2).
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// The build's version, sent in the handshake and shown when versions don't match.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -217,6 +217,21 @@ mod base64_entries {
     }
 }
 
+/// `list_folders`'s answer (6.6): a folder on the server and its subfolders.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Folder {
+    pub path: PathBuf,
+    pub parent: Option<PathBuf>,
+    pub entries: Vec<FolderEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FolderEntry {
+    pub name: String,
+    /// It has a `.git`: it opens as a project.
+    pub is_repo: bool,
+}
+
 /// `open`'s answer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Opened {
@@ -245,6 +260,9 @@ pub enum Request {
     // Workspace (4.3)
     /// → `Opened`
     Open { path: PathBuf },
+    /// → `Folder`: subfolders only, sorted, no dot-folders; `""` and `~…` are the home folder
+    /// (the remote folder picker, 6.6)
+    ListFolders { path: PathBuf },
     LayoutSet { toml: String },
     Shutdown,
     /// The heartbeat (6A.2): answered at once.
@@ -412,6 +430,7 @@ mod tests {
         let spec = ServerSpec { name: "rust-analyzer".into(), command: "/usr/bin/rust-analyzer".into(), args: vec!["--x".into()] };
         let requests = vec![
             Request::Open { path: root.clone() },
+            Request::ListFolders { path: "~/src".into() },
             Request::LayoutSet { toml: "active = 0\n".into() },
             Request::Shutdown,
             Request::Ping,
@@ -465,6 +484,8 @@ mod tests {
             terminals: vec![TerminalInfo { id: 9, root: root.clone() }],
         }));
         message_round_trip(ServerMessage::Refused { reason: "versions differ".into() });
+        let folder = Folder { path: root.clone(), parent: Some("/work".into()), entries: vec![FolderEntry { name: "scry".into(), is_repo: true }] };
+        assert_eq!(serde_json::from_value::<Folder>(serde_json::to_value(&folder).unwrap()).unwrap(), folder);
         message_round_trip(ServerMessage::Response { id: 1, result: Ok(serde_json::json!({"a": [1, 2]})) });
         message_round_trip(ServerMessage::Response { id: 2, result: Err("no such file".into()) });
         for event in [

@@ -427,6 +427,7 @@ impl Connection {
                 ok(())
             }
             Request::Ping => ok(()),
+            Request::ListFolders { path } => list_folders(&path).and_then(ok),
             Request::Shutdown => {
                 self.shared.lifecycle.lock().unwrap().shutdown = true;
                 self.shared.notify();
@@ -613,6 +614,23 @@ fn generate_commit_message(root: &Path, setting: Option<String>) -> Result<Strin
     let (program, args) = cm::command(setting.as_deref(), path.as_deref())
         .ok_or("No commit message command: set commit_message_command in config.toml (or install Claude Code)")?;
     cm::generate(root, &program, &args, &changes)
+}
+
+/// A folder's subfolders for the remote folder picker (6.6).
+fn list_folders(path: &Path) -> Result<scry_proto::Folder, String> {
+    let path = if path.as_os_str().is_empty() { PathBuf::from("~") } else { path.to_path_buf() };
+    let path = expand_home(&path);
+    let read = std::fs::read_dir(&path).map_err(|e| format!("Couldn't open {}: {e}", path.display()))?;
+    let mut entries: Vec<scry_proto::FolderEntry> = read
+        .flatten()
+        .filter(|entry| entry.path().is_dir())
+        .filter_map(|entry| {
+            let name = entry.file_name().to_str()?.to_string();
+            (!name.starts_with('.')).then(|| scry_proto::FolderEntry { is_repo: entry.path().join(".git").exists(), name })
+        })
+        .collect();
+    entries.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    Ok(scry_proto::Folder { parent: path.parent().map(Path::to_path_buf), path, entries })
 }
 
 /// `~` and `~/…` as the user's home (remote paths given as `ssh://host/~/repo`).

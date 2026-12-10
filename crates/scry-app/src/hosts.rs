@@ -99,6 +99,11 @@ impl Hosts {
     pub fn add(&self, host: String, link: Arc<Link>) {
         self.remote.lock().unwrap().insert(host, link);
     }
+
+    /// Forgets a remote host's link (Disconnect, Stop Server; 6.6).
+    pub fn remove(&self, host: &str) -> Option<Arc<Link>> {
+        self.remote.lock().unwrap().remove(host)
+    }
 }
 
 /// The link to the local daemon at `socket`, starting it if needed (5.1).
@@ -223,6 +228,21 @@ mod tests {
         // Nothing listening: a hint about what to set up.
         let free = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         assert!(connect(&format!("tailscale://127.0.0.1:{free}")).err().unwrap().contains("install-service"));
+    }
+
+    /// Disconnect (6.6): the link stops and is forgotten; it doesn't reconnect.
+    #[test]
+    fn a_removed_host_stops_and_stays_disconnected() {
+        let server = scry_server::Server::new(None);
+        let hosts = Hosts::new(None);
+        hosts.add("me@box".into(), crate::backend::test_link(&server));
+        let link = hosts.remove("me@box").unwrap();
+        assert!(hosts.link(Some("me@box")).is_none());
+        link.stop();
+        link.connection().close();
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        assert_eq!(link.state(), crate::link::LinkState::Stopped);
+        assert_eq!(link.generation(), 1, "no reconnect");
     }
 
     #[test]

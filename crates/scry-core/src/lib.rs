@@ -17,6 +17,7 @@ pub mod ops;
 pub mod programs;
 pub mod pty;
 pub mod repository;
+pub mod servers;
 pub mod session;
 pub mod status;
 pub mod vim;

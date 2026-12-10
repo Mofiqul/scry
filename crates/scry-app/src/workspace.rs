@@ -11,6 +11,7 @@ use scry_core::{Session, TabState, WindowState};
 use crate::actions::*;
 use crate::backend::Backend;
 use crate::hosts::{Hosts, Location};
+use crate::server_picker::{ServerPicker, ServerPickerEvent};
 use crate::project::{DiffMode, Project};
 use crate::tab_strip::{TabInfo, TabStrip};
 use crate::icons::{self, icon};
@@ -37,6 +38,8 @@ pub struct Workspace {
     _save_task: Option<gpui::Task<()>>,
     /// Hosts being connected to over SSH, with the projects to open once they are (6.1).
     connecting: std::collections::HashMap<String, Vec<(Location, Option<TabState>)>>,
+    /// File → Open Remote… (client-server.md 6.6), while it's showing.
+    server_picker: Option<Entity<ServerPicker>>,
 }
 
 impl Workspace {
@@ -79,6 +82,7 @@ impl Workspace {
             last_snapshot: None,
             _save_task: None,
             connecting: Default::default(),
+            server_picker: None,
         }
     }
 
@@ -232,6 +236,12 @@ impl Workspace {
             self.activate(index, cx);
             return;
         }
+        if let Some(host) = backend.host() {
+            // The server and folder join the saved list (6.6).
+            let mut servers = scry_core::servers::Servers::load();
+            servers.note_opened(host, &backend.root().to_string_lossy());
+            servers.save();
+        }
         let project = cx.new(|cx| Project::new(backend, window, cx));
         cx.observe(&project, |_, _, cx| cx.notify()).detach();   // title and tabs follow project state
         if let Some(state) = &state {
@@ -256,6 +266,10 @@ impl Workspace {
             let result = task.await;
             this.update_in(cx, |this, window, cx| {
                 let waiting = this.connecting.remove(&host).unwrap_or_default();
+                let outcome = result.as_ref().map(|_| ()).map_err(Clone::clone);
+                if let Some(picker) = this.server_picker.clone() {
+                    picker.update(cx, |p, cx| p.host_connected(&host, outcome, cx));
+                }
                 match result {
                     Ok(link) => {
                         cx.global::<Hosts>().add(host, link);
@@ -263,6 +277,8 @@ impl Workspace {
                             this.open_location(location, state, window, cx);
                         }
                     }
+                    // Only the picker was waiting: it shows the error itself.
+                    Err(_) if waiting.is_empty() => {}
                     Err(error) => {
                         let title = format!("Can’t connect to {}", Location::host_label(&host));
                         let _ = window.prompt(PromptLevel::Warning, &title, Some(&error), &["OK"], cx);
@@ -273,6 +289,139 @@ impl Workspace {
             .ok();
         })
         .detach();
+    }
+
+    // MARK: Servers (client-server.md 6.6)
+
+    /// File → Open Remote…: shows (or hides) the server picker.
+    fn open_remote(&mut self, _: &OpenRemote, window: &mut Window, cx: &mut Context<Self>) {
+        if self.server_picker.take().is_some() {
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+            return;
+        }
+        let picker = cx.new(ServerPicker::new);
+        cx.subscribe_in(&picker, window, Self::on_picker_event).detach();
+        picker.update(cx, |p, cx| p.focus(window, cx));
+        self.server_picker = Some(picker);
+        cx.notify();
+    }
+
+    fn close_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.server_picker = None;
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn on_picker_event(&mut self, _: &Entity<ServerPicker>, event: &ServerPickerEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event.clone() {
+            ServerPickerEvent::Dismiss => self.close_picker(window, cx),
+            ServerPickerEvent::OpenLocal => {
+                self.close_picker(window, cx);
+                self.prompt_open(window, cx);
+            }
+            ServerPickerEvent::Open(location) => {
+                self.close_picker(window, cx);
+                self.open_location(location, None, window, cx);
+            }
+            ServerPickerEvent::Connect(host) => self.ensure_connecting(host, window, cx),
+            ServerPickerEvent::Disconnect(host) => self.disconnect_host(host, window, cx),
+            ServerPickerEvent::StopServer(None) => window.dispatch_action(Box::new(QuitServer), cx),
+            ServerPickerEvent::StopServer(Some(host)) => self.stop_host(host, window, cx),
+        }
+    }
+
+    /// Connects to a host for the picker, which hears the outcome through `host_connected`.
+    fn ensure_connecting(&mut self, host: String, window: &mut Window, cx: &mut Context<Self>) {
+        if cx.try_global::<Hosts>().is_some_and(|h| h.link(Some(&host)).is_some()) {
+            if let Some(picker) = self.server_picker.clone() {
+                picker.update(cx, |p, cx| p.host_connected(&host, Ok(()), cx));
+            }
+            return;
+        }
+        if self.connecting.contains_key(&host) {
+            return;
+        }
+        self.connecting.insert(host.clone(), Vec::new());
+        self.connect(host, window, cx);
+    }
+
+    /// The project tabs on a host.
+    fn projects_on(&self, host: &str, cx: &gpui::App) -> Vec<Entity<Project>> {
+        self.projects.iter().filter(|p| p.read(cx).backend.host() == Some(host)).cloned().collect()
+    }
+
+    /// Disconnect: the host's project tabs close by detaching (their terminals and unsaved edits
+    /// stay on the server), then its link stops. Asks first when there are tabs.
+    fn disconnect_host(&mut self, host: String, window: &mut Window, cx: &mut Context<Self>) {
+        let projects = self.projects_on(&host, cx);
+        let label = Location::host_label(&host).to_string();
+        let question = (!projects.is_empty()).then(|| {
+            (
+                format!("Disconnect from {label}?"),
+                format!("Its {} close. Their terminals and unsaved edits stay on the server for next time.", tabs(projects.len())),
+                "Disconnect",
+            )
+        });
+        self.confirm_then(question, window, cx, move |this, cx| {
+            for project in &projects {
+                this.remove_project(project, false, cx);
+            }
+            if let Some(link) = cx.try_global::<Hosts>().and_then(|h| h.remove(&host)) {
+                link.stop();
+                link.connection().close();
+            }
+            this.refresh_picker(cx);
+        });
+    }
+
+    /// Stop Server on a remote host: asks, stops its projects' work, shuts the server down.
+    fn stop_host(&mut self, host: String, window: &mut Window, cx: &mut Context<Self>) {
+        let projects = self.projects_on(&host, cx);
+        let label = Location::host_label(&host).to_string();
+        let mut detail = "Its terminals and agents stop, and unsaved changes kept there are lost.".to_string();
+        if !projects.is_empty() {
+            detail.push_str(&format!(" Its {} close.", tabs(projects.len())));
+        }
+        let question = Some((format!("Stop the Scry server on {label}?"), detail, "Stop Server"));
+        self.confirm_then(question, window, cx, move |this, cx| {
+            for project in &projects {
+                this.remove_project(project, true, cx);
+            }
+            if let Some(link) = cx.try_global::<Hosts>().and_then(|h| h.remove(&host)) {
+                link.stop();
+                link.connection().notify(scry_proto::Request::Shutdown);
+            }
+            this.refresh_picker(cx);
+        });
+    }
+
+    /// Runs `then` at once, or after the user agrees to `question` (title, detail, button).
+    fn confirm_then(
+        &mut self,
+        question: Option<(String, String, &'static str)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+    ) {
+        let Some((title, detail, button)) = question else {
+            then(self, cx);
+            return;
+        };
+        let answer = window.prompt(PromptLevel::Warning, &title, Some(&detail), &[button, "Cancel"], cx);
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await.ok() == Some(0) {
+                this.update(cx, |this, cx| then(this, cx)).ok();
+            }
+        })
+        .detach();
+    }
+
+    fn refresh_picker(&mut self, cx: &mut Context<Self>) {
+        if let Some(picker) = self.server_picker.clone() {
+            picker.update(cx, |p, cx| p.refresh(cx));
+        }
+        cx.notify();
     }
 
     /// Quit Server (client-server.md 5.2): stops the daemon, and with it every terminal and the
@@ -499,6 +648,7 @@ impl Render for Workspace {
             .key_context("Workspace")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::quit_server))
+            .on_action(cx.listener(Self::open_remote))
             .on_action(cx.listener(Self::on_open))
             .on_action(cx.listener(Self::on_close))
             .on_action(cx.listener(Self::on_next))
@@ -568,8 +718,15 @@ impl Render for Workspace {
             .text_size(px(13.))
             .text_color(theme.foreground)
             .bg(theme.window_bg)
+            .relative()
             .child(self.render_title_bar(&theme, cx))
             .child(div().flex().flex_col().flex_1().min_h_0().child(body))
+            .when_some(self.server_picker.clone(), |d, picker| {
+                d.child(
+                    gpui::deferred(div().absolute().top(px(TITLE_BAR_HEIGHT + 4.)).left_0().right_0().flex().justify_center().child(picker))
+                        .with_priority(2),
+                )
+            })
     }
 }
 
@@ -657,6 +814,18 @@ impl Workspace {
                     .child("Open Folder…  ⌘O")
                     .on_click(cx.listener(|this, _, window, cx| this.prompt_open(window, cx))),
             )
+            .child(
+                div()
+                    .id("open-remote")
+                    .px_3()
+                    .py_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(theme.card_border)
+                    .cursor_pointer()
+                    .child("Open Remote…  ⇧⌘O")
+                    .on_click(cx.listener(|this, _, window, cx| this.open_remote(&OpenRemote, window, cx))),
+            )
     }
 }
 
@@ -692,4 +861,9 @@ fn window_state(window: &Window) -> WindowState {
         height: f32::from(bounds.size.height),
         maximized,
     }
+}
+
+/// "1 project tab", "3 project tabs".
+fn tabs(count: usize) -> String {
+    if count == 1 { "1 project tab".into() } else { format!("{count} project tabs") }
 }

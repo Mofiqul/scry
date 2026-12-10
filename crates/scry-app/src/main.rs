@@ -22,6 +22,7 @@ mod icons;
 mod project;
 mod native_menu;
 mod quick_open;
+mod server_picker;
 mod settings;
 mod tab_strip;
 mod terminal;
@@ -290,6 +291,7 @@ fn set_menus(cx: &mut App) {
             items: vec![
                 MenuItem::action("New Tab", OpenProject),
                 MenuItem::action("Open Folder…", OpenProject),
+                MenuItem::action("Open Remote…", OpenRemote),
                 MenuItem::separator(),
                 MenuItem::action("Open File", OpenFile),
                 MenuItem::separator(),

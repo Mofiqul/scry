@@ -256,6 +256,9 @@ Each tab holds one project (a git repository): its three pane cards and its stat
 - `scry tailscale://machine/path` opens one through the machine's Tailscale listener
   (`scry-server install-service` there), which lets in only that machine's own Tailscale user and
   an allowlist ([`client-server.md`](client-server.md) 6.4)
+- **File → Open Remote…** (⌘⇧O) lists saved servers with their status, connects, browses a
+  server's folders and opens one; servers can be disconnected or stopped from there
+  ([`client-server.md`](client-server.md) 6.6)
 - A dropped connection (local or remote) reconnects by itself, retrying with backoff; meanwhile the
   status bar says **Reconnecting to ‹host›…**, and terminals pick up again with their screens
   when it's back ([`client-server.md`](client-server.md) 6A)

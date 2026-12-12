@@ -20,10 +20,11 @@ use gpui::{
 use gpui_kit::base::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::text::{TextView, TextViewStyle};
 use scry_core::agents::AgentSpec;
+use scry_core::session::{AgentThreadState, SavedEntry};
 
 use crate::acp_client::{self, AgentCommand, AgentEvent};
 use crate::actions::{
-    AcceptCompletion, ApproveAgentPlan, CancelAgentTurn, CompletionNext, CompletionPrevious, DismissCompletion, EditAgentPlan, NewAgentThread,
+    AcceptCompletion, ApproveAgentPlan, CancelAgentTurn, CopyAgentSelection, CompletionNext, CompletionPrevious, DismissCompletion, EditAgentPlan, NewAgentThread,
     SendAgentPrompt,
 };
 use crate::backend::Backend;
@@ -36,6 +37,9 @@ pub struct AgentPanel {
     project: WeakEntity<Project>,
     backend: Backend,
     focus_handle: FocusHandle,
+    /// The thread's own focus, taken on a click in it, so ⌘C copies what's selected there rather
+    /// than going to the prompt box.
+    thread_focus: FocusHandle,
     /// The agents found on the project's machine; `None` while looking.
     agents: Option<Vec<AgentSpec>>,
     threads: Vec<Thread>,
@@ -104,6 +108,8 @@ pub struct Thread {
     /// The agent's session, and whether the agent can load it again (Continue, 14.1).
     session_id: Option<String>,
     load_session: bool,
+    /// Loading an earlier session: the agent replays it, which the thread already shows.
+    replaying: bool,
     _events: Option<Task<()>>,
 }
 
@@ -117,6 +123,8 @@ pub struct ThreadTab {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {
+    /// Kept from an earlier launch: no agent yet; it starts (in its session) on the next prompt.
+    Saved,
     Starting,
     Idle,
     Working,
@@ -176,6 +184,7 @@ impl AgentPanel {
             project,
             backend: backend.clone(),
             focus_handle: cx.focus_handle(),
+            thread_focus: cx.focus_handle(),
             agents: None,
             threads: Vec::new(),
             active: None,
@@ -221,6 +230,55 @@ impl AgentPanel {
         self.files.clear();
         self.files_base = PathBuf::new();
         self._files = None;
+        cx.notify();
+    }
+
+    // MARK: Kept across launches (14.1)
+
+    /// The threads to keep, and the shown one.
+    pub fn saved_threads(&self) -> (Vec<AgentThreadState>, Option<usize>) {
+        let threads = self
+            .threads
+            .iter()
+            .map(|t| AgentThreadState {
+                agent: t.agent.name.clone(),
+                cwd: t.cwd.clone(),
+                title: t.title.clone(),
+                session_id: t.session_id.clone(),
+                load_session: t.load_session,
+                entries: saved_entries(&t.entries),
+            })
+            .collect();
+        (threads, self.active)
+    }
+
+    /// Shows threads kept from before; each agent starts again when its thread is next used.
+    pub fn restore_threads(&mut self, saved: &[AgentThreadState], active: Option<usize>, cx: &mut Context<Self>) {
+        if !self.threads.is_empty() || saved.is_empty() {
+            return;
+        }
+        for state in saved {
+            let id = self.next_id;
+            self.next_id += 1;
+            self.threads.push(Thread {
+                id,
+                agent: AgentSpec { name: state.agent.clone(), command: String::new(), args: Vec::new(), env: Vec::new() },
+                cwd: state.cwd.clone(),
+                title: state.title.clone(),
+                entries: state.entries.iter().map(restored_entry).collect(),
+                status: Status::Saved,
+                commands: None,
+                modes: None,
+                plan_files: Vec::new(),
+                follow_up: None,
+                slash_commands: Vec::new(),
+                session_id: state.session_id.clone(),
+                load_session: state.load_session,
+                replaying: false,
+                _events: None,
+            });
+        }
+        self.active = Some(active.filter(|a| *a < self.threads.len()).unwrap_or(self.threads.len() - 1));
         cx.notify();
     }
 
@@ -308,6 +366,19 @@ impl AgentPanel {
         self.approve_plan(&ApproveAgentPlan, window, cx);
     }
 
+    /// A thread showing `entries`, with no agent behind it.
+    #[cfg(test)]
+    pub fn show_entries(&mut self, entries: Vec<Entry>, cx: &mut Context<Self>) {
+        let agent = AgentSpec { name: "Test".into(), command: "x".into(), args: vec![], env: vec![] };
+        let mut thread = placeholder(&Thread { id: self.next_id, agent, cwd: self.cwd.clone(), title: String::new(), entries: Vec::new(), status: Status::Idle, commands: None, modes: None, plan_files: Vec::new(), follow_up: None, slash_commands: Vec::new(), session_id: None, load_session: false, replaying: false, _events: None });
+        self.next_id += 1;
+        thread.entries = entries;
+        thread.status = Status::Idle;
+        self.threads.push(thread);
+        self.active = Some(self.threads.len() - 1);
+        cx.notify();
+    }
+
     pub fn thread(&self) -> Option<&Thread> {
         self.threads.get(self.active?)
     }
@@ -338,6 +409,7 @@ impl AgentPanel {
             slash_commands: Vec::new(),
             session_id: None,
             load_session: false,
+            replaying: false,
             _events: None,
         };
         self.connect(&mut thread, None, window, cx);
@@ -350,6 +422,15 @@ impl AgentPanel {
     /// Starts the thread's agent and listens to it; `resume` loads its earlier session.
     fn connect(&self, thread: &mut Thread, resume: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         let id = thread.id;
+        // A kept thread names its agent: the one found by that name now.
+        if let Some(found) = self.agents.as_ref().and_then(|agents| agents.iter().find(|a| a.name == thread.agent.name)) {
+            thread.agent = found.clone();
+        }
+        if thread.agent.command.is_empty() {
+            thread.status = Status::Ended(format!("{} isn't installed on this machine any more.", thread.agent.name));
+            return;
+        }
+        thread.replaying = resume.is_some();
         match self.backend.at(thread.cwd.clone()).start_agent(&thread.agent) {
             Err(e) => thread.status = Status::Ended(e),
             Ok(process) => {
@@ -388,7 +469,11 @@ impl AgentPanel {
         match event {
             AgentEvent::Ready { agent, modes, load_session, session_id } => {
                 let thread = &mut self.threads[index];
-                thread.status = Status::Idle;
+                // A prompt sent while it started is already running.
+                if thread.status == Status::Starting {
+                    thread.status = Status::Idle;
+                }
+                thread.replaying = false;
                 thread.modes = modes;
                 thread.load_session = load_session;
                 thread.session_id = Some(session_id);
@@ -396,6 +481,8 @@ impl AgentPanel {
                     thread.title = format!("New thread with {name}");
                 }
             }
+            // What an agent replays while loading an earlier session, the thread already shows.
+            AgentEvent::Update(update) if self.threads[index].replaying && is_transcript(&update) => {}
             AgentEvent::Update(update) => apply_update(&mut self.threads[index], update),
             AgentEvent::Permission { request, responder } => {
                 let thread = &mut self.threads[index];
@@ -470,8 +557,16 @@ impl AgentPanel {
             self.new_thread(agent, window, cx);
             return self.send(&SendAgentPrompt, window, cx);
         };
-        if matches!(self.threads[index].status, Status::Working | Status::Ended(_)) {
-            return;
+        match self.threads[index].status {
+            Status::Working | Status::Ended(_) => return,
+            // A kept thread: its agent starts, in its session, and takes the prompt once ready.
+            Status::Saved => {
+                if self.agents.is_none() {
+                    return;
+                }
+                self.continue_thread(index, window, cx);
+            }
+            Status::Starting | Status::Idle => {}
         }
         self.prompt.update(cx, |p, cx| p.set_value("", window, cx));
         self.send_to(index, text, cx);
@@ -829,6 +924,66 @@ pub fn apply_update(thread: &mut Thread, update: SessionUpdate) {
     }
 }
 
+/// Whether an update is part of the conversation (what a loaded session replays), rather than
+/// the agent's commands or mode.
+fn is_transcript(update: &SessionUpdate) -> bool {
+    matches!(
+        update,
+        SessionUpdate::UserMessageChunk(_) | SessionUpdate::AgentMessageChunk(_) | SessionUpdate::AgentThoughtChunk(_) | SessionUpdate::ToolCall(_) | SessionUpdate::ToolCallUpdate(_) | SessionUpdate::Plan(_)
+    )
+}
+
+/// A kept thread keeps its last this-many entries, each cut to this many characters.
+const SAVED_ENTRIES: usize = 300;
+const SAVED_CHARS: usize = 20_000;
+
+/// A transcript as kept: what was said and the tool calls; plans and answered questions are left
+/// out (they were for then).
+pub fn saved_entries(entries: &[Entry]) -> Vec<SavedEntry> {
+    let cut = |text: &str| text.chars().take(SAVED_CHARS).collect::<String>();
+    let name = |value: serde_json::Result<serde_json::Value>| value.ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+    let saved: Vec<SavedEntry> = entries
+        .iter()
+        .filter_map(|entry| {
+            Some(match entry {
+                Entry::User(text) => SavedEntry::User { text: cut(text) },
+                Entry::Agent(text) => SavedEntry::Agent { text: cut(text) },
+                Entry::Thought { text, .. } => SavedEntry::Thought { text: cut(text) },
+                Entry::Tool(tool) => SavedEntry::Tool {
+                    title: tool.title.clone(),
+                    kind: name(serde_json::to_value(tool.kind)),
+                    status: name(serde_json::to_value(tool.status)),
+                    text: cut(&tool.text),
+                    raw_input: tool.raw_input.as_ref().map(|raw| raw.to_string()),
+                },
+                Entry::Notice(text) => SavedEntry::Notice { text: cut(text) },
+                Entry::Plan(_) | Entry::Permission(_) => return None,
+            })
+        })
+        .collect();
+    let skip = saved.len().saturating_sub(SAVED_ENTRIES);
+    saved.into_iter().skip(skip).collect()
+}
+
+pub fn restored_entry(saved: &SavedEntry) -> Entry {
+    match saved {
+        SavedEntry::User { text } => Entry::User(text.clone()),
+        SavedEntry::Agent { text } => Entry::Agent(text.clone()),
+        SavedEntry::Thought { text } => Entry::Thought { text: text.clone(), open: false },
+        SavedEntry::Tool { title, kind, status, text, raw_input } => Entry::Tool(Tool {
+            id: String::new(),
+            title: title.clone(),
+            kind: serde_json::from_value(serde_json::Value::String(kind.clone())).unwrap_or(ToolKind::Other),
+            status: serde_json::from_value(serde_json::Value::String(status.clone())).unwrap_or(ToolCallStatus::Completed),
+            text: text.clone(),
+            diffs: Vec::new(),
+            raw_input: raw_input.as_deref().and_then(|raw| serde_json::from_str(raw).ok()),
+            open: false,
+        }),
+        SavedEntry::Notice { text } => Entry::Notice(text.clone()),
+    }
+}
+
 fn set_content(tool: &mut Tool, content: &[ToolCallContent]) {
     tool.text = content_text(content);
     tool.diffs = content
@@ -979,6 +1134,9 @@ impl Render for AgentPanel {
             .min_h_0()
             .text_size(px(13.))
             .text_color(theme.foreground)
+            // Lets the thread's text be selected with the mouse (GPUI Kit's `Root` would mount
+            // this; Scry doesn't use it).
+            .child(gpui_kit::base::TextSelectionLayer)
             .child(match self.active {
                 Some(index) => self.render_thread(index, &theme, cx).into_any_element(),
                 None => self.render_start(&theme, cx).into_any_element(),
@@ -1083,7 +1241,27 @@ impl AgentPanel {
         let thread = &self.threads[index];
         let style = crate::markdown_preview::markdown_style(cx);
         let code_font = cx.global::<Settings>().fonts.code.clone();
-        let mut body = div().id(("agent-thread", thread.id as usize)).flex().flex_col().flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.scroll).gap_2().p_3();
+        let mut body = div()
+            .id(("agent-thread", thread.id as usize))
+            .key_context("AgentThread")
+            .track_focus(&self.thread_focus)
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    if !this.thread_focus.contains_focused(window, cx) {
+                        window.focus(&this.thread_focus, cx);
+                    }
+                }),
+            )
+            .on_action(cx.listener(Self::copy_selection))
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .gap_2()
+            .p_3();
         for (i, entry) in thread.entries.iter().enumerate() {
             body = body.child(match entry {
                 Entry::User(text) => {
@@ -1107,7 +1285,7 @@ impl AgentPanel {
                         )
                         .into_any_element()
                 }
-                Entry::Agent(text) => self.render_reply(thread.id, i, text, &style, &code_font, theme, cx),
+                Entry::Agent(text) => self.render_reply(thread.id, i, text, &style, theme, cx),
                 Entry::Thought { text, open } => self.render_thought(thread.id, i, text, *open, &style, theme, cx),
                 Entry::Tool(tool) => self.render_tool(thread.id, i, tool, &thread.cwd, &code_font, theme, cx),
                 Entry::Plan(entries) => render_plan(entries, theme),
@@ -1151,15 +1329,31 @@ impl AgentPanel {
                         ),
                 )
             }
+            Status::Saved => {
+                let note = if thread.load_session && thread.session_id.is_some() {
+                    format!("{} picks this conversation up again when you send a message.", thread.agent.name)
+                } else {
+                    format!("{} starts a new session when you send a message (it can't reload this one).", thread.agent.name)
+                };
+                body = body.child(div().text_size(px(12.)).text_color(theme.description).child(note))
+            }
             Status::Idle => {}
         }
         body
     }
 
+    /// ⌘C in a thread: the text selected in it (across replies, messages and tool output).
+    fn copy_selection(&mut self, _: &CopyAgentSelection, window: &mut Window, cx: &mut Context<Self>) {
+        let text = gpui_kit::base::TextSelection::selected_text(window, cx);
+        if !text.trim().is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
     /// A reply: its markdown, with each fenced code block drawn on its own so a long one folds
     /// (and copies) by itself; a copy button for the whole reply on hover.
     #[allow(clippy::too_many_arguments)]
-    fn render_reply(&self, thread: u64, i: usize, text: &str, style: &TextViewStyle, code_font: &SharedString, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn render_reply(&self, thread: u64, i: usize, text: &str, style: &TextViewStyle, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let group = SharedString::from(format!("reply-{thread}-{i}"));
         let mut column = div().flex().flex_col().gap_2().min_w_0();
         for (k, segment) in split_fences(text).into_iter().enumerate() {
@@ -1167,11 +1361,12 @@ impl AgentPanel {
                 Segment::Markdown(md) => {
                     TextView::markdown(entry_id("agent-reply", thread, i, k), SharedString::from(md)).style(style.clone()).selectable(true).into_any_element()
                 }
-                Segment::Code { lang, code } => self.render_code_block(thread, i, k, &lang, &code, style, code_font, theme, cx),
+                Segment::Code { lang, code } => self.render_code_block(thread, i, k, &lang, &code, style, theme, cx),
             });
         }
         div()
             .group(group.clone())
+            .debug_selector(move || format!("agent-reply-{i}"))
             .flex()
             .flex_col()
             .min_w_0()
@@ -1180,58 +1375,98 @@ impl AgentPanel {
             .into_any_element()
     }
 
-    /// A fenced code block in a reply: its language and size above it, folded past
-    /// [`CODE_FOLD_LINES`] lines until opened.
+    /// A fenced code block in a reply: GPUI Kit's own block, with its language, size, a fold
+    /// toggle (past [`CODE_FOLD_LINES`] lines) and a copy button in its corner.
     #[allow(clippy::too_many_arguments)]
-    fn render_code_block(&self, thread: u64, i: usize, k: usize, lang: &str, code: &str, style: &TextViewStyle, code_font: &SharedString, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn render_code_block(&self, thread: u64, i: usize, k: usize, lang: &str, code: &str, style: &TextViewStyle, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let lines = code.lines().count();
         let long = lines > CODE_FOLD_LINES;
         let open = !long || self.expanded_code.contains(&(thread, i, k));
         let shown = if open { code.to_string() } else { code.lines().take(CODE_FOLD_LINES).collect::<Vec<_>>().join("\n") };
-        let toggle = cx.listener(move |this, _, _, cx| {
-            if !this.expanded_code.remove(&(thread, i, k)) {
-                this.expanded_code.insert((thread, i, k));
-            }
-            cx.notify();
-        });
-        let header = div()
-            .id(entry_id("code-head", thread, i, k))
-            .flex()
-            .items_center()
-            .gap_1()
-            .h(px(24.))
-            .px_2()
-            .text_size(px(11.))
-            .text_color(theme.description)
-            .border_b_1()
-            .border_color(theme.card_border)
-            .when(long, |d| d.cursor_pointer().child(icon(if open { icons::CHEVRON_DOWN } else { icons::CHEVRON_RIGHT }, 12.).text_color(theme.description)))
-            .child(div().font_family(code_font.clone()).child(if lang.is_empty() { "code".to_string() } else { lang.to_string() }))
-            .child(div().flex_1().child(format!("{lines} line{}", if lines == 1 { "" } else { "s" })))
-            .child(copy_button(entry_id("code-copy", thread, i, k), code.to_string(), None, theme))
-            .when(long, |d| d.on_click(toggle));
         let fence = fence_for(&shown);
-        let body = TextView::markdown(entry_id("code-body", thread, i, k), SharedString::from(format!("{fence}{lang}\n{shown}\n{fence}"))).style(style.clone()).selectable(true);
-        let mut block = div().flex().flex_col().min_w_0().rounded(px(8.)).border_1().border_color(theme.card_border).overflow_hidden().child(header).child(div().px_1().child(body));
-        if long && !open {
-            let more = lines - CODE_FOLD_LINES;
-            block = block.child(
-                div()
-                    .id(entry_id("code-more", thread, i, k))
-                    .px_2()
-                    .py_0p5()
-                    .text_size(px(11.))
-                    .text_color(theme.description)
-                    .cursor_pointer()
-                    .hover(|s| s.text_color(theme.foreground))
-                    .child(format!("… +{more} lines (click to expand)"))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.expanded_code.insert((thread, i, k));
-                        cx.notify();
-                    })),
-            );
+
+        // The block's corner (drawn by the kit, so it can't take a listener): the panel by handle.
+        let panel = cx.entity().downgrade();
+        let (muted, hover_bg) = (theme.description, theme.button_hover_bg);
+        let (label, code_text) = (if lang.is_empty() { "code".to_string() } else { lang.to_string() }, code.to_string());
+        let size = format!("{lines} line{}", if lines == 1 { "" } else { "s" });
+        let actions = move |_: &gpui_kit::base::text::CodeBlock, _: &mut Window, _: &mut App| {
+            let panel = panel.clone();
+            let code_text = code_text.clone();
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .text_size(px(11.))
+                .text_color(muted)
+                .child(label.clone())
+                .child(div().opacity(0.7).child(size.clone()))
+                .when(long, |d| {
+                    d.child(
+                        div()
+                            .id(entry_id("code-fold", thread, i, k))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(18.))
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .child(icon(if open { icons::CHEVRON_DOWN } else { icons::CHEVRON_RIGHT }, 12.).text_color(muted))
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                panel.update(cx, |this, cx| this.toggle_code(thread, i, k, cx)).ok();
+                            }),
+                    )
+                })
+                .child(
+                    div()
+                        .id(entry_id("code-copy", thread, i, k))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(18.))
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg))
+                        .child(icon(icons::COPY, 12.).text_color(muted))
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            cx.write_to_clipboard(ClipboardItem::new_string(code_text.clone()));
+                        }),
+                )
+        };
+        let block = TextView::markdown(entry_id("code-body", thread, i, k), SharedString::from(format!("{fence}{lang}\n{shown}\n{fence}")))
+            .style(style.clone())
+            .selectable(true)
+            .code_block_actions(actions);
+        div()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .min_w_0()
+            .child(block)
+            .when(long && !open, |d| {
+                d.child(
+                    div()
+                        .id(entry_id("code-more", thread, i, k))
+                        .text_size(px(11.))
+                        .text_color(theme.description)
+                        .cursor_pointer()
+                        .hover(|s| s.text_color(theme.foreground))
+                        .child(format!("… +{} lines (click to expand)", lines - CODE_FOLD_LINES))
+                        .on_click(cx.listener(move |this, _, _, cx| this.toggle_code(thread, i, k, cx))),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// Opens or folds a long code block in a reply.
+    fn toggle_code(&mut self, thread: u64, i: usize, k: usize, cx: &mut Context<Self>) {
+        if !self.expanded_code.remove(&(thread, i, k)) {
+            self.expanded_code.insert((thread, i, k));
         }
-        block.into_any_element()
+        cx.notify();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1775,6 +2010,7 @@ fn placeholder(thread: &Thread) -> Thread {
         slash_commands: Vec::new(),
         session_id: None,
         load_session: false,
+        replaying: false,
         _events: None,
     }
 }
@@ -1821,6 +2057,7 @@ mod tests {
             slash_commands: Vec::new(),
             session_id: None,
             load_session: false,
+            replaying: false,
             _events: None,
         }
     }
@@ -1936,5 +2173,29 @@ mod tests {
         assert_eq!(summary(tool(ToolKind::Search, "Find `*.rs`", serde_json::json!({"pattern": "*.rs"}))), ("Glob".into(), "*.rs".into()));
         assert_eq!(summary(tool(ToolKind::Search, "grep foo", serde_json::json!({"pattern": "foo"}))), ("Grep".into(), "foo".into()));
         assert_eq!(summary(tool(ToolKind::Other, "TodoWrite", serde_json::json!({}))), ("TodoWrite".into(), String::new()));
+    }
+
+    #[test]
+    fn a_kept_transcript_reads_back_as_it_was() {
+        let tool = Tool {
+            id: "t".into(),
+            title: "Run".into(),
+            kind: ToolKind::Execute,
+            status: ToolCallStatus::Failed,
+            text: "out".into(),
+            diffs: Vec::new(),
+            raw_input: Some(serde_json::json!({"command": "ls"})),
+            open: true,
+        };
+        let entries = vec![Entry::User("u".into()), Entry::Agent("a".into()), Entry::Thought { text: "t".into(), open: true }, Entry::Tool(tool), Entry::Plan(Vec::new()), Entry::Notice("n".into())];
+        let saved = saved_entries(&entries);
+        assert_eq!(saved.len(), 5, "plans are left out");
+        let back: Vec<Entry> = saved.iter().map(restored_entry).collect();
+        assert!(matches!(&back[3], Entry::Tool(t) if t.kind == ToolKind::Execute && t.status == ToolCallStatus::Failed && t.text == "out" && t.raw_input == Some(serde_json::json!({"command": "ls"}))));
+        assert!(matches!(&back[4], Entry::Notice(n) if n == "n"));
+        // Only the last ones are kept.
+        let many: Vec<Entry> = (0..SAVED_ENTRIES + 5).map(|i| Entry::User(i.to_string())).collect();
+        let kept = saved_entries(&many);
+        assert_eq!((kept.len(), &kept[0]), (SAVED_ENTRIES, &SavedEntry::User { text: "5".into() }));
     }
 }

@@ -2230,6 +2230,7 @@ impl Project {
     }
 
     pub fn tab_state(&self, cx: &gpui::App) -> TabState {
+        let (agent_threads, active_agent_thread) = self.agent_panel.read(cx).saved_threads();
         TabState {
             host: self.backend.host().map(str::to_string),
             path: self.backend.root().to_path_buf(),
@@ -2263,6 +2264,8 @@ impl Project {
                 .collect(),
             active_space: self.active_space,
             explorer_root: Some(self.explorer.read(cx).root().to_path_buf()),
+            agent_threads,
+            active_agent_thread,
         }
     }
 
@@ -2291,6 +2294,7 @@ impl Project {
         self.show_agent = state.show_agent;
         self.files_width = state.files_width.clamp(MIN_FILES, MAX_FILES);
         self.agent_width = state.agent_width.clamp(MIN_AGENT, MAX_AGENT);
+        self.agent_panel.update(cx, |p, cx| p.restore_threads(&state.agent_threads, state.active_agent_thread, cx));
         self.set_diff_mode(if state.inline { DiffMode::Inline } else { DiffMode::SideBySide }, cx);
         self.file_list.update(cx, |list, cx| list.set_tree(state.tree, cx));
         self.set_left_view(if state.explorer { LeftView::Explorer } else { LeftView::SourceControl }, cx);
@@ -3977,6 +3981,99 @@ mod tests {
         vcx.update(|_, cx| project.update(cx, |p, cx| p.toggle_zoom(first, cx)));
         vcx.update(|window, cx| project.update(cx, |p, cx| p.split(Axis::Column, window, cx)));
         assert_eq!(vcx.update(|_, cx| project.read(cx).space().zoomed), None);
+        drop(vcx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn agent_threads_are_kept_across_launches(cx: &mut TestAppContext) {
+        use crate::agent_panel::{Entry, Status};
+        let (first, mut vcx, dir) = project(cx, "agent-keep");
+        let panel = vcx.update(|_, cx| first.read(cx).agent_panel.clone());
+        vcx.update(|_, cx| panel.update(cx, |p, cx| p.show_entries(vec![Entry::User("hi".into()), Entry::Agent("Hello **there**".into())], cx)));
+        // Saved with the layout, through the session file.
+        let state = vcx.update(|_, cx| first.read(cx).tab_state(cx));
+        let file = dir.join("session.toml");
+        scry_core::session::Session { tabs: vec![state], ..Default::default() }.save_to(&file).unwrap();
+        let restored = scry_core::session::Session::load_from(&file).tabs.remove(0);
+        assert_eq!(restored.agent_threads.len(), 1);
+        assert_eq!(restored.active_agent_thread, Some(0));
+
+        // A new launch shows the thread, its agent not started until it's used.
+        let (again, mut vcx2, dir2) = project(cx, "agent-keep-2");
+        vcx2.update(|window, cx| again.update(cx, |p, cx| p.apply_tab_state(&restored, window, cx)));
+        vcx2.update(|_, cx| {
+            let panel = again.read(cx).agent_panel.read(cx);
+            let thread = panel.thread().expect("the kept thread");
+            assert_eq!(thread.status, Status::Saved);
+            assert!(matches!(&thread.entries[..], [Entry::User(u), Entry::Agent(a)] if u == "hi" && a == "Hello **there**"));
+        });
+
+        // Sending to it starts its agent (the fake one, which can't load sessions: a new one),
+        // and the prompt runs once it's ready.
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests-data/fake_acp_agent.py");
+        let mut restored = restored;
+        restored.agent_threads[0].agent = "Fake".into();
+        let (third, mut vcx3, dir3) = project(cx, "agent-keep-3");
+        let panel = vcx3.update(|window, cx| {
+            cx.global_mut::<crate::settings::Settings>().config.agents =
+                vec![scry_core::AgentConfig { name: "Fake".into(), command: "python3".into(), args: vec![script.into()], env: Default::default() }];
+            third.update(cx, |p, cx| p.apply_tab_state(&restored, window, cx));
+            let panel = third.read(cx).agent_panel.clone();
+            panel.update(cx, |p, cx| p.resolve_agents(cx));
+            panel
+        });
+        let wait_for = |vcx: &mut VisualTestContext, what: &str, done: &dyn Fn(&crate::agent_panel::AgentPanel) -> bool| {
+            for _ in 0..200 {
+                vcx.run_until_parked();
+                if vcx.update(|_, cx| done(panel.read(cx))) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            panic!("timed out waiting for {what}");
+        };
+        wait_for(&mut vcx3, "agents", &|p| p.agents().is_some());
+        let file = dir3.join("notes.txt");
+        std::fs::write(&file, "kept").unwrap();
+        vcx3.update(|window, cx| panel.update(cx, |p, cx| p.send_text(&file.to_string_lossy(), window, cx)));
+        wait_for(&mut vcx3, "the reply", &|p| p.thread().is_some_and(|t| t.entries.iter().any(|e| matches!(e, Entry::Agent(a) if a.contains("file says: kept")))));
+        vcx3.update(|_, cx| {
+            let thread = panel.read(cx).thread().unwrap();
+            let users = thread.entries.iter().filter(|e| matches!(e, Entry::User(_))).count();
+            assert_eq!(users, 2, "the kept message and the new one");
+            assert!(matches!(&thread.entries[0], Entry::User(u) if u == "hi"));
+        });
+        drop((vcx, vcx2, vcx3));
+        let _ = std::fs::remove_dir_all(&dir3);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[gpui::test]
+    fn text_in_an_agent_thread_can_be_selected_and_copied(cx: &mut TestAppContext) {
+        use crate::agent_panel::Entry;
+        use gpui::{Modifiers, MouseButton, point};
+        let (project, mut vcx, dir) = project(cx, "agent-select");
+        let panel = vcx.update(|_, cx| project.read(cx).agent_panel.clone());
+        vcx.update(|_, cx| panel.update(cx, |p, cx| p.show_entries(vec![Entry::User("hi".into()), Entry::Agent("Hello selectable world".into())], cx)));
+        vcx.update(|window, cx| project.update(cx, |p, cx| p.focus_agent(window, cx)));
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let bounds = vcx.debug_bounds("agent-reply-1").expect("the reply is drawn");
+        // Drag across the reply's first line, then ⌘C.
+        let y = bounds.origin.y + px(8.);
+        let (from, to) = (point(bounds.origin.x + px(1.), y), point(bounds.right() - px(1.), y));
+        vcx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+        vcx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::default());
+        vcx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("cmd-c");
+        let copied = vcx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()));
+        assert_eq!(copied.as_deref(), Some("Hello selectable world"));
         drop(vcx);
         let _ = std::fs::remove_dir_all(&dir);
     }

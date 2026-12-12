@@ -102,7 +102,9 @@ const SEPARATOR_SPACE: f32 = 5.0;
 /// The `+` button and the room before it.
 /// A tab's × button (and the unsaved dot's place).
 pub const CLOSE_SIZE: f32 = 20.0;
-const NEW_TAB_SPACE: f32 = 24.0 + card_tabs::END_PADDING;
+/// The round `+` button, as big as the agent panel's.
+const NEW_TAB_SIZE: f32 = 28.0;
+const NEW_TAB_SPACE: f32 = NEW_TAB_SIZE + card_tabs::END_PADDING;
 
 /// Each pill's width: an equal share of `available`, between the narrowest and widest.
 pub fn pill_width(available: f32, tabs: usize) -> f32 {
@@ -243,9 +245,9 @@ impl Render for TabStrip {
                     .flex_none()
                     .items_center()
                     .justify_center()
-                    .size(px(24.))
+                    .size(px(NEW_TAB_SIZE))
                     .ml(px(card_tabs::END_PADDING))
-                    .rounded_md()
+                    .rounded_full()
                     .cursor_pointer()
                     .hover(|s| s.bg(theme.button_hover_bg))
                     .child(icon(icons::ADD, 16.).text_color(theme.description))

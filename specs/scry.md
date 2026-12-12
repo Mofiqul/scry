@@ -1256,7 +1256,12 @@ or hides it (5.2); ⌘L opens it with the prompt box focused.
   ([`client-server.md`](client-server.md) 4.8), in the project's folder; with no server they run
   locally. Like language servers they end when the client detaches; a thread whose agent ended
   keeps its transcript and offers **Continue**, which starts the agent again in the same session
-  (ACP `session/load`) when the agent can load sessions, else in a new one
+  (ACP `session/load`) when the agent can load sessions, else in a new one; what the agent
+  replays while loading isn't added again
+- Threads are kept across restarts, with the project's layout (spec 3.4): each one's agent (by
+  name), folder, title, session and transcript (its last 300 entries; plans and answered
+  questions left out). A kept thread shows its transcript; its agent starts on the next prompt,
+  in the same session when it can load it, and takes the prompt once ready
 - An agent that fails to start or exits shows why in its thread (the last lines it wrote to
   stderr)
 
@@ -1309,5 +1314,5 @@ edited plan.
 
 ### 14.4 Later
 
-Agents that outlive a detach (held by the server like terminals), threads kept across restarts
-(titles and transcripts in the session), `terminal/*` as terminal panes, images in the prompt.
+Agents that outlive a detach (held by the server like terminals), `terminal/*` as terminal
+panes, images in the prompt.

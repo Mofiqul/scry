@@ -25,6 +25,7 @@ actions!(
         ToggleFileList,
         ToggleAgentPanel,
         FocusAgentPrompt,
+        CopyAgentSelection,
         ShowExplorer,
         ShowSourceControl,
         SaveFile,
@@ -142,6 +143,11 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-n", NewAgentThread, Some("AgentPanel")),
         KeyBinding::new("cmd-e", EditAgentPlan, Some("AgentPanel")),
         KeyBinding::new("cmd-enter", ApproveAgentPlan, Some("AgentPanel")),
+        // Text selected in a thread (14.2), while the thread (not the prompt) has focus.
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-c", CopyAgentSelection, Some("AgentThread")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-c", CopyAgentSelection, Some("AgentThread")),
         // The prompt's `@` / `/` list (14.2): bound at the text area's own level so these win over
         // its own keys, only while the list is open.
         KeyBinding::new("down", CompletionNext, Some("AgentCompleting > Input")),

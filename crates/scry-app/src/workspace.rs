@@ -1,4 +1,5 @@
-//! The window: title bar with the project tabs, above the active project (spec 4.3, 4.4).
+//! The window: title bar with the project switcher and the active project's tabs, above the
+//! active project (spec 4.3, 4.4).
 
 use std::path::{Path, PathBuf};
 
@@ -12,15 +13,17 @@ use crate::actions::*;
 use crate::backend::Backend;
 use crate::hosts::{Hosts, Location};
 use crate::server_picker::{ServerPicker, ServerPickerEvent};
-use crate::project::{DiffMode, Project};
+use crate::editor_groups::{Axis, Direction};
+use crate::project::{DiffMode, LeftView, Project};
+use crate::project_switcher::{ProjectInfo, ProjectSwitcher, ProjectSwitcherEvent};
 use crate::tab_strip::{TabInfo, TabStrip};
 use crate::icons::{self, icon};
 use crate::settings::Fonts;
 use crate::theme::Theme;
 
-/// Height of the title bar (it holds the project tabs), VS Code's 35 px; the traffic lights are
-/// centred in it.
-pub const TITLE_BAR_HEIGHT: f32 = 35.0;
+/// Height of the title bar (it holds the tabs), 40 px; the traffic lights are centred
+/// in it.
+pub const TITLE_BAR_HEIGHT: f32 = 40.0;
 /// Room left of the first tab for the traffic lights.
 const TRAFFIC_LIGHT_SPACE: f32 = 76.0;
 
@@ -40,6 +43,14 @@ pub struct Workspace {
     connecting: std::collections::HashMap<String, Vec<(Location, Option<TabState>)>>,
     /// File → Open Remote… (client-server.md 6.6), while it's showing.
     server_picker: Option<Entity<ServerPicker>>,
+    /// The project switcher's list (spec 4.5), while it's showing.
+    project_switcher: Option<Entity<ProjectSwitcher>>,
+    /// The left pane tabs' raised background: the pill it's at, and its slide there (spec 4.9).
+    left_tab_at: Option<usize>,
+    left_tab_glide: Option<(f32, crate::motion::Motion)>,
+    /// The agent panel's tabs scroll like the project's; the active one is brought into view.
+    agent_tabs_scroll: gpui::ScrollHandle,
+    agent_tab_shown: std::cell::Cell<Option<usize>>,
 }
 
 impl Workspace {
@@ -54,8 +65,15 @@ impl Workspace {
 
         let weak = cx.entity().downgrade();
         let tab_strip = cx.new(|_| TabStrip::new(weak));
-        // The tab strip redraws whenever the workspace changes (tabs added, closed, activated).
-        cx.observe_self(|this, cx| this.tab_strip.update(cx, |_, cx| cx.notify())).detach();
+        // The tab strip and the project switcher redraw whenever the workspace changes (projects
+        // and tabs added, closed, activated, retitled).
+        cx.observe_self(|this, cx| {
+            this.tab_strip.update(cx, |_, cx| cx.notify());
+            if let Some(switcher) = this.project_switcher.clone() {
+                switcher.update(cx, |_, cx| cx.notify());
+            }
+        })
+        .detach();
 
         // Save the session as it changes (debounced), and once more on quit.
         cx.observe_self(|this, cx| this.schedule_save(cx)).detach();
@@ -83,6 +101,11 @@ impl Workspace {
             _save_task: None,
             connecting: Default::default(),
             server_picker: None,
+            project_switcher: None,
+            left_tab_at: None,
+            left_tab_glide: None,
+            agent_tabs_scroll: gpui::ScrollHandle::new(),
+            agent_tab_shown: Default::default(),
         }
     }
 
@@ -186,26 +209,122 @@ impl Workspace {
         self.projects.get(self.active)
     }
 
-    /// Tab labels for the tab strip, plus the active index.
-    pub fn tab_infos(&self, cx: &gpui::App) -> (Vec<TabInfo>, usize) {
-        let tabs = self
+    /// The project switcher's rows, plus the active index.
+    pub fn project_infos(&self, cx: &gpui::App) -> (Vec<ProjectInfo>, usize) {
+        let projects = self
             .projects
             .iter()
             .map(|p| {
                 let p = p.read(cx);
-                TabInfo {
-                    name: p.name(),
+                ProjectInfo {
+                    name: p.backend.name(),
+                    host: p.backend.host().map(str::to_string),
+                    path: p.backend.root().to_string_lossy().into_owned(),
                     branch: p.branch(),
                     changes: p.change_count,
                     activity: p.has_unseen_activity,
                 }
             })
             .collect();
-        (tabs, self.active)
+        (projects, self.active)
     }
 
-    /// Opens the repository containing `path` (or an `ssh://` location) as a tab, or focuses its
-    /// tab if already open.
+    /// The active project's tabs for the tab strip, plus the one on screen.
+    pub fn space_infos(&self, cx: &gpui::App) -> Option<(Vec<TabInfo>, usize)> {
+        self.active_project().map(|p| p.read(cx).space_infos(cx))
+    }
+
+    /// ⌘T / `+`: a new tab with a terminal in the active project (spec 9.8).
+    pub fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(project) = self.active_project().cloned() {
+            project.update(cx, |p, cx| p.new_tab(window, cx));
+        }
+    }
+
+    pub fn activate_space(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(project) = self.active_project().cloned() {
+            project.update(cx, |p, cx| p.activate_space(index, window, cx));
+        }
+    }
+
+    /// A tab dragged onto another (spec 4.5).
+    pub fn move_space(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+        self.with_active(cx, |p, cx| p.move_space(from, to, cx));
+    }
+
+    /// A pane dropped on a tab (spec 9.8).
+    pub fn move_pane_to_space(&mut self, pane: crate::editor_groups::GroupId, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(project) = self.active_project().cloned() {
+            project.update(cx, |p, cx| {
+                p.move_pane_to_space(pane, index, cx);
+                p.focus_editor_area(window, cx);
+            });
+        }
+    }
+
+    pub fn close_space(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(project) = self.active_project().cloned() {
+            project.update(cx, |p, cx| p.close_space(index, window, cx));
+        }
+    }
+
+    // MARK: Project switcher (spec 4.5)
+
+    /// The round button: shows (or hides) the list of projects.
+    fn toggle_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.project_switcher.take().is_some() {
+            self.focus_active(window, cx);
+            cx.notify();
+            return;
+        }
+        let weak = cx.entity().downgrade();
+        let (projects, active) = self.project_infos(cx);
+        let switcher = cx.new(|cx| ProjectSwitcher::new(weak, &projects, active, cx));
+        cx.subscribe_in(&switcher, window, Self::on_switcher_event).detach();
+        switcher.update(cx, |s, cx| s.focus(window, cx));
+        self.project_switcher = Some(switcher);
+        cx.notify();
+    }
+
+    fn close_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.project_switcher = None;
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    /// Keyboard focus back in the active project (its focused pane).
+    fn focus_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.active_project().cloned() {
+            Some(project) => project.update(cx, |p, cx| p.focus_editor_area(window, cx)),
+            None => window.focus(&self.focus_handle, cx),
+        }
+    }
+
+    fn on_switcher_event(&mut self, _: &Entity<ProjectSwitcher>, event: &ProjectSwitcherEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event.clone() {
+            ProjectSwitcherEvent::Dismiss => self.close_switcher(window, cx),
+            ProjectSwitcherEvent::Activate(index) => {
+                self.activate(index, cx);
+                self.close_switcher(window, cx);
+            }
+            ProjectSwitcherEvent::Close(index) => self.close(index, window, cx),
+            ProjectSwitcherEvent::Open(location) => {
+                self.close_switcher(window, cx);
+                self.open_location(location, None, window, cx);
+            }
+            ProjectSwitcherEvent::OpenFolder => {
+                self.close_switcher(window, cx);
+                self.prompt_open(window, cx);
+            }
+            ProjectSwitcherEvent::OpenRemote => {
+                self.close_switcher(window, cx);
+                self.open_remote(&OpenRemote, window, cx);
+            }
+        }
+    }
+
+    /// Opens the folder `path` (or an `ssh://` location) as a tab, or focuses its tab if already
+    /// open.
     pub fn open_path(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
         self.open_location(Location::parse(path), None, window, cx);
     }
@@ -236,18 +355,24 @@ impl Workspace {
             self.activate(index, cx);
             return;
         }
-        if let Some(host) = backend.host() {
-            // The server and folder join the saved list (6.6).
-            let mut servers = scry_core::servers::Servers::load();
-            servers.note_opened(host, &backend.root().to_string_lossy());
-            servers.save();
+        // The folder joins its server's recent list (client-server.md 6.6).
+        let mut servers = scry_core::servers::Servers::load();
+        match backend.host() {
+            Some(host) => servers.note_opened(host, &backend.root().to_string_lossy()),
+            None => servers.note_opened_local(&backend.root().to_string_lossy()),
         }
+        servers.save();
         let project = cx.new(|cx| Project::new(backend, window, cx));
         cx.observe(&project, |_, _, cx| cx.notify()).detach();   // title and tabs follow project state
-        if let Some(state) = &state {
-            project.update(cx, |p, cx| p.apply_tab_state(state, window, cx));
+        // The agent panel's thread tabs are in the title bar (spec 14.2).
+        let panel = project.read(cx).agent_panel.clone();
+        cx.observe(&panel, |_, _, cx| cx.notify()).detach();
+        // A project opens on its terminal (spec 12.1).
+        match &state {
+            Some(state) => project.update(cx, |p, cx| p.apply_tab_state(state, window, cx)),
+            None => project.update(cx, |p, cx| p.place_terminals(window, cx)),
         }
-        project.update(cx, |p, cx| p.focus_file_list(window, cx));
+        project.update(cx, |p, cx| p.focus_editor_area(window, cx));
         self.projects.push(project);
         self.activate(self.projects.len() - 1, cx);
     }
@@ -565,7 +690,7 @@ impl Workspace {
     fn on_open(&mut self, _: &OpenProject, window: &mut Window, cx: &mut Context<Self>) {
         self.prompt_open(window, cx);
     }
-    /// ⌘W: the active editor tab, or the project tab once it has none.
+    /// ⌘W: the focused pane, or the project once it has none.
     fn on_close(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
         let closed_editor = self
             .active_project()
@@ -578,24 +703,28 @@ impl Workspace {
     fn on_save_file(&mut self, _: &SaveFile, _: &mut Window, cx: &mut Context<Self>) {
         self.with_active(cx, |p, cx| p.save_active(cx));
     }
-    fn on_next_editor_tab(&mut self, _: &NextEditorTab, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(project) = self.active_project().cloned() {
-            project.update(cx, |p, cx| p.cycle_editor_tabs(true, window, cx));
-        }
-    }
-    fn on_previous_editor_tab(&mut self, _: &PreviousEditorTab, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(project) = self.active_project().cloned() {
-            project.update(cx, |p, cx| p.cycle_editor_tabs(false, window, cx));
-        }
-    }
-    fn on_next(&mut self, _: &NextTab, _: &mut Window, cx: &mut Context<Self>) {
+    /// ⌃Tab / ⌃⇧Tab: the next or previous project (spec 5.1).
+    fn on_next_project(&mut self, _: &NextProject, window: &mut Window, cx: &mut Context<Self>) {
         if !self.projects.is_empty() {
             self.activate((self.active + 1) % self.projects.len(), cx);
+            self.focus_active(window, cx);
         }
     }
-    fn on_previous(&mut self, _: &PreviousTab, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_previous_project(&mut self, _: &PreviousProject, window: &mut Window, cx: &mut Context<Self>) {
         if !self.projects.is_empty() {
             self.activate((self.active + self.projects.len() - 1) % self.projects.len(), cx);
+            self.focus_active(window, cx);
+        }
+    }
+    /// ⌘⇧] / ⌘⇧[: the active project's next or previous tab.
+    fn on_next(&mut self, _: &NextTab, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(project) = self.active_project().cloned() {
+            project.update(cx, |p, cx| p.cycle_spaces(true, window, cx));
+        }
+    }
+    fn on_previous(&mut self, _: &PreviousTab, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(project) = self.active_project().cloned() {
+            project.update(cx, |p, cx| p.cycle_spaces(false, window, cx));
         }
     }
     fn on_toggle_files(&mut self, _: &ToggleFileList, window: &mut Window, cx: &mut Context<Self>) {
@@ -614,11 +743,24 @@ impl Workspace {
     fn on_toggle_agent(&mut self, _: &ToggleAgentPanel, window: &mut Window, cx: &mut Context<Self>) {
         self.with_active(cx, |p, cx| p.toggle_agent(window, cx));
     }
+    fn on_focus_agent(&mut self, _: &FocusAgentPrompt, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_active(cx, |p, cx| p.focus_agent(window, cx));
+    }
     fn on_side_by_side(&mut self, _: &ShowSideBySide, _: &mut Window, cx: &mut Context<Self>) {
         self.with_active(cx, |p, cx| p.set_diff_mode(DiffMode::SideBySide, cx));
     }
     fn on_inline(&mut self, _: &ShowInline, _: &mut Window, cx: &mut Context<Self>) {
         self.with_active(cx, |p, cx| p.set_diff_mode(DiffMode::Inline, cx));
+    }
+    fn split(&mut self, axis: Axis, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(project) = self.active_project().cloned() {
+            project.update(cx, |p, cx| p.split(axis, window, cx));
+        }
+    }
+    fn focus_group(&mut self, direction: Direction, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(project) = self.active_project().cloned() {
+            project.update(cx, |p, cx| p.focus_group(direction, window, cx));
+        }
     }
     fn on_toggle_diff_mode(&mut self, _: &ToggleDiffMode, _: &mut Window, cx: &mut Context<Self>) {
         self.with_active(cx, |p, cx| {
@@ -635,8 +777,28 @@ impl Focusable for Workspace {
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx).clone();
+        // The left pane tabs' raised background slides to the shown view, and the title bar
+        // follows a side pane growing or shrinking (spec 4.9).
+        if let Some(project) = self.active_project() {
+            let project = project.read(cx);
+            let at = if project.left_view == LeftView::Explorer { 0 } else { 1 };
+            if self.left_tab_glide.as_ref().is_some_and(|(_, motion)| motion.done()) {
+                self.left_tab_glide = None;
+            }
+            if crate::motion::enabled(cx)
+                && let Some(previous) = self.left_tab_at
+                && previous != at
+            {
+                let drawn = previous as f32 + left_glide_left(self.left_tab_glide.as_ref());
+                self.left_tab_glide = Some((drawn - at as f32, crate::motion::Motion::new(crate::motion::TAB)));
+            }
+            self.left_tab_at = Some(at);
+            if self.left_tab_glide.is_some() || project.side_motion_running() {
+                window.request_animation_frame();
+            }
+        }
 
         let body = match self.active_project() {
             Some(project) => project.clone().into_any_element(),
@@ -653,24 +815,26 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_close))
             .on_action(cx.listener(Self::on_next))
             .on_action(cx.listener(Self::on_previous))
-            .on_action(cx.listener(|this, _: &ActivateTab1, _, cx| this.activate(0, cx)))
-            .on_action(cx.listener(|this, _: &ActivateTab2, _, cx| this.activate(1, cx)))
-            .on_action(cx.listener(|this, _: &ActivateTab3, _, cx| this.activate(2, cx)))
-            .on_action(cx.listener(|this, _: &ActivateTab4, _, cx| this.activate(3, cx)))
-            .on_action(cx.listener(|this, _: &ActivateTab5, _, cx| this.activate(4, cx)))
-            .on_action(cx.listener(|this, _: &ActivateTab6, _, cx| this.activate(5, cx)))
-            .on_action(cx.listener(|this, _: &ActivateTab7, _, cx| this.activate(6, cx)))
-            .on_action(cx.listener(|this, _: &ActivateTab8, _, cx| this.activate(7, cx)))
-            .on_action(cx.listener(|this, _: &ActivateLastTab, _, cx| {
-                let last = this.projects.len().saturating_sub(1);
-                this.activate(last, cx)
+            .on_action(cx.listener(|this, _: &ActivateTab1, window, cx| this.activate_space(0, window, cx)))
+            .on_action(cx.listener(|this, _: &ActivateTab2, window, cx| this.activate_space(1, window, cx)))
+            .on_action(cx.listener(|this, _: &ActivateTab3, window, cx| this.activate_space(2, window, cx)))
+            .on_action(cx.listener(|this, _: &ActivateTab4, window, cx| this.activate_space(3, window, cx)))
+            .on_action(cx.listener(|this, _: &ActivateTab5, window, cx| this.activate_space(4, window, cx)))
+            .on_action(cx.listener(|this, _: &ActivateTab6, window, cx| this.activate_space(5, window, cx)))
+            .on_action(cx.listener(|this, _: &ActivateTab7, window, cx| this.activate_space(6, window, cx)))
+            .on_action(cx.listener(|this, _: &ActivateTab8, window, cx| this.activate_space(7, window, cx)))
+            .on_action(cx.listener(|this, _: &ActivateLastTab, window, cx| {
+                let last = this.active_project().map_or(0, |p| p.read(cx).spaces.len().saturating_sub(1));
+                this.activate_space(last, window, cx)
             }))
+            .on_action(cx.listener(|this, _: &NewTab, window, cx| this.new_tab(window, cx)))
+            .on_action(cx.listener(Self::on_next_project))
+            .on_action(cx.listener(Self::on_previous_project))
             .on_action(cx.listener(Self::on_toggle_files))
             .on_action(cx.listener(Self::on_toggle_agent))
+            .on_action(cx.listener(Self::on_focus_agent))
             .on_action(cx.listener(Self::on_show_explorer))
             .on_action(cx.listener(Self::on_save_file))
-            .on_action(cx.listener(Self::on_next_editor_tab))
-            .on_action(cx.listener(Self::on_previous_editor_tab))
             .on_action(cx.listener(Self::on_show_source_control))
             .on_action(cx.listener(Self::on_side_by_side))
             .on_action(cx.listener(Self::on_inline))
@@ -690,16 +854,30 @@ impl Render for Workspace {
                     project.update(cx, |p, cx| p.toggle_terminal_focus(window, cx));
                 }
             }))
+            .on_action(cx.listener(|this, _: &NewTerminal, window, cx| this.new_tab(window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleZoomPane, _, cx| {
+                this.with_active(cx, |p, cx| {
+                    let id = p.active_group();
+                    p.toggle_zoom(id, cx);
+                })
+            }))
+            .on_action(cx.listener(|this, _: &ClearTerminal, _, cx| this.with_active(cx, |p, cx| p.clear_terminal(cx))))
+            .on_action(cx.listener(|this, _: &SplitRight, window, cx| this.split(Axis::Row, window, cx)))
+            .on_action(cx.listener(|this, _: &SplitDown, window, cx| this.split(Axis::Column, window, cx)))
+            .on_action(cx.listener(|this, _: &FocusGroupLeft, window, cx| this.focus_group(Direction::Left, window, cx)))
+            .on_action(cx.listener(|this, _: &FocusGroupRight, window, cx| this.focus_group(Direction::Right, window, cx)))
+            .on_action(cx.listener(|this, _: &FocusGroupUp, window, cx| this.focus_group(Direction::Up, window, cx)))
+            .on_action(cx.listener(|this, _: &FocusGroupDown, window, cx| this.focus_group(Direction::Down, window, cx)))
             .on_action(cx.listener(|this, _: &FocusFileList, window, cx| {
                 if let Some(project) = this.active_project().cloned() {
                     project.update(cx, |p, cx| p.focus_file_list(window, cx));
                 }
             }))
             .on_action(cx.listener(|this, _: &NextChange, _, cx| {
-                this.with_active(cx, |p, cx| p.diff_view.update(cx, |v, cx| v.next_change(cx)))
+                this.with_active(cx, |p, cx| p.group().diff_view.update(cx, |v, cx| v.next_change(cx)))
             }))
             .on_action(cx.listener(|this, _: &PreviousChange, _, cx| {
-                this.with_active(cx, |p, cx| p.diff_view.update(cx, |v, cx| v.previous_change(cx)))
+                this.with_active(cx, |p, cx| p.group().diff_view.update(cx, |v, cx| v.previous_change(cx)))
             }))
             .on_action(cx.listener(|this, _: &GoToFile, window, cx| {
                 if let Some(project) = this.active_project().cloned() {
@@ -719,7 +897,7 @@ impl Render for Workspace {
             .text_color(theme.foreground)
             .bg(theme.window_bg)
             .relative()
-            .child(self.render_title_bar(&theme, cx))
+            .child(self.render_title_bar(&theme, window, cx))
             .child(div().flex().flex_col().flex_1().min_h_0().child(body))
             .when_some(self.server_picker.clone(), |d, picker| {
                 d.child(
@@ -727,15 +905,47 @@ impl Render for Workspace {
                         .with_priority(2),
                 )
             })
+            // Under its button (spec 4.5).
+            .when_some(self.project_switcher.clone(), |d, switcher| {
+                d.child(gpui::deferred(div().absolute().top(px(TITLE_BAR_HEIGHT + 2.)).left(px(TRAFFIC_LIGHT_SPACE)).child(switcher)).with_priority(2))
+            })
     }
 }
 
 impl Workspace {
-    fn render_title_bar(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_title_bar(&self, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let width = f32::from(window.viewport_size().width);
         let active = self.active_project().map(|p| p.read(cx));
-        let (files_on, agent_on, mode) = active
-            .map(|p| (p.show_files, p.show_agent, p.diff_mode))
-            .unwrap_or((true, true, DiffMode::SideBySide));
+        // Above the left pane while it's shown: its tabs, and the project's tabs after it (4.4).
+        // The part above the left pane follows its drawn width (it grows and shrinks, spec 4.9).
+        let left = active.map(|p| (p.files_drawn(width), p.files_width(), p.left_view)).filter(|(drawn, _, _)| *drawn > 0.5);
+        let (files_on, agent_on) = active.map(|p| (p.show_files, p.show_agent)).unwrap_or((true, true));
+        let agent = active.map(|p| (p.agent_drawn_now(width), p.agent_panel.clone())).filter(|(drawn, _)| *drawn > 0.5);
+        // Another project's repository changed in the background.
+        let activity = self.projects.iter().any(|p| p.read(cx).has_unseen_activity);
+        let switcher_open = self.project_switcher.is_some();
+
+        // The project switcher's round button, an icon alone (spec 4.5).
+        let switcher = div()
+            .id("project-switcher-button")
+            .relative()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(px(TITLE_BUTTON))
+            .mr(px(crate::card_tabs::END_PADDING))
+            .rounded_full()
+            .border_1()
+            .border_color(theme.card_border)
+            .cursor_pointer()
+            .when(switcher_open, |d| d.bg(theme.button_hover_bg))
+            .hover(|s| s.bg(theme.button_hover_bg))
+            .child(icon(icons::LAYERS, 16.).text_color(if switcher_open { theme.foreground } else { theme.description }))
+            .when(activity, |d| {
+                d.child(div().absolute().top(px(-1.)).right(px(-1.)).child(icon(icons::CIRCLE_FILLED, 8.).text_color(theme.focus_border)))
+            })
+            .on_click(cx.listener(|this, _, window, cx| this.toggle_switcher(window, cx)));
 
         div()
             .id("title-bar")
@@ -745,17 +955,49 @@ impl Workspace {
             .items_center()
             .h(px(TITLE_BAR_HEIGHT))
             .bg(theme.title_bar)
-            // The project tabs' bar border (spec 4.5); the active tab covers it.
+            // The tabs' bar border (spec 4.5); the active tab covers it.
             .child(crate::card_tabs::bottom_border(theme))
-            // Double-click zooms, like a native title bar.
-            .on_click(|event, window, _| {
-                if event.click_count() == 2 {
-                    window.titlebar_double_click();
+            .child({
+                // The traffic lights, toggle left pane and the project switcher (spec 4.4), then
+                // the left pane's tabs when it's shown, in a part as wide as the pane.
+                let toggle = title_button(theme, "toggle-files",
+                    if files_on { icons::LAYOUT_SIDEBAR_LEFT } else { icons::LAYOUT_SIDEBAR_LEFT_OFF }, files_on,
+                    cx.listener(|this, _, window, cx| this.with_active(cx, |p, cx| p.toggle_files(window, cx))));
+                let lead = div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .h_full()
+                    .child(window_drag_area(div().flex_none().w(px(TRAFFIC_LIGHT_SPACE)).h_full()))
+                    .child(toggle)
+                    .child(div().w(px(4.)))
+                    .child(switcher);
+                match left {
+                    // As wide as the pane, never narrower than the buttons (so it meets the bare
+                    // buttons seamlessly as the pane closes); its tabs fade with the pane.
+                    Some((drawn, files_width, view)) => div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .h_full()
+                        .map(|d| {
+                            if (drawn - files_width).abs() < 0.5 {
+                                // Settled: at least the pane's width, more if its tabs need it.
+                                d.min_w(px(files_width + 1.))
+                            } else {
+                                d.w(px((drawn + 1.).max(LEAD_WIDTH))).overflow_hidden()
+                            }
+                        })
+                        .border_r_1()
+                        .border_color(theme.card_border)
+                        .child(lead)
+                        .child(div().flex_none().opacity((drawn / files_width).clamp(0., 1.)).child(self.render_left_tabs(view, theme, cx)))
+                        .child(window_drag_area(div().flex_1().h_full())),
+                    None => lead,
                 }
             })
-            .child(div().flex_none().w(px(TRAFFIC_LIGHT_SPACE)).h_full())
+            // It fills the bar up to the buttons; its empty end moves the window.
             .child(self.tab_strip.clone())
-            .child(div().flex_1().h_full())
             // A debug build running beside the installed app (developing Scry with Scry).
             .when(scry_core::config::Config::IS_DEV_BUILD, |d| {
                 d.child(
@@ -763,7 +1005,7 @@ impl Workspace {
                         .flex_none()
                         .mr_2()
                         .px_1p5()
-                        .rounded_sm()
+                        .rounded_full()
                         .bg(theme.mode_visual)
                         .text_color(gpui::white())
                         .text_size(px(10.))
@@ -771,25 +1013,191 @@ impl Workspace {
                         .child("DEV"),
                 )
             })
-            .child(
+            .child({
+                let toggle = title_button(theme, "toggle-agent",
+                    if agent_on { icons::LAYOUT_SIDEBAR_RIGHT } else { icons::LAYOUT_SIDEBAR_RIGHT_OFF }, agent_on,
+                    cx.listener(|this, _, window, cx| this.with_active(cx, |p, cx| p.toggle_agent(window, cx))));
+                // Above the agent panel while it's shown: its thread tabs, as wide as the panel
+                // (it grows and shrinks with it, spec 4.4, 14.2).
+                match agent {
+                    Some((drawn, panel)) => div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_1()
+                        .h_full()
+                        .w(px(drawn + 1.))
+                        .overflow_hidden()
+                        .pl(px(crate::card_tabs::END_PADDING))
+                        .pr_2()
+                        .border_l_1()
+                        .border_color(theme.card_border)
+                        .children(self.render_agent_tabs(&panel, theme, cx))
+                        .child(window_drag_area(div().flex_1().min_w(px(4.)).h_full()))
+                        .child(toggle)
+                        .into_any_element(),
+                    None => div().flex().flex_none().pr_2().child(toggle).into_any_element(),
+                }
+            })
+    }
+
+    /// The agent panel's threads as tabs (spec 14.2): its agent's logo and title, `×` on hover,
+    /// then `+` for a new thread.
+    /// Nothing while there are no threads (the panel lists the agents to start one with).
+    fn render_agent_tabs(&self, panel: &Entity<crate::agent_panel::AgentPanel>, theme: &Theme, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let tabs = panel.read(cx).tabs();
+        if tabs.is_empty() {
+            self.agent_tab_shown.set(None);
+            return None;
+        }
+        let add = {
+            let panel = panel.clone();
+            div()
+                .id("agent-new-thread")
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .size(px(28.))
+                .rounded_full()
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.button_hover_bg))
+                .child(icon(icons::ADD, 16.).text_color(theme.description))
+                .on_click(move |_, _, cx| panel.update(cx, |p, cx| p.toggle_agents_menu(cx)))
+        };
+        // One thread: no tabs, its logo and title right on the title bar, `×` on hover.
+        if let [tab] = tabs.as_slice() {
+            self.agent_tab_shown.set(None);
+            let close = panel.clone();
+            return Some(
                 div()
+                    .id("agent-single")
+                    .group("agent-single")
                     .flex()
+                    .flex_shrink(1.)
+                    .min_w_0()
+                    .items_center()
+                    .gap_1p5()
+                    .child(div().flex_none().child(crate::agent_panel::agent_logo(&tab.agent, 14., theme)))
+                    .child(crate::card_tabs::title(tab.title.clone()).min_w_0().text_color(theme.tab_active_fg))
+                    .child(
+                        div()
+                            .id("agent-single-close")
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .size(px(crate::tab_strip::CLOSE_SIZE))
+                            .rounded_full()
+                            .map(|d| if tab.working { d } else { d.invisible().group_hover("agent-single", |s| s.visible()) })
+                            .hover(|s| s.bg(theme.button_hover_bg))
+                            .child(icon(if tab.working { icons::LOADING } else { icons::CLOSE }, 14.).text_color(theme.description))
+                            .on_click(move |_, _, cx| close.update(cx, |p, cx| p.close_thread(0, cx))),
+                    )
+                    .child(add)
+                    .into_any_element(),
+            );
+        }
+        // Switching threads brings the active one into view.
+        let active = tabs.iter().position(|t| t.active);
+        if active.is_some() && active != self.agent_tab_shown.get() {
+            self.agent_tab_shown.set(active);
+            self.agent_tabs_scroll.scroll_to_item(active.unwrap_or(0));
+        }
+        let scroll = self.agent_tabs_scroll.clone();
+        let mut track = div()
+            .id("agent-tab-scroll")
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .h_full()
+            .min_w_0()
+            .overflow_x_scroll()
+            .track_scroll(&self.agent_tabs_scroll)
+            .on_scroll(cx.listener(move |_, event: &gpui::ScrollEvent, _, cx| {
+                if crate::tab_strip::wheel_scrolls_sideways(&scroll, event) {
+                    cx.notify();
+                }
+            }));
+        for (index, tab) in tabs.into_iter().enumerate() {
+            let group: gpui::SharedString = format!("agent-tab-{index}").into();
+            let fg = if tab.active { theme.tab_active_fg } else { theme.tab_inactive_fg };
+            let (activate, close) = (panel.clone(), panel.clone());
+            track = track.child(
+                crate::card_tabs::pill(("agent-tab", index), tab.active, tab.active, theme)
+                    .group(group.clone())
                     .flex_none()
-                    .gap_0p5()
-                    .pr_2()
-                    .child(title_button(theme, "toggle-files",
-                        if files_on { icons::LAYOUT_SIDEBAR_LEFT } else { icons::LAYOUT_SIDEBAR_LEFT_OFF }, files_on,
-                        cx.listener(|this, _, window, cx| this.with_active(cx, |p, cx| p.toggle_files(window, cx)))))
-                    .child(title_button(theme, "diff-mode",
-                        if mode == DiffMode::SideBySide { icons::SPLIT_HORIZONTAL } else { icons::DIFF_SINGLE }, true,
-                        cx.listener(|this, _, _, cx| this.with_active(cx, |p, cx| {
-                            let mode = p.diff_mode.toggled();
-                            p.set_diff_mode(mode, cx)
-                        }))))
-                    .child(title_button(theme, "toggle-agent",
-                        if agent_on { icons::LAYOUT_SIDEBAR_RIGHT } else { icons::LAYOUT_SIDEBAR_RIGHT_OFF }, agent_on,
-                        cx.listener(|this, _, window, cx| this.with_active(cx, |p, cx| p.toggle_agent(window, cx))))),
-            )
+                    .max_w(px(180.))
+                    .gap_1p5()
+                    .pl_2()
+                    .pr_1()
+                    .child(div().flex_none().child(crate::agent_panel::agent_logo(&tab.agent, 14., theme)))
+                    .child(crate::card_tabs::title(tab.title).min_w_0().text_color(fg))
+                    .child(
+                        div()
+                            .id(("agent-tab-close", index))
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .size(px(crate::tab_strip::CLOSE_SIZE))
+                            .rounded_full()
+                            .map(|d| if tab.working { d } else { d.invisible().group_hover(group.clone(), |s| s.visible()) })
+                            .hover(|s| s.bg(theme.button_hover_bg))
+                            .child(icon(if tab.working { icons::LOADING } else { icons::CLOSE }, 14.).text_color(theme.description))
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                close.update(cx, |p, cx| p.close_thread(index, cx));
+                            }),
+                    )
+                    .on_click(move |_, window, cx| activate.update(cx, |p, cx| p.activate(index, window, cx))),
+            );
+        }
+        Some(div()
+            .flex()
+            .flex_shrink(1.)
+            .min_w_0()
+            .items_center()
+            .gap_1()
+            .child(crate::tab_strip::boxed_track(theme, track))
+            .child(add)
+            .into_any_element())
+    }
+
+    /// The left pane's Explorer / Source Control tabs (spec 6.1): a small pill group of icons.
+    fn render_left_tabs(&self, view: LeftView, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let tab = |index: usize, glyph: &'static str, tab_view: LeftView, cx: &mut Context<Self>| {
+            let active = view == tab_view;
+            let fg = if active { theme.tab_active_fg } else { theme.tab_inactive_fg };
+            crate::card_tabs::pill(("left-tab", index), active, false, theme)
+                .w(px(LEFT_PILL))
+                .justify_center()
+                .px(px(8.))
+                .child(icon(glyph, 16.).text_color(fg))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if let Some(project) = this.active_project().cloned() {
+                        project.update(cx, |p, cx| p.show_left_view(tab_view, window, cx));
+                    }
+                }))
+        };
+        // The raised background, drawn once behind the pills so it slides between them (4.9).
+        let at = if view == LeftView::Explorer { 0. } else { 1. } + left_glide_left(self.left_tab_glide.as_ref());
+        let raised = div()
+            .absolute()
+            .top(px(crate::card_tabs::TRACK_PAD))
+            .left(px(crate::card_tabs::TRACK_PAD + at * (LEFT_PILL + 2.)))
+            .w(px(LEFT_PILL))
+            .h(px(crate::card_tabs::PILL_HEIGHT))
+            .rounded_full()
+            .bg(theme.tab_pill_bg)
+            .shadow_sm();
+        crate::card_tabs::track(theme)
+            .relative()
+            .flex_none()
+            .ml(px(crate::card_tabs::END_PADDING))
+            .child(raised)
+            .child(tab(0, icons::FILES, LeftView::Explorer, cx))
+            .child(tab(1, icons::SOURCE_CONTROL, LeftView::SourceControl, cx))
     }
 
     /// VS Code-style welcome when no project is open.
@@ -841,12 +1249,36 @@ fn title_button(
         .flex()
         .items_center()
         .justify_center()
-        .size(px(26.))
-        .rounded_md()
+        .size(px(TITLE_BUTTON))
+        .rounded_full()
         .cursor_pointer()
         .hover(|s| s.bg(theme.button_hover_bg))
         .child(icon(glyph, 16.).text_color(if on { theme.foreground } else { theme.description }))
         .on_click(on_click)
+}
+
+/// A left pane tab's width: a 16 px icon and 8 px each side.
+const LEFT_PILL: f32 = 32.0;
+/// The buttons at the title bar's left: the traffic lights, toggle left pane, the switcher.
+const LEAD_WIDTH: f32 = TRAFFIC_LIGHT_SPACE + TITLE_BUTTON + 4.0 + TITLE_BUTTON + crate::card_tabs::END_PADDING;
+/// The title bar's round buttons: as tall as the tabs' track (spec 4.4).
+const TITLE_BUTTON: f32 = 32.0;
+
+/// What's left of the left tabs' slide: its offset (in pills) scaled by the part still to go.
+fn left_glide_left(glide: Option<&(f32, crate::motion::Motion)>) -> f32 {
+    glide.map_or(0.0, |(offset, motion)| offset * (1.0 - motion.progress()))
+}
+
+/// Empty title bar space: dragging it moves the window, double-clicking zooms, like a native
+/// title bar (Scry owns the title bar's drags, so its tabs can be dragged, spec 4.4).
+pub fn window_drag_area(area: gpui::Div) -> gpui::Div {
+    area.on_mouse_down(gpui::MouseButton::Left, |event, window, _| {
+        if event.click_count == 2 {
+            window.titlebar_double_click();
+        } else {
+            window.start_window_move();
+        }
+    })
 }
 
 fn window_state(window: &Window) -> WindowState {
@@ -863,7 +1295,7 @@ fn window_state(window: &Window) -> WindowState {
     }
 }
 
-/// "1 project tab", "3 project tabs".
+/// "1 project", "3 projects".
 fn tabs(count: usize) -> String {
-    if count == 1 { "1 project tab".into() } else { format!("{count} project tabs") }
+    if count == 1 { "1 project".into() } else { format!("{count} projects") }
 }

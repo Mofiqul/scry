@@ -15,6 +15,7 @@ use gpui::{
 use scry_core::servers::Servers;
 use scry_proto::{Folder, Request};
 
+use crate::card_tabs::{POPOVER_RADIUS, ROW_RADIUS};
 use crate::actions::{ConfirmResult, DismissQuickOpen, SelectNextResult, SelectPreviousResult};
 use crate::hosts::{Hosts, Location};
 use crate::icons::{self, icon};
@@ -462,7 +463,7 @@ impl Render for ServerPicker {
             .gap(px(6.))
             .w(px(width))
             .p(px(6.))
-            .rounded_lg()
+            .rounded(px(POPOVER_RADIUS))
             .border_1()
             .border_color(theme.card_border)
             .bg(theme.card_bg)
@@ -476,7 +477,7 @@ impl Render for ServerPicker {
                     .items_center()
                     .h(px(26.))
                     .px_2()
-                    .rounded_md()
+                    .rounded(px(ROW_RADIUS))
                     .bg(theme.input_bg)
                     .border_1()
                     .border_color(theme.focus_border)
@@ -515,7 +516,7 @@ fn render_row(
         .w_full()
         .h(px(ROW_HEIGHT))
         .px_2()
-        .rounded_md()
+        .rounded(px(ROW_RADIUS))
         .whitespace_nowrap()
         .overflow_hidden();
     if row.pickable() {
@@ -534,7 +535,7 @@ fn render_row(
         div()
             .id((id, index))
             .px_1()
-            .rounded_sm()
+            .rounded(px(8.))
             .text_size(px(11.))
             .text_color(dim)
             .hover(|s| s.bg(theme.button_hover_bg))
@@ -630,6 +631,7 @@ mod tests {
                 SavedServer { address: "me@box".into(), name: None, recent: vec!["/srv/app".into(), "/srv/web".into()] },
                 SavedServer { address: "tailscale://pi:7319".into(), name: Some("Pi".into()), recent: vec![] },
             ],
+            ..Default::default()
         }
     }
 
@@ -653,7 +655,7 @@ mod tests {
             hosts.add("me@box".into(), crate::backend::test_link(&server));
             cx.set_global(hosts);
         });
-        let servers = Servers { servers: vec![SavedServer { address: "me@box".into(), ..Default::default() }] };
+        let servers = Servers { servers: vec![SavedServer { address: "me@box".into(), ..Default::default() }], ..Default::default() };
         let window = cx.add_window(|_, cx| ServerPicker::with_servers(servers, cx));
         let picker = window.root(cx).unwrap();
         let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);

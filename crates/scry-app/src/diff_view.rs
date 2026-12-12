@@ -15,7 +15,7 @@ use gpui::{
 use scry_core::vim::{Buffer, Command, Cursor, Effect, Key, Vim};
 use scry_core::{DisplayRow, FOLD_CONTEXT, FileDiff, LineSpans, Row, RowKind, Token, fold_unchanged};
 
-use crate::actions::{CloseTab, FocusFileList, FocusOtherPane, NextEditorTab, PreviousEditorTab, ShowInline, ShowSideBySide};
+use crate::actions::{CloseTab, FocusFileList, FocusOtherPane, NextTab, PreviousTab, ShowInline, ShowSideBySide};
 use crate::icons::{self, icon};
 use crate::project::DiffMode;
 use crate::settings::Settings;
@@ -579,8 +579,8 @@ impl DiffView {
             Command::SideBySide => window.dispatch_action(Box::new(ShowSideBySide), cx),
             Command::Quit => window.dispatch_action(Box::new(CloseTab), cx),
             // Editor tabs, like ⌃Tab (and like these commands in file tabs).
-            Command::NextTab => window.dispatch_action(Box::new(NextEditorTab), cx),
-            Command::PreviousTab => window.dispatch_action(Box::new(PreviousEditorTab), cx),
+            Command::NextTab => window.dispatch_action(Box::new(NextTab), cx),
+            Command::PreviousTab => window.dispatch_action(Box::new(PreviousTab), cx),
             Command::GoToLine(line) => self.go_to_line(line, cx),
             Command::Edit => {
                 if let Some(line) = self.cursor_new_line() {
@@ -707,7 +707,7 @@ impl Render for DiffView {
         )
         .track_scroll(&self.scroll)
         .flex_1()
-        .font_family(fonts.code.clone())
+        .font(fonts.code_font())
         .text_size(px(fonts.code_size));
         // Sideways swipes scroll the code horizontally (handled above), not the list vertically.
         let mut list = list;

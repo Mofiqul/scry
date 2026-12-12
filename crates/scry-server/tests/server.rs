@@ -162,7 +162,19 @@ fn opens_a_project_and_reports_status_after_a_write() {
     let mut client = Client::connect(&server);
     let opened: Opened = client.call(Request::Open { path: repo.0.join("a.txt") }).unwrap();
     assert_eq!(opened.root, repo.0);
+    assert_eq!(opened.git_root.as_ref(), Some(&repo.0));
     assert!(client.call::<Opened>(Request::Open { path: "/definitely/not/here".into() }).is_err());
+    // Any folder is a project (scry.md 3.1); `discover` finds the repository around a path.
+    std::fs::create_dir_all(repo.0.join("sub")).unwrap();
+    let sub: Opened = client.call(Request::Open { path: repo.0.join("sub") }).unwrap();
+    assert_eq!((sub.root, sub.git_root), (repo.0.join("sub"), Some(repo.0.clone())));
+    let found: Option<std::path::PathBuf> = client.call(Request::Discover { path: repo.0.join("sub") }).unwrap();
+    assert_eq!(found.as_ref(), Some(&repo.0));
+    let plain = std::env::temp_dir().canonicalize().unwrap();
+    let outside: Opened = client.call(Request::Open { path: plain.clone() }).unwrap();
+    assert_eq!(outside.git_root, None);
+    let nothing: Option<std::path::PathBuf> = client.call(Request::Discover { path: plain }).unwrap();
+    assert_eq!(nothing, None);
 
     let root = opened.root;
     let watch: u64 = client.call(Request::Watch { root: root.clone() }).unwrap();
@@ -229,11 +241,11 @@ fn a_terminal_keeps_running_and_its_screen_comes_back_on_attach() {
     let server = Server::new(None);
     let mut client = Client::connect(&server);
     let id: u64 = client
-        .call(Request::TerminalSpawn { root: dir.0.clone(), size: (80, 24), agent: Some("echo before_$((40+2)); sleep 30".into()) })
+        .call(Request::TerminalSpawn { root: dir.0.clone(), cwd: None, size: (80, 24), agent: Some("echo before_$((40+2)); sleep 30".into()) })
         .unwrap();
     let () = client.call(Request::TerminalAttach { id }).unwrap();
     client.terminal_output_until(id, "before_42");
-    let name = client.event(|e| matches!(e, Event::TerminalProcess { id: got, name: Some(_) } if *got == id));
+    let name = client.event(|e| matches!(e, Event::TerminalProcess { id: got, name: Some(_), .. } if *got == id));
     assert!(matches!(name, Event::TerminalProcess { .. }));
     drop(client);
 
@@ -257,7 +269,7 @@ fn terminal_input_reaches_the_shell() {
     let dir = TempDir::new();
     let server = Server::new(None);
     let mut client = Client::connect(&server);
-    let id: u64 = client.call(Request::TerminalSpawn { root: dir.0.clone(), size: (80, 24), agent: Some("cat".into()) }).unwrap();
+    let id: u64 = client.call(Request::TerminalSpawn { root: dir.0.clone(), cwd: None, size: (80, 24), agent: Some("cat".into()) }).unwrap();
     let () = client.call(Request::TerminalAttach { id }).unwrap();
     Frame::Terminal { id, data: b"typed_input\r".to_vec() }.write_to(&mut client.writer).unwrap();
     client.terminal_output_until(id, "typed_input");
@@ -283,6 +295,36 @@ fn language_server_bytes_tunnel_both_ways() {
     assert_eq!(echoed, b"Content-Length: 2\r\n\r\n{}");
     let () = client.call(Request::LspStop { id }).unwrap();
     client.event(|e| matches!(e, Event::LspExited { id: got } if *got == id));
+}
+
+#[test]
+fn agents_get_their_environment_and_say_why_they_ended() {
+    let dir = TempDir::new();
+    let server = Server::new(None);
+    let mut client = Client::connect(&server);
+    // A configured agent is listed; an agent runs in the project with its own variables and its
+    // stderr comes back with its exit (client-server.md 4.9).
+    let config = vec![scry_core::AgentConfig { name: "Echo".into(), command: "/bin/sh".into(), args: vec![], env: Default::default() }];
+    let agents: Vec<scry_core::agents::AgentSpec> = client.call(Request::ResolveAgents { config }).unwrap();
+    assert!(agents.iter().any(|a| a.name == "Echo" && a.command == "/bin/sh"));
+    let spec = scry_core::agents::AgentSpec {
+        name: "Echo".into(),
+        command: "/bin/sh".into(),
+        args: vec!["-c".into(), "read line; echo \"$GREETING $line $(pwd)\"; echo bye >&2".into()],
+        env: vec![("GREETING".into(), "hi".into())],
+    };
+    let id: u64 = client.call(Request::AgentStart { root: dir.0.clone(), spec }).unwrap();
+    Frame::Lsp { id, data: b"there\n".to_vec() }.write_to(&mut client.writer).unwrap();
+    let mut out = Vec::new();
+    while !out.ends_with(b"\n") {
+        match client.read() {
+            Frame::Lsp { id: got, data } if got == id => out.extend(data),
+            other => client.backlog.push(other),
+        }
+    }
+    assert_eq!(String::from_utf8(out).unwrap(), format!("hi there {}\n", dir.0.display()));
+    let Event::AgentExited { stderr, .. } = client.event(|e| matches!(e, Event::AgentExited { id: got, .. } if *got == id)) else { unreachable!() };
+    assert_eq!(stderr, "bye\n");
 }
 
 #[test]

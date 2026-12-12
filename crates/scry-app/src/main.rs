@@ -1,11 +1,14 @@
 //! Scry: a live Git diff viewer for you and your AI agents (see specs/scry.md).
 
+mod acp_client;
 mod actions;
+mod agent_panel;
 mod backend;
 mod completion;
 mod connection;
 mod diff_view;
 mod editor_area;
+mod editor_groups;
 mod file_editor;
 mod file_icons_table;
 mod hosts;
@@ -24,6 +27,12 @@ mod native_menu;
 mod quick_open;
 mod server_picker;
 mod settings;
+mod motion;
+mod nerd_font;
+mod nerd_font_table;
+mod process_icons;
+mod process_icons_table;
+mod project_switcher;
 mod tab_strip;
 mod terminal;
 mod text_input;
@@ -36,7 +45,7 @@ use gpui::{
     App, Bounds, Focusable, Menu, MenuItem, SystemMenuType, TitlebarOptions, WindowBounds,
     WindowOptions, point, prelude::*, px, size,
 };
-use scry_core::{Repository, Session};
+use scry_core::Session;
 
 use crate::actions::*;
 use crate::settings::Settings;
@@ -109,7 +118,14 @@ fn main() {
         // GPUI Kit's components (the code editor) need their globals before any window opens.
         gpui_kit::init(cx);
         Theme::dark_2026().install(cx);
-        cx.set_global(Settings::load(cx));
+        // Symbols Nerd Font, bundled for terminal icons (spec 4.2), before fonts are resolved.
+        if let Err(error) = cx.text_system().add_fonts(vec![std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/SymbolsNerdFont-Regular.ttf"))]) {
+            eprintln!("scry: couldn't load Symbols Nerd Font: {error}");
+        }
+        let settings = Settings::load(cx);
+        apply_font_thicken(settings.config.font_thicken);
+        motion::sync_reduce_motion(cx);
+        cx.set_global(settings);
         cx.set_global(hosts::Hosts::new(server));
         actions::bind_keys(cx);
         text_input::bind_keys(cx);
@@ -127,6 +143,9 @@ fn main() {
                         traffic_light_position: Some(point(px(12.), px((TITLE_BAR_HEIGHT - 12.) / 2.))),
                     }),
                     window_min_size: Some(size(px(720.), px(420.))),
+                    // Scry moves the window from its title bar's empty space itself, so tabs
+                    // there can be dragged (spec 4.4).
+                    app_owns_titlebar_drag: true,
                     ..Default::default()
                 },
                 |window, cx| {
@@ -149,11 +168,11 @@ fn main() {
                 // Last session's tabs, then the ones asked for on the command line.
                 workspace.restore(&session, window, cx);
                 workspace.open_paths(&paths, window, cx);
+                // Nothing to restore: the folder it was started in, or home from the Dock (3.1).
                 if workspace.is_empty()
-                    && let Ok(cwd) = std::env::current_dir()
-                    && Repository::discover(&cwd).is_ok()
+                    && let Some(folder) = launch_folder()
                 {
-                    workspace.open_path(&cwd, window, cx);
+                    workspace.open_path(&folder, window, cx);
                 }
                 if let Some(error) = server_error {
                     let detail = format!("{error}\n\nScry will run without it: closing the window stops terminals and language servers.");
@@ -221,6 +240,7 @@ fn main() {
                     if error.is_none() {
                         cx.set_global(settings);
                     }
+                    motion::sync_reduce_motion(cx);
                     workspace.config_reloaded(error, window, cx);
                 });
             }
@@ -289,13 +309,13 @@ fn set_menus(cx: &mut App) {
             name: "File".into(),
             disabled: false,
             items: vec![
-                MenuItem::action("New Tab", OpenProject),
+                MenuItem::action("New Tab", NewTab),
                 MenuItem::action("Open Folder…", OpenProject),
                 MenuItem::action("Open Remote…", OpenRemote),
                 MenuItem::separator(),
                 MenuItem::action("Open File", OpenFile),
                 MenuItem::separator(),
-                MenuItem::action("Close Tab", CloseTab),
+                MenuItem::action("Close Pane", CloseTab),
             ],
         },
         Menu {
@@ -304,7 +324,10 @@ fn set_menus(cx: &mut App) {
             items: vec![
                 MenuItem::action("Toggle File List", ToggleFileList),
                 MenuItem::action("Toggle Agent Panel", ToggleAgentPanel),
+                MenuItem::action("Ask Agent", FocusAgentPrompt),
                 MenuItem::action("Focus Agent Terminal", FocusTerminal),
+                MenuItem::action("Clear Terminal", ClearTerminal),
+                MenuItem::action("Toggle Full Pane", ToggleZoomPane),
                 MenuItem::separator(),
                 MenuItem::action("Side by Side", ShowSideBySide),
                 MenuItem::action("Inline", ShowInline),
@@ -316,7 +339,41 @@ fn set_menus(cx: &mut App) {
             items: vec![
                 MenuItem::action("Show Next Tab", NextTab),
                 MenuItem::action("Show Previous Tab", PreviousTab),
+                MenuItem::separator(),
+                MenuItem::action("Show Next Project", NextProject),
+                MenuItem::action("Show Previous Project", PreviousProject),
             ],
         },
     ]);
+}
+
+/// `font_thicken` (spec 3.5): off, Scry's own `AppleFontSmoothing` preference is 0, which GPUI
+/// reads (once, before drawing text) to skip CoreGraphics' stroke thickening, so text is drawn
+/// as Ghostty and iTerm2 draw it; on, the preference is removed and the system's applies.
+#[cfg(target_os = "macos")]
+fn apply_font_thicken(thicken: bool) {
+    use objc2::rc::Retained;
+    use objc2_foundation::{NSNumber, NSString};
+    use std::ffi::c_void;
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFPreferencesCurrentApplication: *const c_void;
+        fn CFPreferencesSetAppValue(key: *const c_void, value: *const c_void, application: *const c_void);
+    }
+    let key = NSString::from_str("AppleFontSmoothing");
+    let zero = NSNumber::new_i32(0);
+    let value: *const c_void = if thicken { std::ptr::null() } else { Retained::as_ptr(&zero).cast() };
+    // SAFETY: NSString and NSNumber are toll-free bridged to CFString and CFNumber; both live
+    // across the call, which copies what it keeps.
+    unsafe { CFPreferencesSetAppValue(Retained::as_ptr(&key).cast(), value, kCFPreferencesCurrentApplication) };
+}
+
+#[cfg(not(target_os = "macos"))]
+fn apply_font_thicken(_: bool) {}
+
+/// Where a launch with nothing to restore opens (spec 3.1): the current folder, or home when
+/// started from the Dock or Finder (whose current folder is `/`).
+fn launch_folder() -> Option<std::path::PathBuf> {
+    let cwd = std::env::current_dir().ok().filter(|dir| dir.parent().is_some());
+    cwd.or_else(|| std::env::var_os("HOME").map(std::path::PathBuf::from)).filter(|dir| dir.is_dir())
 }

@@ -15,6 +15,7 @@ use gpui::{
 };
 use scry_core::lsp::lsp_types::SymbolKind;
 
+use crate::card_tabs::{POPOVER_RADIUS, ROW_RADIUS};
 use crate::actions::{ConfirmResult, DismissQuickOpen, SelectNextResult, SelectPreviousResult};
 use crate::backend::Backend;
 use crate::icons::{self, icon};
@@ -582,7 +583,7 @@ impl Render for QuickOpen {
             .gap(px(6.))
             .w(px(width))
             .p(px(6.))
-            .rounded_lg()
+            .rounded(px(POPOVER_RADIUS))
             .border_1()
             .border_color(theme.card_border)
             .bg(theme.card_bg)
@@ -595,7 +596,7 @@ impl Render for QuickOpen {
                     .items_center()
                     .h(px(26.))
                     .px_2()
-                    .rounded_md()
+                    .rounded(px(ROW_RADIUS))
                     .bg(theme.input_bg)
                     .border_1()
                     .border_color(theme.focus_border)
@@ -618,7 +619,7 @@ fn render_row(index: usize, row: &Row, selected: bool, theme: &Theme, accent: Hs
         .w_full()
         .h(px(ROW_HEIGHT))
         .px_2()
-        .rounded_md()
+        .rounded(px(ROW_RADIUS))
         .whitespace_nowrap()
         .overflow_hidden();
     let pickable = !matches!(row, Row::Message(_));
@@ -647,7 +648,7 @@ fn render_row(index: usize, row: &Row, selected: bool, theme: &Theme, accent: Hs
                     .items_center()
                     .justify_center()
                     .size(px(18.))
-                    .rounded_sm()
+                    .rounded(px(8.))
                     .invisible()
                     .group_hover(group.clone(), |s| s.visible())
                     .hover(|s| s.bg(theme.button_hover_bg))

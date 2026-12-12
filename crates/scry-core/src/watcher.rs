@@ -27,17 +27,19 @@ pub enum WatchEvent {
     Error(String),
 }
 
-/// Watches one repository until dropped.
+/// Watches one repository (or, outside git, one folder) until dropped.
 pub struct RepoWatcher {
     _debouncer: Debouncer<RecommendedWatcher, NoCache>,
 }
 
 impl RepoWatcher {
-    /// Starts watching. `on_event` is called on the watcher's own thread.
+    /// Starts watching. `on_event` is called on the watcher's own thread. A folder that isn't in
+    /// a git repository is watched by itself, not recursively (it may be the home folder), and
+    /// every change counts.
     pub fn start(repository: &Repository, on_event: impl Fn(WatchEvent) + Send + 'static) -> Result<Self, GitError> {
-        let relevance = Relevance { root: repository.root().to_path_buf(), git_dir: repository.git_dir()? };
+        let git_dir = repository.git_dir().ok();
+        let relevance = Relevance { root: repository.root().to_path_buf(), git_dir: git_dir.clone() };
         let root = relevance.root.clone();
-        let git_dir = relevance.git_dir.clone();
 
         let handler = move |result: DebounceEventResult| match result {
             Ok(events) => {
@@ -56,10 +58,11 @@ impl RepoWatcher {
         let mut debouncer =
             new_debouncer_opt::<_, RecommendedWatcher, NoCache>(Config::default().with_timeout(DEBOUNCE), handler, NoCache)
                 .map_err(|e| GitError(format!("could not start the file watcher: {e}")))?;
+        let mode = if git_dir.is_some() { RecursiveMode::Recursive } else { RecursiveMode::NonRecursive };
         debouncer
-            .watch(&root, RecursiveMode::Recursive)
+            .watch(&root, mode)
             .map_err(|e| GitError(format!("could not watch {}: {e}", root.display())))?;
-        if !git_dir.starts_with(&root) {
+        if let Some(git_dir) = git_dir.filter(|dir| !dir.starts_with(&root)) {
             debouncer
                 .watch(&git_dir, RecursiveMode::Recursive)
                 .map_err(|e| GitError(format!("could not watch {}: {e}", git_dir.display())))?;
@@ -71,7 +74,8 @@ impl RepoWatcher {
 /// Decides whether a batch of changed paths matters.
 struct Relevance {
     root: PathBuf,
-    git_dir: PathBuf,
+    /// `None` outside git: nothing is filtered.
+    git_dir: Option<PathBuf>,
 }
 
 impl Relevance {
@@ -80,7 +84,7 @@ impl Relevance {
         let mut git_state_changed = false;
         let mut worktree = Vec::new();
         for path in paths {
-            if let Ok(inside_git) = path.strip_prefix(&self.git_dir) {
+            if let Some(inside_git) = self.git_dir.as_ref().and_then(|dir| path.strip_prefix(dir).ok()) {
                 git_state_changed |= is_relevant_git_path(&slash_path(inside_git));
             } else if let Ok(relative) = path.strip_prefix(&self.root) {
                 let relative = slash_path(relative);
@@ -91,7 +95,7 @@ impl Relevance {
         }
         worktree.sort();
         worktree.dedup();
-        if !worktree.is_empty() {
+        if !worktree.is_empty() && self.git_dir.is_some() {
             match git::check_ignore(&worktree, &self.root) {
                 Ok(ignored) => worktree.retain(|p| !ignored.contains(p)),
                 Err(_) => {} // when in doubt, keep them all
@@ -152,13 +156,35 @@ mod tests {
         let temp = temp_repo();
         let root = Repository::new(&temp.0);
         std::fs::write(temp.0.join(".gitignore"), "target/\n*.log\n").unwrap();
-        let relevance = Relevance { root: root.root().to_path_buf(), git_dir: root.git_dir().unwrap() };
+        let relevance = Relevance { root: root.root().to_path_buf(), git_dir: Some(root.git_dir().unwrap()) };
         let at = |p: &str| root.root().join(p);
 
         assert!(!relevance.any_relevant([at("target/debug/app").as_path(), at("build.log").as_path()].into_iter()));
         assert!(relevance.any_relevant([at("target/x").as_path(), at("src/main.rs").as_path()].into_iter()));
-        assert!(!relevance.any_relevant([relevance.git_dir.join("objects/ab/cd").as_path()].into_iter()));
-        assert!(relevance.any_relevant([relevance.git_dir.join("index").as_path()].into_iter()));
+        let git_dir = relevance.git_dir.clone().unwrap();
+        assert!(!relevance.any_relevant([git_dir.join("objects/ab/cd").as_path()].into_iter()));
+        assert!(relevance.any_relevant([git_dir.join("index").as_path()].into_iter()));
+    }
+
+    /// Outside git: the folder's own entries are reported, unfiltered.
+    #[test]
+    fn watches_a_plain_folder() {
+        let dir = std::env::temp_dir().join(format!("scry-plain-watch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let _watcher = RepoWatcher::start(&Repository::new(&dir), move |event| {
+            let _ = tx.send(event);
+        })
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        while rx.try_recv().is_ok() {}
+        std::fs::write(dir.join("note.txt"), "x").unwrap();
+        let event = rx.recv_timeout(Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(&dir);
+        match event {
+            Ok(WatchEvent::Changed(paths)) => assert!(paths.contains(&"note.txt".to_string()), "{paths:?}"),
+            other => panic!("expected a change with note.txt, got {other:?}"),
+        }
     }
 
     /// End to end: writing a file produces a `Changed` event; writing an ignored one doesn't.

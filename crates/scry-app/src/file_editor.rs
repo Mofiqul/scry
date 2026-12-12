@@ -159,6 +159,8 @@ pub struct FileEditor {
     gutter: Option<(gpui_kit::base::input::GutterDecorationCollection, gpui_kit::base::input::OverviewRulerDecorationCollection)>,
     _gutter_task: Option<gpui::Task<()>>,
     _git_base_task: Option<gpui::Task<()>>,
+    /// The file's repository and its path in it, once looked up (`Some(None)`: not in one).
+    git_repo: Option<Option<(Backend, String)>>,
     /// Sends the unsaved text to the server a moment after the last edit (client-server.md 4.6).
     _buffer_sync: Option<gpui::Task<()>>,
     /// The disk check in flight (async: a round trip to the server, client-server.md 3).
@@ -195,7 +197,7 @@ impl FileEditor {
         let abs = backend.root().join(&path);
         let language = scry_core::highlight::language_name(&path).unwrap_or("text");
         let path_for_language = path.clone();
-        let mut this = Self { path, abs, state: None, blocked: None, saved: String::new(), dirty: false, deleted: false, applying: false, conflict: None, vim: Vim::editable(), applied_caret: None, applied_selection: None, click_count: 0, right_click_at: Default::default(), context_menu: None, _intercept: None, language: scry_core::highlight::language_name(&path_for_language), lsp, _lsp_sync: None, provider: None, rename: None, _rename_task: None, completion: None, completer: None, _completion_task: None, own_edit: None, hover: None, _hover_task: None, hover_pending: None, _hover_close: None, backend, git_base: None, gutter: None, _gutter_task: None, _git_base_task: None, _buffer_sync: None, _disk_check: None, disk_generation: 0, preview: Preview::Off, focus_handle: cx.focus_handle(), after_cmd_k: false, md_preview: crate::markdown_preview::MarkdownPreview::new(), split: 0.5, split_dragging: false, split_bounds: Default::default(), last_editor_line: None, last_preview_line: None, editor_settle: 0, preview_settle: 0, preview_text_changed: false };
+        let mut this = Self { path, abs, state: None, blocked: None, saved: String::new(), dirty: false, deleted: false, applying: false, conflict: None, vim: Vim::editable(), applied_caret: None, applied_selection: None, click_count: 0, right_click_at: Default::default(), context_menu: None, _intercept: None, language: scry_core::highlight::language_name(&path_for_language), lsp, _lsp_sync: None, provider: None, rename: None, _rename_task: None, completion: None, completer: None, _completion_task: None, own_edit: None, hover: None, _hover_task: None, hover_pending: None, _hover_close: None, backend, git_base: None, gutter: None, _gutter_task: None, _git_base_task: None, git_repo: None, _buffer_sync: None, _disk_check: None, disk_generation: 0, preview: Preview::Off, focus_handle: cx.focus_handle(), after_cmd_k: false, md_preview: crate::markdown_preview::MarkdownPreview::new(), split: 0.5, split_dragging: false, split_bounds: Default::default(), last_editor_line: None, last_preview_line: None, editor_settle: 0, preview_settle: 0, preview_text_changed: false };
         let vim_mode = cx.global::<Settings>().config.vim_mode;
         match this.backend.read_text(&this.abs) {
             Ok(text) => {
@@ -337,6 +339,12 @@ impl FileEditor {
         self.state.as_ref().map(|s| s.read(cx).value().to_string()).unwrap_or_default()
     }
 
+    /// Marks the buffer as having unsaved changes, without typing (tests elsewhere).
+    #[cfg(test)]
+    pub fn set_dirty_for_test(&mut self, dirty: bool) {
+        self.dirty = dirty;
+    }
+
     #[cfg(test)]
     pub fn rename_open(&self) -> bool {
         self.rename.is_some()
@@ -359,6 +367,7 @@ impl FileEditor {
             return;
         }
         let old_abs = std::mem::replace(&mut self.abs, self.backend.root().join(&path));
+        self.git_repo = None;
         if self.dirty {
             self.backend.buffer_clean(&old_abs);
             self.sync_buffer(cx);
@@ -1510,23 +1519,7 @@ impl FileEditor {
 
     /// The preview's style: VS Code's preview heading sizes, the theme's code colors.
     fn preview_style(&self, cx: &Context<Self>) -> gpui_kit::component::text::TextViewStyle {
-        let kit = gpui_kit::component::Theme::global(cx);
-        gpui_kit::component::text::TextViewStyle {
-            heading_base_font_size: px(14.),
-            heading_font_size: Some(std::sync::Arc::new(|level, base| {
-                base * match level {
-                    1 => 2.0,
-                    2 => 1.5,
-                    3 => 1.25,
-                    4 => 1.0,
-                    5 => 0.875,
-                    _ => 0.85,
-                }
-            })),
-            highlight_theme: kit.highlight_theme.clone(),
-            is_dark: cx.global::<Theme>().is_dark,
-            ..Default::default()
-        }
+        crate::markdown_preview::markdown_style(cx)
     }
 
     /// The editor's top line in the file, fractional: its scroll offset in display rows, through
@@ -1710,9 +1703,25 @@ impl FileEditor {
         if self.state.is_none() {
             return;
         }
-        let task = self.backend.index_text(self.path.clone());
+        // The repository containing the file, found once: files can be anywhere (spec 9.7).
+        let known = self.git_repo.clone();
+        let (backend, abs) = (self.backend.clone(), self.abs.clone());
         self._git_base_task = Some(cx.spawn(async move |this, cx| {
-            let base = task.await;
+            let repo = match known {
+                Some(repo) => repo,
+                None => {
+                    let found = backend.discover(abs.clone()).await.and_then(|root| {
+                        let relative = abs.strip_prefix(&root).ok()?.to_string_lossy().into_owned();
+                        Some((backend.at(root), relative))
+                    });
+                    this.update(cx, |this, _| this.git_repo = Some(found.clone())).ok();
+                    found
+                }
+            };
+            let base = match repo {
+                Some((repo, path)) => repo.index_text(path).await,
+                None => None,
+            };
             this.update(cx, |this, cx| {
                 if this.git_base != base {
                     this.git_base = base;

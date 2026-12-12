@@ -150,7 +150,10 @@ touch the disk run on their own thread, so a slow one doesn't hold up the rest; 
 
 ### 4.3 Workspace
 
-- `open { path }` → `{ root, name }`: discovers the repository on the server's machine
+- `open { path }` → `{ root, name, git_root }`: any existing folder on the server's machine is a
+  project (scry.md 3.1); `git_root` is the repository containing it, if any (protocol 5)
+- `discover { path }` → the root of the repository containing `path`, or none: Source Control
+  follows the Explorer's folder into and out of repositories (scry.md Article 6, 12.6)
 - `layout_set { toml }`: the client's layout snapshot (the session's tabs, as `session.toml` held
   them). The server keeps it and writes it to `layout.toml`
   (`layout-dev.toml` in debug builds) next to `config.toml`, so tabs still come back after the
@@ -159,15 +162,18 @@ touch the disk run on their own thread, so a slow one doesn't hold up the rest; 
 
 ### 4.4 Repo
 
-Each request maps one-to-one onto an existing `scry-core` function:
+Each request carries the root it acts on (a repository, or for `files` / `list_dir` any folder;
+the client holds one `Backend` per root it uses, all on the same link) and maps one-to-one onto an
+existing `scry-core` function:
 
 - `status`, `contents(change)`, `commit_contents`, `index_text` (`repository.rs`, `content.rs`)
-- `files`, `list_dir` (`files.rs`)
+- `files`, `list_dir`, `walk` (bounded listing of a folder outside git) (`files.rs`)
 - `log`, `commit_files` (`graph.rs`)
 - `stage`, `unstage`, `discard`, `commit`, `push` (`ops.rs`)
 - `commit_message` (`commit_message.rs`)
 
-Event: `RepoChanged(paths)`, from `RepoWatcher`.
+Event: `RepoChanged(paths)`, from `RepoWatcher`. Outside a repository the watcher watches the
+folder itself without recursing (the Explorer may be at `~`), and every change counts.
 
 ### 4.5 Files
 
@@ -187,10 +193,13 @@ path with a dirty buffer shows that text, marked unsaved, instead of the file on
 
 ### 4.7 Terminals
 
-- Requests: `terminal_spawn { root, size, agent }` → id; `terminal_attach { id }` → the snapshot
+- Requests: `terminal_spawn { root, cwd, size, agent }` → id (`root` is the project, for adoption;
+  `cwd` where the shell starts, the project root when absent); `terminal_attach { id }` → the snapshot
   (then live output follows); `terminal_resize`; `terminal_kill`. Input is a Terminal frame
-- Events: output (Terminal frames), `terminal_process { id, name }` (the foreground process, polled
-  on the server every half second and sent when it changes: the tab title), `terminal_exited`
+- Events: output (Terminal frames), `terminal_process { id, name, cwd }` (the foreground process
+  and its working directory, polled on the server every half second and sent when either changes:
+  the tab title and the Explorer's folder, scry.md 12.2, 12.6), `terminal_exited`. OSC 7 reports
+  are read by the client's own engine from the output
 - The server sets `TERM` / `TERMINFO` from its own ghostty-vt terminfo, since those are paths on
   its machine
 - Terminals belong to the server, not to a connection. A client kills one only on purpose
@@ -215,6 +224,15 @@ launch today. The client keeps all of `app/lsp.rs` and builds its `Client` with 
 `scry_core::lsp::Client::connect(reader, writer)` over the tunnel. Server discovery
 (`lsp/servers.rs`, scry.md 11.1) runs on the server, so it finds the servers installed on that
 machine.
+
+### 4.9 Agents
+
+ACP agents (scry.md Article 14) use the same tunnel: `resolve_agents { config }` lists the agents
+found on the server (built-ins on its `PATH` or through `npx`, plus `[[agents]]`), and
+`agent_start { root, command, args, env }` starts one in `root` and returns a channel id; its
+stdout and stdin flow as tunnel frames and its exit is `lsp_exited`. Like language servers they
+belong to the connection. The last lines of its stderr come with the exit, so the panel can say
+why it failed.
 
 ---
 
@@ -346,7 +364,8 @@ Remote projects open from the app too, not only from the command line.
   builds): each server's address (the host as a project stores it: `me@box`, an SSH config alias,
   or `tailscale://box:7319`), an optional name, and its recently opened folders (most recent
   first, up to 10). Opening a remote project any way (command line, restore, the picker) adds its
-  server and folder, so servers used from the command line show up too.
+  server and folder, so servers used from the command line show up too. This Mac's recently
+  opened folders are kept there too (`local`), for the project switcher (scry.md 4.5).
 - **File → Open Remote…** (⌘⇧O, and a button on the empty window) shows a picker over the window,
   in Quick Open's style:
   1. **Servers**: This Mac, then each saved server with its status (connected, reconnecting with

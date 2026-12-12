@@ -36,7 +36,7 @@ use crate::link::Link;
 /// kill. A local one dies when dropped; a server's keeps running until killed (4.7).
 pub enum TerminalChannel {
     Local(Pty),
-    Remote { connection: Arc<Connection>, id: u64, process: Arc<Mutex<Option<String>>> },
+    Remote { connection: Arc<Connection>, id: u64, process: Arc<Mutex<(Option<String>, Option<PathBuf>)>> },
 }
 
 impl TerminalChannel {
@@ -62,9 +62,10 @@ impl TerminalChannel {
         }
     }
 
-    pub fn process_name(&self) -> Option<String> {
+    /// The foreground process's name and working directory (spec 12.2, 12.6).
+    pub fn process(&self) -> (Option<String>, Option<PathBuf>) {
         match self {
-            TerminalChannel::Local(pty) => pty.process_name(),
+            TerminalChannel::Local(pty) => pty.process(),
             TerminalChannel::Remote { process, .. } => process.lock().unwrap().clone(),
         }
     }
@@ -123,6 +124,8 @@ struct Inner {
     /// The SSH host (`None`: this machine, through the daemon or in-process).
     host: Option<String>,
     root: PathBuf,
+    /// The repository containing `root`, when known (from `open`).
+    git_root: Option<PathBuf>,
     machine: Machine,
     executor: BackgroundExecutor,
 }
@@ -140,8 +143,8 @@ impl PartialEq for Backend {
 }
 
 impl Backend {
-    /// Opens the repository containing the location's path, on its host's server (a remote
-    /// host must be connected already; see `Workspace::open_location`). Without a local daemon, a
+    /// Opens the location's folder (any folder, spec 3.1) on its host's server (a remote host
+    /// must be connected already; see `Workspace::open_location`). Without a local daemon, a
     /// local path runs in-process.
     pub fn open(location: &Location, cx: &App) -> Result<Self, String> {
         let executor = cx.background_executor().clone();
@@ -150,20 +153,56 @@ impl Backend {
             (Some(link), host) => {
                 let opened: Opened = decode(link.connection().request_blocking(Request::Open { path: location.path.clone() }))?;
                 let machine = Machine::Remote { link, name: opened.name };
-                Ok(Self { inner: Arc::new(Inner { host: host.clone(), root: opened.root, machine, executor }) })
+                Ok(Self { inner: Arc::new(Inner { host: host.clone(), root: opened.root, git_root: opened.git_root, machine, executor }) })
             }
             (None, Some(host)) => Err(format!("Not connected to {host}")),
             (None, None) => {
-                let repository = Repository::discover(&location.path).map_err(|e| e.to_string())?;
-                Ok(Self::new(repository, executor))
+                let folder = scry_core::repository::open_folder(&location.path)?;
+                let mut backend = Self::new(Repository::new(&folder.root), executor);
+                Arc::get_mut(&mut backend.inner).expect("new").git_root = folder.git_root;
+                Ok(backend)
             }
         }
+    }
+
+    /// The same machine and connection, for another folder on it: the Explorer's folder, the
+    /// repository Source Control shows (spec 12.6). Paths are then relative to `root`.
+    pub fn at(&self, root: impl Into<PathBuf>) -> Self {
+        let root = root.into();
+        if root == self.inner.root {
+            return self.clone();
+        }
+        let machine = match &self.inner.machine {
+            Machine::Local(_) => Machine::Local(Repository::new(&root)),
+            Machine::Remote { link, .. } => Machine::Remote { link: link.clone(), name: folder_name(&root) },
+        };
+        let root = match &machine {
+            Machine::Local(repository) => repository.root().to_path_buf(),
+            Machine::Remote { .. } => root,
+        };
+        Self { inner: Arc::new(Inner { host: self.inner.host.clone(), root, git_root: None, machine, executor: self.inner.executor.clone() }) }
+    }
+
+    /// The repository containing the opened folder, as `open` found it.
+    pub fn git_root(&self) -> Option<&Path> {
+        self.inner.git_root.as_deref()
+    }
+
+    /// The top of the repository containing `path` on this machine, if any.
+    pub fn discover(&self, path: PathBuf) -> Task<Option<PathBuf>> {
+        let request = path.clone();
+        self.run_infallible(move |_| Repository::discover_root(&path), |_| Request::Discover { path: request }, |_| None)
+    }
+
+    /// Files under the folder outside git, for Quick Open (spec 9.4).
+    pub fn walk(&self, cap: usize) -> Task<Vec<String>> {
+        self.run_infallible(move |repo| scry_core::files::walk(repo.root(), cap), |root| Request::Walk { root, cap }, |_| Vec::new())
     }
 
     /// An in-process backend for a repository already found (tests use any folder).
     pub fn new(repository: Repository, executor: BackgroundExecutor) -> Self {
         let root = repository.root().to_path_buf();
-        Self { inner: Arc::new(Inner { host: None, root, machine: Machine::Local(repository), executor }) }
+        Self { inner: Arc::new(Inner { host: None, root, git_root: None, machine: Machine::Local(repository), executor }) }
     }
 
     /// The SSH host the project is on (`None`: this machine).
@@ -505,18 +544,19 @@ impl Backend {
 
     // MARK: Terminals (Article 12)
 
-    /// Starts a login shell in the project root (running `agent` first, spec 12.3). Returns its
-    /// channel and its output; an empty chunk means it exited. `env` is for an in-process shell;
-    /// a server sets its own (4.7).
+    /// Starts a login shell in `cwd`, else the project root (running `agent` first, spec 12.3).
+    /// Returns its channel and its output; an empty chunk means it exited. `env` is for an
+    /// in-process shell; a server sets its own (4.7).
     pub fn spawn_terminal(
         &self,
+        cwd: Option<PathBuf>,
         size: (u16, u16),
         agent: Option<&str>,
         env: Vec<(String, String)>,
     ) -> Result<(TerminalChannel, UnboundedReceiver<TerminalOutput>), String> {
         match self.connection() {
             None => {
-                let (pty, mut chunks) = Pty::spawn(self.root(), size, agent, &env)?;
+                let (pty, mut chunks) = Pty::spawn(cwd.as_deref().unwrap_or(self.root()), size, agent, &env)?;
                 let (tx, output) = unbounded();
                 self.inner
                     .executor
@@ -533,7 +573,7 @@ impl Backend {
                 Ok((TerminalChannel::Local(pty), output))
             }
             Some(connection) => {
-                let request = Request::TerminalSpawn { root: self.inner.root.clone(), size, agent: agent.map(str::to_string) };
+                let request = Request::TerminalSpawn { root: self.inner.root.clone(), cwd, size, agent: agent.map(str::to_string) };
                 let id: u64 = self.blocking(&connection, request)?;
                 self.attach_terminal(id)
             }
@@ -550,7 +590,7 @@ impl Backend {
             connection.unroute_terminal(id);
             return Err(e);
         }
-        let process = Arc::new(Mutex::new(None));
+        let process = Arc::new(Mutex::new((None, None)));
         let (output_tx, output) = unbounded();
         let process_name = process.clone();
         self.inner
@@ -564,7 +604,7 @@ impl Backend {
                             }
                         }
                         TerminalUpdate::Output(_) => {}
-                        TerminalUpdate::Process(name) => *process_name.lock().unwrap() = name,
+                        TerminalUpdate::Process(name, cwd) => *process_name.lock().unwrap() = (name, cwd),
                         TerminalUpdate::Exited => {
                             let _ = output_tx.unbounded_send(TerminalOutput::Exited);
                             return;
@@ -628,6 +668,103 @@ impl Backend {
                     connection.notify(Request::LspStop { id });
                 });
                 Ok((client, events))
+            }
+        }
+    }
+}
+
+/// A running agent's stdio (spec 14.1): local, or on the server through the tunnel. Dropping it
+/// stops the agent.
+pub struct AgentProcess {
+    pub reader: Box<dyn std::io::Read + Send>,
+    pub writer: Box<dyn std::io::Write + Send>,
+    /// Why it ended: the last lines of its stderr, once it has.
+    pub stderr: Box<dyn Fn() -> Option<String> + Send + Sync>,
+    /// Stops the agent when dropped.
+    pub stop: Box<dyn std::any::Any + Send>,
+}
+
+enum AgentStop {
+    Local(std::process::Child),
+    Remote(Arc<Connection>, u64),
+}
+
+impl Drop for AgentStop {
+    fn drop(&mut self) {
+        match self {
+            AgentStop::Local(child) => {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            AgentStop::Remote(connection, id) => {
+                connection.unroute_lsp(*id);
+                connection.notify(Request::LspStop { id: *id });
+            }
+        }
+    }
+}
+
+impl Backend {
+    // MARK: Agents (Article 14)
+
+    /// The agents found on the project's machine (14.1).
+    pub fn resolve_agents(&self, config: Vec<scry_core::AgentConfig>) -> Task<Vec<scry_core::agents::AgentSpec>> {
+        let request_config = config.clone();
+        self.run_infallible(move |_| scry_core::agents::resolve_here(&config), |_| Request::ResolveAgents { config: request_config }, |_| Vec::new())
+    }
+
+    /// Starts an agent in the project's folder.
+    pub fn start_agent(&self, spec: &scry_core::agents::AgentSpec) -> Result<AgentProcess, String> {
+        match self.connection() {
+            None => {
+                let mut child = std::process::Command::new(&spec.command)
+                    .args(&spec.args)
+                    .envs(scry_core::agents::environment(spec))
+                    .current_dir(self.root())
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .map_err(|e| format!("couldn't start {}: {e}", spec.command))?;
+                let reader = child.stdout.take().expect("piped stdout");
+                let writer = child.stdin.take().expect("piped stdin");
+                let tail = Arc::new(Mutex::new(String::new()));
+                if let Some(mut stderr) = child.stderr.take() {
+                    let tail = tail.clone();
+                    std::thread::spawn(move || {
+                        use std::io::Read as _;
+                        let mut buf = [0u8; 4096];
+                        while let Ok(n) = stderr.read(&mut buf) {
+                            if n == 0 {
+                                break;
+                            }
+                            let mut tail = tail.lock().unwrap();
+                            tail.push_str(&String::from_utf8_lossy(&buf[..n]));
+                            if tail.len() > 4000 {
+                                let cut = (tail.len() - 2000..tail.len()).find(|&i| tail.is_char_boundary(i)).unwrap_or(tail.len());
+                                tail.drain(..cut);
+                            }
+                        }
+                    });
+                }
+                Ok(AgentProcess {
+                    reader: Box::new(reader),
+                    writer: Box::new(writer),
+                    stderr: Box::new(move || Some(tail.lock().unwrap().clone())),
+                    stop: Box::new(AgentStop::Local(child)),
+                })
+            }
+            Some(connection) => {
+                let id: u64 = self.blocking(&connection, Request::AgentStart { root: self.inner.root.clone(), spec: spec.clone() })?;
+                let (tx, rx) = std::sync::mpsc::channel();
+                connection.route_lsp(id, tx);
+                let for_stderr = connection.clone();
+                Ok(AgentProcess {
+                    reader: Box::new(LspReader::new(rx)),
+                    writer: Box::new(LspWriter { connection: connection.clone(), id }),
+                    stderr: Box::new(move || for_stderr.take_agent_stderr(id)),
+                    stop: Box::new(AgentStop::Remote(connection, id)),
+                })
             }
         }
     }
@@ -713,7 +850,7 @@ pub fn test_remote_backend(link: Arc<Link>, root: impl Into<PathBuf>, cx: &App) 
 pub fn test_host_backend(link: Arc<Link>, host: Option<&str>, root: impl Into<PathBuf>, cx: &App) -> Backend {
     let machine = Machine::Remote { link, name: "test".into() };
     let host = host.map(str::to_string);
-    Backend { inner: Arc::new(Inner { host, root: root.into(), machine, executor: cx.background_executor().clone() }) }
+    Backend { inner: Arc::new(Inner { host, root: root.into(), git_root: None, machine, executor: cx.background_executor().clone() }) }
 }
 
 #[cfg(test)]
@@ -761,7 +898,7 @@ mod tests {
         let server = scry_server::Server::new(None);
         let link = test_link(&server);
         let backend = cx.update(|cx| test_remote_backend(link.clone(), &dir, cx));
-        let (channel, _output) = backend.spawn_terminal((80, 24), Some("sleep 30"), Vec::new()).unwrap();
+        let (channel, _output) = backend.spawn_terminal(None, (80, 24), Some("sleep 30"), Vec::new()).unwrap();
         let id = channel.server_id().unwrap();
         drop(channel); // the project tab goes; the shell doesn't
         backend.keep_for_later(vec![id], vec![(dir.join("draft.txt"), "unsaved".into())]);
@@ -836,4 +973,9 @@ pub fn reveal(path: &Path) -> Result<(), String> {
         command
     };
     command.spawn().map(|_| ()).map_err(|e| format!("Couldn't reveal {}: {e}", path.display()))
+}
+
+/// A folder's name for its tab and title row.
+fn folder_name(path: &Path) -> String {
+    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string())
 }

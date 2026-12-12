@@ -12,6 +12,8 @@ pub const MAX_RECENT: usize = 10;
 #[serde(default)]
 pub struct Servers {
     pub servers: Vec<SavedServer>,
+    /// Folders opened on this machine, most recent first.
+    pub local: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -80,17 +82,35 @@ impl Servers {
     /// A folder was opened on a server: the server is saved and the folder goes first in its
     /// recent list.
     pub fn note_opened(&mut self, address: &str, folder: &str) {
-        let recent = &mut self.add(address).recent;
-        recent.retain(|f| f != folder);
-        recent.insert(0, folder.to_string());
-        recent.truncate(MAX_RECENT);
+        note(&mut self.add(address).recent, folder);
     }
+
+    /// A folder was opened on this machine: it goes first in the local recent list.
+    pub fn note_opened_local(&mut self, folder: &str) {
+        note(&mut self.local, folder);
+    }
+}
+
+fn note(recent: &mut Vec<String>, folder: &str) {
+    recent.retain(|f| f != folder);
+    recent.insert(0, folder.to_string());
+    recent.truncate(MAX_RECENT);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::repository::tests::TempDir;
+
+    #[test]
+    fn keeps_this_macs_recent_folders() {
+        let mut servers = Servers::default();
+        servers.note_opened_local("/a");
+        servers.note_opened_local("/b");
+        servers.note_opened_local("/a");
+        assert_eq!(servers.local, ["/a", "/b"]);
+        assert!(servers.servers.is_empty());
+    }
 
     #[test]
     fn round_trips_and_keeps_recent_folders_in_order() {

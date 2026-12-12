@@ -115,3 +115,24 @@ impl MarkdownPreview {
             .into_any_element()
     }
 }
+
+/// How markdown is drawn: the preview's look (spec 9.6), shared by the agent panel (14.2).
+pub fn markdown_style(cx: &gpui::App) -> gpui_kit::component::text::TextViewStyle {
+    let kit = gpui_kit::component::Theme::global(cx);
+    gpui_kit::component::text::TextViewStyle {
+        heading_base_font_size: px(14.),
+        heading_font_size: Some(std::sync::Arc::new(|level, base| {
+            base * match level {
+                1 => 2.0,
+                2 => 1.5,
+                3 => 1.25,
+                4 => 1.0,
+                5 => 0.875,
+                _ => 0.85,
+            }
+        })),
+        highlight_theme: kit.highlight_theme.clone(),
+        is_dark: cx.global::<crate::theme::Theme>().is_dark,
+        ..Default::default()
+    }
+}

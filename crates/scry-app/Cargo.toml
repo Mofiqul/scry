@@ -9,6 +9,7 @@ name = "scry"
 path = "src/main.rs"
 
 [dependencies]
+agent-client-protocol = "5.9"
 # The kit's tree-sitter (0.26), for Markdown folding and edits.
 tree-sitter = "0.26.13"
 scry-core.workspace = true
@@ -28,9 +29,10 @@ unicode-segmentation = "1"
 # The editor's native context menu with shortcuts (spec 9.2), the same crates GPUI Kit uses.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", features = ["NSMenu", "NSMenuItem", "NSView", "NSResponder", "NSEvent"] }
-objc2-foundation = { version = "0.3", features = ["NSString", "NSGeometry"] }
+objc2-app-kit = { version = "0.3", features = ["NSMenu", "NSMenuItem", "NSView", "NSResponder", "NSEvent", "NSWorkspace", "NSAccessibility"] }
+objc2-foundation = { version = "0.3", features = ["NSString", "NSGeometry", "NSValue"] }
 raw-window-handle = "0.6"
 
 [dev-dependencies]
+ttf-parser = "0.25"
 gpui = { workspace = true, features = ["test-support"] }

@@ -416,9 +416,10 @@ impl Connection {
     fn handle(&self, request_id: u64, request: Request) -> Option<Result<Value, String>> {
         let repo = |root: &PathBuf| Repository::new(root.clone());
         Some(match request {
-            Request::Open { path } => Repository::discover(&expand_home(&path))
-                .map_err(err)
-                .and_then(|repo| ok(Opened { root: repo.root().to_path_buf(), name: repo.name() })),
+            Request::Open { path } => scry_core::repository::open_folder(&expand_home(&path))
+                .and_then(|folder| ok(Opened { root: folder.root, name: folder.name, git_root: folder.git_root })),
+            Request::Discover { path } => ok(Repository::discover_root(&path)),
+            Request::Walk { root, cap } => ok(scry_core::files::walk(&root, cap)),
             Request::LayoutSet { toml } => {
                 if let Some(path) = &self.shared.layout_path {
                     let _ = write_file(path, &toml);
@@ -505,7 +506,7 @@ impl Connection {
                 ok(())
             }
 
-            Request::TerminalSpawn { root, size, agent } => {
+            Request::TerminalSpawn { root, cwd, size, agent } => {
                 let id = self.shared.next_id();
                 let shared = Arc::downgrade(&self.shared);
                 let on_exit = move || {
@@ -514,7 +515,7 @@ impl Connection {
                         shared.notify();
                     }
                 };
-                TerminalHandle::spawn(id, &root, size, agent.as_deref(), on_exit).and_then(|terminal| {
+                TerminalHandle::spawn(id, &root, cwd.as_deref().unwrap_or(&root), size, agent.as_deref(), on_exit).and_then(|terminal| {
                     self.shared.terminals.lock().unwrap().insert(id, Arc::new(terminal));
                     self.shared.notify();
                     ok(id)
@@ -549,7 +550,12 @@ impl Connection {
             }
 
             Request::ResolveLanguageServer { language, config } => ok(servers::resolve(&language, &config, &Locator::system())),
-            Request::LspStart { root, spec } => self.start_language_server(&root, &spec.command, &spec.args).and_then(ok),
+            Request::LspStart { root, spec } => self.start_process(&root, &spec.command, &spec.args, &[], false).and_then(ok),
+            Request::ResolveAgents { config } => ok(scry_core::agents::resolve_here(&config)),
+            Request::AgentStart { root, spec } => {
+                let env = scry_core::agents::environment(&spec);
+                self.start_process(&root, Path::new(&spec.command), &spec.args, &env, true).and_then(ok)
+            }
             Request::LspStop { id } => {
                 self.lsp.lock().unwrap().remove(&id);
                 ok(())
@@ -557,18 +563,39 @@ impl Connection {
         })
     }
 
-    /// Starts a language server whose stdout becomes the channel's Lsp frames.
-    fn start_language_server(&self, root: &Path, command: &Path, args: &[String]) -> Result<u64, String> {
+    /// Starts a language server or an agent (4.8, 4.9) whose stdout becomes the channel's Lsp
+    /// frames. An agent's stderr is kept (its last lines) and sent with its exit.
+    fn start_process(&self, root: &Path, command: &Path, args: &[String], env: &[(String, String)], agent: bool) -> Result<u64, String> {
         let mut child = Command::new(command)
             .args(args)
+            .envs(env.iter().map(|(k, v)| (k, v)))
             .current_dir(root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(if agent { Stdio::piped() } else { Stdio::null() })
             .spawn()
             .map_err(|e| format!("couldn't start {}: {e}", command.display()))?;
         let stdin = child.stdin.take().expect("piped stdin");
         let mut stdout = child.stdout.take().expect("piped stdout");
+        let stderr_tail = Arc::new(Mutex::new(String::new()));
+        if let Some(mut stderr) = child.stderr.take() {
+            let tail = stderr_tail.clone();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = stderr.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    let mut tail = tail.lock().unwrap();
+                    tail.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    if tail.len() > 4000 {
+                        let cut = tail.len() - 2000;
+                        let cut = (cut..tail.len()).find(|&i| tail.is_char_boundary(i)).unwrap_or(tail.len());
+                        tail.drain(..cut);
+                    }
+                }
+            });
+        }
         let id = self.shared.next_id();
         let outbox = self.outbox.clone();
         std::thread::Builder::new()
@@ -585,7 +612,14 @@ impl Connection {
                         }
                     }
                 }
-                outbox.event(Event::LspExited { id });
+                if agent {
+                    // Let stderr's last words arrive.
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    let stderr = stderr_tail.lock().unwrap().clone();
+                    outbox.event(Event::AgentExited { id, stderr });
+                } else {
+                    outbox.event(Event::LspExited { id });
+                }
             })
             .map_err(err)?;
         self.lsp.lock().unwrap().insert(id, LspProcess { child, stdin });

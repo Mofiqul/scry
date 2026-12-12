@@ -35,7 +35,7 @@ pub enum FileListEvent {
     /// A file row was selected (`None`: a group header, or nothing).
     SelectionChanged(Option<Change>),
     /// The first file, picked automatically when the project opens (not by the user).
-    AutoSelected(Change),
+    AutoSelected,
     /// Enter / `o` / double-click on a file, or its "open file" action: open it in the editor.
     Open(Change),
     /// The row's "open file" button: open the file itself in a tab.
@@ -698,7 +698,7 @@ impl FileList {
                 _ => None,
             };
             cx.emit(match change {
-                Some(change) if self.auto_selecting => FileListEvent::AutoSelected(change),
+                Some(_) if self.auto_selecting => FileListEvent::AutoSelected,
                 change => FileListEvent::SelectionChanged(change),
             });
         }

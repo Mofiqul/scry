@@ -22,10 +22,14 @@ macro_rules! icons {
                         Some(include_bytes!(concat!("../assets/icons/", $file, ".svg"))),)*
                     _ => None,
                 };
-                // File icons (VS Code's Modern theme), then GPUI Kit's own.
+                // File icons (VS Code's Modern theme), process marks (spec 12.2), then GPUI Kit's own.
                 let bytes = bytes.or_else(|| {
                     let name = path.strip_prefix("icons/")?.strip_suffix(".svg")?;
                     crate::file_icons_table::SVGS.iter().find(|(n, _)| *n == name).map(|(_, b)| *b)
+                });
+                let bytes = bytes.or_else(|| {
+                    let name = path.strip_prefix("process-icons/")?.strip_suffix(".svg")?;
+                    crate::process_icons_table::SVGS.iter().find(|(n, _)| *n == name).map(|(_, b)| *b)
                 });
                 match bytes {
                     Some(bytes) => Ok(Some(Cow::Borrowed(bytes))),
@@ -84,7 +88,6 @@ icons! {
     CHEVRON_LEFT => "chevron-left",
     CHEVRON_RIGHT => "chevron-right",
     CIRCLE_FILLED => "circle-filled",
-    CLEAR_ALL => "clear-all",
     CLOSE => "close",
     DIFF_SINGLE => "diff-single",
     ELLIPSIS => "ellipsis",
@@ -103,9 +106,30 @@ icons! {
     OPEN_PREVIEW => "open-preview",
     PREVIEW => "preview",
     SEARCH => "search",
+    SERVER => "server",
+    LAYERS => "layers",
+    // The agent panel (spec 14.2).
+    TOOLS => "tools",
+    STOP => "debug-stop",
+    SEND => "send",
+    PASS => "pass-filled",
+    BOOK => "book",
+    COPY => "copy",
+    ARROW_RIGHT => "arrow-right",
+    CIRCLE => "circle-large",
+    PI => "pi",
     SOURCE_CONTROL => "source-control",
     SPLIT_HORIZONTAL => "split-horizontal",
+    SPLIT_VERTICAL => "split-vertical",
+    MULTIPLE_WINDOWS => "multiple-windows",
+    SCREEN_FULL => "screen-full",
+    SCREEN_NORMAL => "screen-normal",
     TERMINAL => "terminal",
+    OPENAI => "openai",
+    NEOVIM => "neovim",
+    TMUX => "tmux",
+    HOMEBREW => "homebrew",
+    PULSE => "pulse",
 }
 
 /// A Codicon at `size` px. Set its color with `.text_color(...)` (GPUI tints SVGs with the

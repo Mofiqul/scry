@@ -1,10 +1,12 @@
 # Scry — Specification
 
-Scry is a lightweight, native code editor for working with AI coding agents, built to replace
-VS Code. It keeps the VS Code features used every day: tabbed file editing with language servers
-and vim mode, an Explorer, Quick Open, Source Control with live side-by-side and inline diffs, and
-an integrated terminal where your agents run. Every change, made by you or an agent, shows up the
-moment it lands on disk. All of it runs in one GPU-rendered native window with no web technology.
+Scry is a lightweight, native, terminal-centric code editor for working with AI coding agents,
+built to replace VS Code. A project opens on a terminal; like tmux or iTerm, the title bar holds
+the project's tabs, each tab a layout of panes split both ways, each pane one terminal, file or
+diff, and the Explorer follows the focused terminal's folder. It keeps the VS Code features used every day: file editing with
+language servers and vim mode, an Explorer, Quick Open, and Source Control with live side-by-side
+and inline diffs. Every change, made by you or an agent, shows up the moment it lands on disk. All
+of it runs in one GPU-rendered native window with no web technology.
 
 **How to read this spec.** It is split into articles (`## Article N`) and numbered sections
 (`### N.M`). Refer to a rule by its number, e.g. "9.4 Quick Open"; code comments do the same
@@ -27,7 +29,7 @@ marked **Planned**. Update the spec before the code.
   - [2.7 Terminal engine](#27-terminal-engine)
   - [2.8 Packaging](#28-packaging)
 - [Article 3 — Application](#article-3--application)
-  - [3.1 Project tabs](#31-project-tabs)
+  - [3.1 Projects](#31-projects)
   - [3.2 CLI and single instance](#32-cli-and-single-instance)
   - [3.3 Developing Scry with Scry](#33-developing-scry-with-scry)
   - [3.4 Session](#34-session)
@@ -35,12 +37,13 @@ marked **Planned**. Update the spec before the code.
 - [Article 4 — Look and feel](#article-4--look-and-feel)
   - [4.1 UI mockup](#41-ui-mockup)
   - [4.2 Theme, fonts, icons](#42-theme-fonts-icons)
-  - [4.3 Window and cards](#43-window-and-cards)
+  - [4.3 Window and panes](#43-window-and-panes)
   - [4.4 Title bar](#44-title-bar)
-  - [4.5 Project tabs](#45-project-tabs)
+  - [4.5 Project switcher and tabs](#45-project-switcher-and-tabs)
   - [4.6 Side cards](#46-side-cards)
   - [4.7 File icons](#47-file-icons)
   - [4.8 Status bar](#48-status-bar)
+  - [4.9 Motion](#49-motion)
 - [Article 5 — Layout and global keys](#article-5--layout-and-global-keys)
   - [5.1 Project tab keys](#51-project-tab-keys)
   - [5.2 Pane toggles](#52-pane-toggles)
@@ -62,14 +65,14 @@ marked **Planned**. Update the spec before the code.
   - [8.2 Look](#82-look)
   - [8.3 Navigation](#83-navigation)
 - [Article 9 — Editor area](#article-9--editor-area)
-  - [9.1 Tabs](#91-tabs)
+  - [9.1 Panes](#91-panes)
   - [9.2 File tabs](#92-file-tabs)
   - [9.3 Copy location](#93-copy-location)
   - [9.4 Quick Open](#94-quick-open)
   - [9.5 Syntax highlighting](#95-syntax-highlighting)
   - [9.6 Markdown preview](#96-markdown-preview)
   - [9.7 Git gutter](#97-git-gutter)
-  - [9.8 Split editors — **Planned**](#98-split-editors--planned)
+  - [9.8 Tabs and panes](#98-tabs-and-panes)
 - [Article 10 — Vim mode](#article-10--vim-mode)
   - [10.1 Scope](#101-scope)
   - [10.2 File list and diff view](#102-file-list-and-diff-view)
@@ -87,13 +90,19 @@ marked **Planned**. Update the spec before the code.
   - [11.6 Navigation](#116-navigation)
   - [11.7 Code actions and rename](#117-code-actions-and-rename)
   - [11.8 Status bar](#118-status-bar)
-- [Article 12 — Agent panel and terminal](#article-12--agent-panel-and-terminal)
-  - [12.1 Panel](#121-panel)
-  - [12.2 Tabs](#122-tabs)
+- [Article 12 — Terminal](#article-12--terminal)
+  - [12.1 Terminals in the editor area](#121-terminals-in-the-editor-area)
+  - [12.2 Titles](#122-titles)
   - [12.3 Startup command](#123-startup-command)
   - [12.4 Terminal features](#124-terminal-features)
-  - [12.5 Detach — **Planned**](#125-detach--planned)
+  - [12.5 Detach](#125-detach)
+  - [12.6 Working directory](#126-working-directory)
 - [Article 13 — Extensions — **Planned**](#article-13--extensions--planned)
+- [Article 14 — Agent panel (ACP)](#article-14--agent-panel-acp)
+  - [14.1 Agents](#141-agents)
+  - [14.2 The panel](#142-the-panel)
+  - [14.3 Plans](#143-plans)
+  - [14.4 Later](#144-later)
 
 ---
 
@@ -101,9 +110,11 @@ marked **Planned**. Update the spec before the code.
 
 ### 1.1 Purpose
 
-Replace VS Code for day-to-day work alongside AI coding agents. Write and edit code, run your
-agents beside it, watch what they change live, review it as VS Code would show it, then stage and
-commit it, all without leaving one lightweight native window.
+Replace VS Code for day-to-day work alongside AI coding agents. The terminal is the centre:
+run your agents and shells in terminal tabs, open files and diffs beside them in split editor
+groups, watch what they change live, review it as VS Code would show it, then stage and commit it,
+all without leaving one lightweight native window. The right pane talks to agents
+over the Agent Client Protocol (Article 14); agents also run in terminals.
 
 Extensions will be supported (Article 13, **Planned**). Until then the features they would add
 are built in, and language servers bundled inside installed VS Code extensions are already used
@@ -118,16 +129,20 @@ SSH or Tailscale (3.2).
 ### 1.2 Goals
 
 - Look and feel like VS Code: its themes, icons, editor, Explorer and Source Control view
-  (Article 4), using the UI mockup layout (4.1), with its default key bindings where they apply
+  (Article 4), using the UI mockup layout (4.1), with its default key bindings where they apply;
+  tabs are Zed's flat tabs (4.6)
 - A VS Code-style editor with tree-sitter highlighting, language servers and full vim mode
   (Articles 9–11)
+- Terminal-centric: a project opens on a terminal in the editor area; the title bar's tabs each
+  hold panes split both ways, one terminal, file or diff per pane (9.8, Article 12); the Explorer and Source Control
+  follow the focused terminal's working directory (12.6)
 - List changed files with git status letter and color, grouped as Staged / Changes / Merge
-  Changes (6.2); when a project opens its first changed file is selected so a diff shows at once
+  Changes (6.2)
 - Inline and side-by-side diffs with syntax and word-level highlights (Article 8)
 - Update live within ~200 ms of a change on disk or in the index (6.3)
 - VS Code's source control actions: stage, unstage, discard, commit, amend, push (6.4–6.6)
 - One window, many projects, each in a tab, restored on relaunch (3.1, 3.4)
-- An agent terminal beside every project (Article 12)
+- Agents in terminals (Article 12) and in the ACP agent panel on the right (Article 14)
 - Detach and attach: closing the window leaves terminals, agents and unsaved edits running; reopening
   brings them back; projects on other machines over SSH ([`client-server.md`](client-server.md))
 - Remote projects over SSH and Tailscale SSH, with typing as fast as local (**Planned**)
@@ -152,7 +167,7 @@ Rust (stable), Cargo workspace:
   client, file operations, file read and atomic write, the PTY), unit-tested with `cargo test`
 - `crates/scry-app`: the GPUI application. It reaches the project's disk and runs processes (git,
   file IO, the watcher, terminals' PTYs, language servers) only through `Backend` (`backend.rs`),
-  one per project tab. `Backend` talks to the daemon over a socket (`connection.rs`), or runs
+  one per project. `Backend` talks to the daemon over a socket (`connection.rs`), or runs
   `scry-core` in-process (tests, and when the daemon can't start) ([`client-server.md`](client-server.md) 3)
 - `crates/scry-proto`: client–server messages and framing
 - `crates/scry-server`: the server, no GPUI: a library the app runs as its local daemon, and the
@@ -225,14 +240,19 @@ dropped on its Dock icon or opened with Finder's "Open With".
 
 ## Article 3 — Application
 
-### 3.1 Project tabs
+### 3.1 Projects
 
-Each tab holds one project (a git repository): its three pane cards and its status bar.
-- Open with the folder picker (⌘T / ⌘O, or `+` in the title bar), drag and drop, the Dock icon /
-  Finder's "Open With", or `scry <path>...` (3.2)
-- Each project keeps its own terminals, editor tabs and layout, alive while you switch tabs
-- A background tab shows when its repository changed (4.5)
-- Tabs are restored on relaunch (3.4)
+A window holds any number of projects, one on screen at a time. A project is a folder (a git
+repository or not), its three pane cards, its tabs (9.8) and its status bar. Its folder is where
+its first terminal starts; git features follow the repository the Explorer is in (Article 6,
+12.6), and are absent outside one.
+- Open with the folder picker (⌘O, or "Open Folder…" in the project switcher), drag and drop, the
+  Dock icon / Finder's "Open With", or `scry <path>...` (3.2)
+- Switch with the project switcher in the title bar (4.5) or ⌃Tab / ⌃⇧Tab
+- Each project keeps its own tabs, terminals and layout, alive while you switch
+- Launching with no saved projects and no paths opens the current folder (`~` from the Dock)
+- A background project shows when its repository changed (4.5)
+- Projects are restored on relaunch (3.4)
 - Look: 4.5; keys: 5.1
 
 ### 3.2 CLI and single instance
@@ -272,14 +292,18 @@ does to its own.
 
 ### 3.4 Session
 
-`~/.config/scry/session.toml` (TOML, `serde` + `toml`) keeps the open project tabs, the active
+`~/.config/scry/session.toml` (TOML, `serde` + `toml`) keeps the open projects, the active
 one, and the window position; per project its layout (pane widths, which panes are shown, diff
-mode, list or tree view, Explorer or Source Control), its kept file tabs and the active one, and
-Quick Open's recently opened files (9.4).
+mode, list or tree view, Explorer or Source Control), its tabs (9.8: per tab the split tree with
+its ratios and, per pane, its kept file or its terminal by server id; the focused pane; the active
+tab), the Explorer's folder, and Quick Open's recently opened files (9.4).
 - Saved half a second after a change and when the window closes; written atomically
 - On launch the saved tabs reopen (folders that are gone are skipped), then any paths from the
   command line are added
-- Diff tabs aren't saved; they follow the live status
+- Diff panes aren't saved; they follow the live status
+- A session from before tabs keeps its split tree as the first tab, each group showing its active
+  item; every other item it kept gets a tab of its own (a session from before groups: its file
+  tabs, the active one first). Running terminals with no saved place get a tab each
 - With the daemon, the layout lives on the server (`layout.toml` beside this file, written by the
   server) along with unsaved edits; this file's tabs are used only when the server has no layout
   yet, or when the daemon can't start ([`client-server.md`](client-server.md) 5.4)
@@ -294,12 +318,17 @@ Unknown keys, wrong types and out-of-range sizes are reported at startup and the
 |---|---|---|
 | `vim_mode` | vim keys (Article 10) | `true` |
 | `soft_wrap` | file tabs wrap long lines at the editor's width, like VS Code's `editor.wordWrap`; applied to open tabs on save | `true` |
-| `agent_command` | the agent terminal's startup command (12.3) | none |
+| `agent_command` | the project's first terminal's startup command (12.3) | none |
 | `commit_message_command` | Generate Commit Message's AI command (6.5) | `claude -p` when on PATH |
 | `ui_font` | sidebar, tabs, status bar | the system font |
 | `code_font` | diff, editor, terminal, vim command line | Menlo |
+| `symbol_font` | the font for icon glyphs the code font lacks (Nerd Font icons in prompts and status lines, 4.2) | Symbols Nerd Font (bundled) |
 | `code_font_size`, `terminal_font_size` | 8–32; diff rows and terminal lines scale with them | 12 |
+| `terminal_line_spacing` | 1–2; the terminal's row height as a multiple of the font's (Ghostty's `adjust-cell-height = 24%` is 1.24) | 1 |
+| `animations` | panes and tabs move rather than jump (4.9); off, every change is instant | `true` |
+| `font_thicken` | let macOS thicken text strokes (font smoothing), as native apps do; off, text is drawn as Ghostty and iTerm2 draw it. Applies after a restart | `false` |
 | `[lsp.<language>]` | `command`, `args`, `enabled` (11.1) | discovered |
+| `[[agents]]` | `name`, `command`, `args`, `env`: an ACP agent for the agent panel (14.1); one named like a built-in replaces it | the built-ins found |
 
 A font that isn't installed falls back to its default with a note in the status bar. Files open
 in Scry's own editor (Article 9); there is no external editor, and an `editor` key left in an old
@@ -315,18 +344,22 @@ Everything is drawn after the VS Code element named in each section.
 
 ```
 +--------------------------------------------------------------------------------------------+
-| ● ● ●  ▪ scry  main ×   ▪ api  feat/x ●   +                            [◧] [◫▤] [◨]     |  title bar + tabs
-|  ╭───────────────╮ ╭─────────────────────────────────────────╮ ╭──────────────────────────╮ |
-|  │ Explorer│Source│ │ app.rs ×  lib.rs  main.rs (Index)       │ │ claude ×  zsh  +   ↻ ⌫  │ |  card tab bars
-|  │ Source Control⋯│ │ scry › app.rs                   [‹] [›] │ │ $ claude                 │ |
-|  │ ▾ Staged    1 │ │  12  let a = 1       │  12  let a = 1     │ │ > fix the bug            │ |
-|  │   app.rs    M │ │  13 -let b = 2       │  13 +let b = 3     │ │                          │ |
-|  │ ▾ Changes   3 │ │                                         │ │                          │ |
-|  │ ▸ Graph       │ │                                         │ │                          │ |
+| ● ● ● [◧] (s) │ ▸ claude × │ ▸ zsh │ +                                          [◫▤] [◨]     |  title bar + tabs
+|  ╭───────────────╮ ╭────────────────────┬────────────────────╮ ╭──────────────────────────╮ |
+|  │ Explorer│Source│ │ ▸ claude        ⋯ │ ▸ nav            ⋯ │ │ Agents (ACP)             │ |  pane headers
+|  │ ~/code/scry  ⋯ │ │ $ claude           │ $ ls               │ │                          │ |
+|  │ ▾ crates      │ │ > fix the bug      ├────────────────────┤ │                          │ |
+|  │   ▸ scry-app  │ │                    │ app.rs  src      ⋯ │ │                          │ |
+|  │   ▸ scry-core │ │                    │ 12 let a = 1       │ │                          │ |
+|  │   Cargo.toml  │ │                    │ 13 let b = 3       │ │                          │ |
 |  ╰───────────────╯ ╰─────────────────────────────────────────╯ ╰──────────────────────────╯ |
-|  NORMAL  ⎇ main ↑2 ↓0  M 3 A 1 D 0              app.rs  Ln 13   Side by Side   ● Live       |  status bar
+|  NORMAL  ⎇ main ↑2 ↓0  M 3 A 1 D 0              app.rs  Ln 13   Side by Side                |  status bar
 +--------------------------------------------------------------------------------------------+
 ```
+
+`[◧]` toggles the left pane, `(s)` is the project switcher (4.5), then the active project's tabs.
+The middle card shows the active tab's panes (9.8), here a terminal beside a terminal over a file;
+the right card is the ACP agent panel (Article 14), hidden until opened.
 
 ### 4.2 Theme, fonts, icons
 
@@ -335,54 +368,96 @@ Everything is drawn after the VS Code element named in each section.
   bars are VS Code's `#202122` (sampled), so an active tab in the editor colour `#121314` stands
   out
 - UI font: the system font (SF Pro on macOS); code font: monospace (SF Mono / Menlo by default,
-  configurable, 3.5)
+  configurable, 3.5). Glyphs the code font lacks (the Nerd Font icons in shell prompts and nvim
+  status lines) fall back to Symbols Nerd Font, bundled with Scry (Nerd Fonts 3.5.1, MIT; its
+  icon sets keep their own licences, listed in its README), or to `symbol_font` (3.5). (The
+  bundled copy maps `m` to one of its icons: GPUI won't load a font without an `m`, and would
+  quietly put another font in its place.) The
+  terminal sends icon characters (the Private Use Areas, U+E000–F8FF, U+F0000–10FFFD) straight to
+  that font, rather than leaving the choice to macOS' fallback, and sizes and places each icon by
+  Ghostty's Nerd Font rules (12.4), as Rex does; in the terminal, diff view, completion,
+  hover and the vim command line
 - Icons: VS Code's Codicons (CC-BY 4.0), bundled as SVGs (GPUI won't load the Codicons font
   because it has no `m` glyph)
 
-### 4.3 Window and cards
+### 4.3 Window and panes
 
-Like VS Code with floating panels: a thin title bar on top, then the three panes (files | editor |
-agent) as rounded cards (1 px border, ~8 px radius) separated by small gaps on a slightly
-different window background, then the status bar. The gaps are the resize handles (5.4).
+Like Zed: a thin title bar on top, then the three panes (files | editor | agent) flush with each
+other and the window's edges, square-cornered and separated only by 1 px lines in the card border
+colour (`#2a2b2c` dark, `#e5e5e6` light), then a line and the status bar. The panes are still
+called cards elsewhere in this spec. The lines between panes are the resize handles (5.4).
 
 ### 4.4 Title bar
 
-Scry's own title bar, like VS Code's custom title bar on macOS (35 px tall): a transparent
-titlebar with the traffic lights inside it, then the project tabs (4.5), and on the right: toggle
-file list, Side-by-side / Inline switch, toggle agent panel (and the `DEV` badge in debug builds,
-3.3).
-Drag empty space to move the window, double-click to zoom. The title bar uses the editor tab
-bar's tone (`#202122` dark, `#f0f0f3` light) so the active project tab stands out.
+Scry's own title bar, like VS Code's custom title bar on macOS but 40 px tall: a transparent
+titlebar with the traffic lights inside it, then toggle left pane (Codicon `layout-sidebar-left`,
+⌘B), the project switcher (4.5), the active project's tabs (9.8), and on the right: the `DEV`
+badge in debug builds (3.3) and toggle agent panel (ACP, Article 14). The two pane toggles are
+round buttons, like the switcher, all three 32 px (the tabs' track height). (Side by side / Inline is switched from the status bar, 4.8.)
+While the left pane is shown, the part of the title bar above it (as wide as the pane, wider only
+when the buttons and tabs need it) holds the traffic lights, the two buttons and the left pane's
+tabs (6.1), ending in the pane's 1 px line; the project's tabs (centred) start after it, above the middle
+card, so showing the left pane pushes them right and hiding it brings them back.
+Likewise, while the agent panel is shown, the part above it (as wide as the panel, starting with
+its 1 px line) holds the panel's thread tabs (14.2) and ends with the agent panel toggle.
+Drag empty space to move the window, double-click to zoom (Scry moves the window itself, so tabs
+and buttons in the title bar drag and click as themselves). The title bar uses the editor tab
+bar's tone (`#202122` dark, `#f0f0f3` light) so the active tab stands out.
 
-### 4.5 Project tabs
+### 4.5 Project switcher and tabs
 
-Styled like VS Code editor tabs: small colored icon with the repo's first letter, repo name,
-dimmed branch, change count badge.
-- The card tab geometry (4.6) on the title bar's bottom border: the active tab has the body's
-  color and flows into it, with edges, rounded top corners and flares on both sides (it isn't in a
-  card's corner), and a close `×`; dividers between inactive tabs
-- Others are dimmed and show `×` on hover, or a `●` when their repo changed in the background
-- `+` opens a project; drag tabs to reorder
+The popovers (the project list, Quick Open 9.4, the server picker) have 16 px corners and their
+rows and filter input 10 px ones, concentric inside the 6 px padding. Badges (change counts, the
+`DEV` badge, the vim mode) are pills.
 
-### 4.6 Side cards
+The project switcher is a round button with an icon alone (Codicon `layers`), with a `●` when
+another project's repository changed in the background. Clicking it shows a list under it, like
+the server picker (client-server.md 6.6), grouped by server: a header per server ("This Mac"
+first, then each remote host in the order its projects were opened, with its connection dot as in
+the server picker), and under it that server's open projects: icon (a small coloured square with
+the repo's first letter), name, dimmed branch and change count badge, the active one highlighted,
+a `●` for background changes, `×` on hover to close it; then that server's recently opened
+folders that aren't open (up to 5, from `servers.toml`, client-server.md 6.6), dimmed with a
+folder icon and the path (`~` for home), which open as a project when picked (connecting first
+when needed). Saved servers with recent folders and no open project are listed after the others.
+Then "Open Folder…" (⌘O) and "Open Remote…" (⇧⌘O). Click a row or use ↑ ↓ Enter to switch; Esc or a click outside closes the list.
 
-Every card's tab bar (left, editor, right) has VS Code's exact geometry:
-- 31 px tall plus a 1 px bottom border, a shade darker than the card
-- The active tab, in the card's or editor's colour, runs the bar's full height, sitting flush in the
-  card's top-left corner when it's first. It has a 1 px edge on each inner side, a 6 px rounded top
-  corner there (its edge line follows the curve), and a 6 px flare where that edge meets the
-  bottom border; it covers the border
-  below it, so it flows into the content
-- Inactive tabs have no background; a 1 px × 16 px divider sits between two inactive tabs
-- Inside a tab: 5 px left padding, a 16 px icon, 5 px gaps, an 18 px close button (16 px `×`)
-  and 7 px right padding; the title is regular weight (also on the active tab), sits 1 px below
-  centre and truncates when narrow
-- Edges and the bar's border use the card border colour (`#e5e5e6` light, as VS Code)
+The tabs after it are the active project's (9.8): pills in a rounded track (4.6), centred in the
+title bar. The active pill is raised (the pill colour and a soft shadow); the others are text
+on the track, dimmed, with a soft fill on hover. Any pill shows its close `×` on hover.
+- A tab shows its panes' icons (up to 4): its focused pane's first, on top, then the others in
+  reading order, 18 px tiles stacked like avatars (each tucked 7 px under the one before, ringed
+  in the pill's colour), terminals' as
+  app-style tiles (12.2), then its focused pane's title (a terminal's process, a file's name) and dimmed
+  folder (a terminal's working directory, `~` for home; a file's folder), a `●` while a file in it
+  has unsaved changes (`×` on hover). The `●` /
+  `×` sit over the pill's right end, on the pill's colour, covering the end of the title rather
+  than taking room; the `×` shows on hover
+- While a tab or pane is dragged over a pill, the pill is outlined in the focus colour
+- `+` opens a new tab with a terminal (⌘T); drag a tab onto another to reorder them; drop a pane
+  (9.8) on a tab to move it there
 
-The bar is followed by a title row with actions on the right. Left: Explorer / Source
-Control (6.1); right: terminals (12.2). The left card's text is 1 px smaller than the rest of the UI (12 px rows
-and tabs, 11 px folder paths, status letters and titles, 10 px badges), like VS Code's denser side
-bar.
+### 4.6 Tabs
+
+The title bar's tab groups (the project's tabs, 4.5, and the left pane's, 6.1) are pills in a
+track, like a segmented control:
+- Track: 32 px tall, fully rounded, 2 px padding and gaps, a shade darker than the title bar
+  (`#18191a` dark, `#e4e4e8` light)
+- Pill: 28 px tall, fully rounded, 10 px side padding, 6 px gaps between its icon (16 px), title
+  and the rest; the active pill in the pill colour (`#313233` dark, `#ffffff` light) with a soft
+  shadow and the bright text colour, the others with no fill (half the pill colour on hover) and
+  the dimmed text colour. A 1 px × 14 px separator (`#3a3b3c` dark, `#cecece` light) sits
+  between two pills, hidden beside the active pill and beside the one under the pointer. The project's pills are up to 240 px wide and shrink evenly to fit
+  (the folder first, then the title truncates) down to 64 px; past that they scroll sideways inside
+  the box (a trackpad's sideways swipe or a mouse wheel; the `+` stays put), a tab running past an end cut by its rounded end (a half ring in
+  the title bar's colour over each end covers what's outside the curve, since GPUI clips to
+  rectangles), and switching tabs scrolls the active one into view. The tabs never
+  run under the title bar's buttons
+
+Cards have no tab bars: the left card starts with its title row (actions on the right), the right
+card (Article 14) too, and the middle card's panes have slim headers (9.8). The left card's text
+is 1 px smaller than the rest of the UI (12 px rows, 11 px folder paths, status letters and
+titles, 10 px badges), like VS Code's denser side bar.
 
 ### 4.7 File icons
 
@@ -396,8 +471,8 @@ text color. Used in the Explorer, the Source Control list, editor tabs and Quick
 
 ### 4.8 Status bar
 
-VS Code's status bar without a border, on the window background (small Codicons, compact labels),
-one per project tab. From left to right:
+VS Code's status bar with a 1 px top line, on the window background (small Codicons, compact labels),
+one per project. From left to right:
 - Vim mode badge, colored per mode (10.7); in COMMAND and SEARCH mode the bar becomes the `:` /
   `/` input line, like vim's command line
 - Branch with ahead/behind counts against upstream (↑ ahead, ↓ behind); a detached HEAD shows the
@@ -407,9 +482,38 @@ one per project tab. From left to right:
 - The active file's path and position: `Ln 13` in a diff, `Ln, Col` in a file tab; "n of m"
   while searching
 - Diff mode: Side by Side / Inline; clicking it switches
-- Watcher state: ● Live (green), Paused, or an error (e.g. not a git repo, git not found)
+- Watcher state, only when something's wrong: Reconnecting… / Server stopped, or not watching
+  (with the error, e.g. git not found); nothing while it's live
 - Short messages (saved, copied, errors) appear here for a few seconds
 - Clicking the branch or counts focuses the file list
+
+### 4.9 Motion
+
+Panes and tabs move to their new places rather than jumping, like real objects: short (180 ms for
+panes, 160 ms for tabs), easing out (fast, then settling), never blocking input; a change made
+while one is moving starts from where things are on screen. Off with `animations = false` (3.5)
+or macOS' Reduce Motion (System Settings → Accessibility → Display), when every change is
+instant.
+- Splitting (9.8): the new pane grows in from the divider along the split's axis while its
+  neighbour gives way; its content fades in
+- Closing a pane: it shrinks away along the axis it shared with its neighbour, fading, as the
+  neighbours grow into its space
+- Moving a pane by drag and drop, docking a floating one, and full (zoom) and restore: every pane
+  of the tab slides and resizes from its old place to its new one
+- Floating a pane: its card fades in, growing from 96 %
+- Switching tabs: the raised pill slides along the track from the old tab to the new one, and
+  the new tab's panes slide in from the side of the tab left (24 px) as they fade in
+- Opening and closing tabs: the other pills glide to their new places, and a new pill grows in
+  from nothing
+- A tab's icon stack (4.5): when another pane is focused, its icon glides to the front and the
+  others slide back to their new places
+- The left pane's Explorer / Source Control pills (6.1): the raised background slides between them
+- Showing and hiding the side panes (⌘B, ⌥⌘B, 5.2): the pane's width grows from or shrinks to
+  nothing, its content sliding in from (or out to) the window's edge while the middle card gives
+  way; the title bar's part above the left pane (4.4) follows its width, its tabs fading with it.
+  (A pane that collapses for a narrow window, 5.4, doesn't animate)
+- The model changes at once (keys, saves and tests see the new layout); only the drawing
+  catches up
 
 ---
 
@@ -417,22 +521,25 @@ one per project tab. From left to right:
 
 ### 5.1 Project tab keys
 
-`⌘T` / `⌘O` open a project in a new tab, `⌘W` closes the active editor tab and then the project tab
-once none are left, `⌘1…⌘9` select a tab (`⌘9` = last), `⌘⇧]` / `⌘⇧[` next / previous project tab.
+`⌘T` (and ⌃⇧`) opens a new tab with a terminal, `⌘O` opens a project, `⌘W` closes the focused pane
+and then the project once none are left, `⌘1…⌘9` select a tab (`⌘9` = last), `⌘⇧]` / `⌘⇧[` next /
+previous tab, ⌃Tab / ⌃⇧Tab next / previous project.
 
 ### 5.2 Pane toggles
 
 VS Code's: `⌘B` (`ctrl-b` on Linux / Windows) shows or hides the left pane, `⌥⌘B` (`ctrl-alt-b`) the
-right (agent) pane; the title bar buttons do the same.
+right (ACP agent) pane, hidden by default; the title bar buttons do the same.
 - Hiding the pane that has keyboard focus moves focus to the editor area (the active tab), so keys
   keep going somewhere visible; showing a pane doesn't take focus
-- Which panes are shown is kept per project tab in the session (3.4)
+- Which panes are shown is kept per project in the session (3.4)
 - On Linux / Windows, `ctrl-b` typed in a vim-mode editor stays vim's (page up), and the terminal
   keeps it (tmux and shells use it): toggle from another pane or the title bar there
 
 ### 5.3 Focus
 
-- `⌘` moves focus to the terminal and back to the file list; clicking elsewhere also leaves it
+- ⌘` focuses the last-focused terminal tab (opening a terminal in the active group if there is
+  none) and, from a terminal, goes back to the file list; clicking elsewhere also leaves it
+- ⌃⇧` opens a new tab with a terminal (12.1)
 - In the terminal, Esc goes to the program (agents use it to interrupt); ⌘ shortcuts and ⌃⇧
   letter chords (e.g. ⌃⇧G) still reach Scry, like VS Code's terminal (a terminal can't tell ⌃⇧G
   from ⌃G anyway)
@@ -442,19 +549,25 @@ right (agent) pane; the title bar buttons do the same.
 
 ### 5.4 Resizing and narrow windows
 
-- All three panes resize by dragging the gaps between them; sizes are saved per project
+- All three panes resize by dragging the lines between them (a 5 px grab area, the focus colour
+  on hover and while dragging, like the sashes between panes, 9.8); sizes are saved per project
+- Panes in a tab resize by dragging the sashes between them (9.8)
 - Narrow windows: the agent panel collapses first, then the file list
 
 ---
 
 ## Article 6 — Source Control
 
-The left card's Source Control tab: VS Code's Source Control view.
+The left card's Source Control tab: VS Code's Source Control view, for the git repository that
+contains the Explorer's folder (12.6). When the folder isn't in one, the view says "The folder
+isn't a git repository" and the status bar shows no branch or counts. When the Explorer moves into
+another repository the view, the Graph and the watcher switch to it, and diff tabs of the old one
+close (they follow the live status).
 
 ### 6.1 Left pane tabs
 
-Explorer and Source Control tabs at the top of the left card (Codicons `files` and
-`source-control` with their titles), styled as 4.6. The choice is kept per project (Source
+Explorer and Source Control tabs: a small pill group (4.6) of icons alone (Codicons `files` and
+`source-control`), in the title bar (4.4) above the left card while it's shown. The choice is kept per project (Source
 Control by default); `⇧⌘E` shows the Explorer, `⌃⇧G` Source Control, each focusing its list.
 
 ### 6.2 Changes list
@@ -473,7 +586,6 @@ Control by default); `⇧⌘E` shows the Explorer, `⌃⇧G` Source Control, eac
   matched against the file name, or against the whole path when it contains `/`; groups left
   empty are hidden
 - Selecting a row opens its diff in a preview tab (9.1); Enter or a double-click keeps the tab
-- When a project opens, its first changed file is selected so a diff shows at once
 
 ### 6.3 Live updates
 
@@ -545,10 +657,14 @@ The left card's Explorer tab: VS Code's file explorer.
 
 ### 7.1 Tree
 
-- Every file in the repository, tracked and untracked (`git ls-files`); gitignored ones dimmed,
-  and ignored folders like `target/` or `node_modules/` arrive as one entry, read from disk only
-  when opened
-- A root row with the repository's name (collapsible) and indent guides; folders first, then
+- The root is the focused terminal's working directory (12.6); before any terminal reports one,
+  the project's folder. The title row says `Explorer`
+- Inside a git repository: every file under the root, tracked and untracked (`git ls-files`);
+  gitignored ones dimmed, and ignored folders like `target/` or `node_modules/` arrive as one
+  entry, read from disk only when opened
+- Outside one: every folder is read from disk when opened (`read_dir`), with no git decorations;
+  dot-files are shown
+- A root row with the folder's name (collapsible) and indent guides; folders first, then
   files, by name; folders holding a single folder compact into one row (`src/ui`)
 - Git decorations: the name and icon in the status color plus the status letter; folders
   containing changes show a dot in that color
@@ -568,7 +684,7 @@ The left card's Explorer tab: VS Code's file explorer.
 - Cut / Copy keep a file clipboard (the cut row stays dimmed); Paste copies a file or folder into
   the selected folder, or moves it for a cut (naming copies `name copy`, `name copy 2`, …);
   pasting a folder into itself is refused
-- Open to Side opens the file in a kept tab until split editors land (9.8)
+- Open to Side opens the file in a new pane to the right of the focused one (9.8)
 - Renaming or moving a file updates its open tabs (and their language server documents), the
   Explorer, Quick Open's recent files and any tab under the moved folder
 - A folder created in this session appears at once, even while it's empty (git never lists empty
@@ -635,32 +751,34 @@ too large to diff" with its size.
 
 ## Article 9 — Editor area
 
-The middle card: VS Code's editor group. Origin: a tabbed editor in the middle pane using GPUI
+The middle card: the active tab's panes (9.8), each showing one item. Origin: an editor using GPUI
 Kit's editor (https://gpui-kit.com/component/editor/), with tree-sitter highlighting, language
 servers and full vim mode.
 
-### 9.1 Tabs
+### 9.1 Panes
 
-A card tab bar (4.6). A tab is one of:
+A pane shows one of:
+- **Terminal** (Article 12), from ⌘T / ⌃⇧`, a split (9.8), or the project opening
 - **File** (9.2), from the Explorer, Quick Open, a Source Control row's "open file", a diff (see
   below), or a definition in another file
-- **Diff** (Article 8), from Source Control; diff tabs share one diff view (switching back reloads
-  it)
+- **Diff** (Article 8), from Source Control
 - **Commit diff**, read-only, from the Graph (6.7)
 
 Behaviour:
-- A single click opens a preview tab (title in italics) that the next single click replaces; a
+- A single click opens a preview (title in italics) that the next single click replaces; a
   double-click, Enter or an edit keeps it
 - ⌘E (Open File, also in the app menu), Enter / `o` in a diff, or double-clicking a diff line
-  opens the selected change's file in a kept file tab at the diff's current line, focused; a
-  deleted file can't be opened (the status bar says so)
-- Opening a file that's already open focuses its tab; new tabs open right of the active one;
-  closing a tab activates its neighbour
-- ⌘S saves, ⌘W closes the active tab (the project tab once none are left), ⌃Tab / ⌃⇧Tab cycle
-  editor tabs
-- Each tab has its own breadcrumb; the Explorer reveals the active tab's file
-- Kept file tabs are restored with the session (3.4); diff tabs follow the live status instead
-- The right end of the tab bar shows actions for the active tab's file type (Markdown: 9.6)
+  opens the selected change's file, kept, at the diff's current line, focused; a deleted file
+  can't be opened (the status bar says so)
+- Where a file or diff opens: a file that's already open in a pane is focused there (switching
+  tabs if needed). Otherwise it replaces what the focused pane shows when that's a file or diff
+  without unsaved changes (or the pane is empty); else the tab's last focused such pane; else the
+  focused pane splits to the right. A terminal, or a file with unsaved changes, is never replaced
+- ⌘S saves, ⌘W closes the focused pane (the project once none are left)
+- Files are keyed by absolute path, so a file from any folder can be open
+- The Explorer reveals the focused pane's file
+- Kept files are restored with the session (3.4); diffs follow the live status instead
+- The pane header shows actions for the file type (Markdown: 9.6)
 
 ### 9.2 File tabs
 
@@ -691,7 +809,7 @@ copied.
 
 ### 9.4 Quick Open
 
-VS Code's Go to File. ⌘P, from anywhere in the project tab, shows a box at the top of the window,
+VS Code's Go to File. ⌘P, from anywhere in the project, shows a box at the top of the window,
 centered and as wide as VS Code's (62% of the window, at most 600 px), with a search field ("Search files by name (append : to go to line or @ to go to
 symbol), or paste a path") over a list (file icon, name, dimmed folder).
 - **Empty field**: the project's recently opened files, most recent first (the active file
@@ -699,8 +817,10 @@ symbol), or paste a path") over a list (file icon, name, dimmed folder).
 - **Typing** filters fuzzily (letters in order, case-insensitive): matches in the file name beat
   matches in its path (a query with `/` matches the whole path), word starts (after `/ . _ -`,
   camelCase) and runs of letters rank higher, then shorter paths; spaces are ignored. Results come
-  in two groups, **recently opened** then **file results** (every file in the work tree from `git
-  ls-files`, gitignored ones left out, re-listed in the background each time the box opens),
+  in two groups, **recently opened** then **file results** (every file in the Explorer's
+  repository from `git ls-files`, gitignored ones left out; outside a repository, the files under
+  the Explorer's folder, skipping dot-folders, up to 20,000; re-listed in the background each time
+  the box opens),
   labelled on their first row. Matched letters are bold in the highlight color
 - **`:line`**: `name:12` / `name:12:5` open the file at that line (and column); a lone `:12` goes
   to line 12 in the active file ("Go to line 12")
@@ -739,9 +859,8 @@ get their sizes in a rendered preview, GPUI Kit's Markdown view.
   (unsaved text too)
 - Modes: ⌘K V shows the preview to the side (editor | preview, half and half); ⌘⇧V shows it alone
   in place of the editor; the same keys again go back. Handled before vim, so `v` after ⌘K doesn't
-  start Visual mode. The editor area has one tab group, so the side preview lives inside the
-  file's tab
-- Tab bar actions: "Open Preview" (Codicon `preview`, ⌘⇧V) and "Open Preview to the Side"
+  start Visual mode. The side preview lives inside the file's pane
+- Pane header actions: "Open Preview" (Codicon `preview`, ⌘⇧V) and "Open Preview to the Side"
   (Codicon `open-preview`, ⌘K V), each highlighted while showing; while the preview is in place,
   the first shows `go-to-file` and goes back to the editor
 - The side split is resizable like VS Code's sash: drag the divider (a 1 px line with a 5 px grab
@@ -770,11 +889,51 @@ between lines where lines were deleted; the same colors mark the scrollbar's lef
 - The marks update as you type (debounced ~100 ms); the index version is re-read after each
   repository refresh (staging, commits, checkouts) and on save
 
-### 9.8 Split editors — **Planned**
+### 9.8 Tabs and panes
 
-The editor area splits into up to three editor groups, each showing its own file.
-- `⌃w v` splits vertically, `⌃w s` horizontally (vim's window keys)
-- `⌃w q` / `:q` close the active split's file (the split closes with its last file)
+Like tmux windows or iTerm tabs. A project has tabs, shown in the title bar (4.5); each tab is a
+tree of splits whose leaves are panes, nesting both ways; each pane shows one terminal, file or
+diff (9.1) under a slim 24 px header.
+- Pane header: the item's icon and title (a terminal's process, 12.2; a file's name with its
+  folder dimmed; a diff's file and side, in its status colour), italic for a preview, then on the
+  right its actions (a diff's "n of m" and previous / next change; Markdown's preview buttons,
+  9.6), then split right, split down, floating (Codicon `multiple-windows`, highlighted while
+  floating), full (`screen-full`; `screen-normal` while zoomed; not on a floating pane) and close
+  (a dot while a file has unsaved changes), all square buttons with 4 px rounded corners, 20 px in the 24 px header so they
+  clear its edges, with 16 px icons (Codicons' grid, sharp on 1x screens), their hover answering at once (only the project redraws, its cached panes
+  reused). A terminal's title is followed by its working directory, dimmed
+  (`~` for home). The focused pane's header has the pane's background and a bright title; the
+  others a muted shade (`#1a1b1c` dark, `#f5f5f7` light) and a dimmed title
+- Floating: the button takes the pane out of the tab's splits and floats it above the other panes
+  as a card (8 px corners, a border and shadow), first 60 % of the tab's area each way, centred,
+  each further one nudged 4 %. Drag its header to move it, and any edge (6 px) or corner (14 px)
+  to resize it, like a window, with the matching resize cursor (it stays inside the area, at
+  least 20 % each way). The card takes the mouse, so the panes beneath don't (no selecting text
+  under it while dragging); its place is kept as fractions of the
+  area, so it follows the window's size, and with the session. The button again docks it right of
+  the last focused split pane. The tab's only split pane can't float (the status bar says so)
+- Full: the button or ⌘⇧↵ zooms the pane to fill the tab's area, like tmux or iTerm2, hiding the
+  other split panes (floating ones stay); the button again, ⌘⇧↵, focusing another pane, switching
+  tabs, splitting or closing it brings the layout back. Not saved with the session
+- New tab: ⌘T, ⌃⇧` or the `+` after the tabs, with a terminal in the focused terminal's folder
+  (12.6). Tabs: ⌘1…⌘9, ⌘⇧] / ⌘⇧[, a click; vim's `gt` / `gT` in a file also cycle them
+- Split: `⌘\` to the right, `⌘K ⌘\` down, or the header's buttons: a new pane beside the focused
+  one showing the same file or diff (a second editor, like VS Code; open another file to fill
+  it), or a new terminal in the same folder when the focused pane is a terminal
+- Focus: clicking a pane, `⌘K ⌘←/→/↑/↓` (to the neighbour sharing the most edge, the first on a
+  tie). A terminal taking focus also focuses its pane
+- Vim's window keys (`⌃w v` / `⌃w s`, `⌃w h/j/k/l` between panes) are **Planned**
+- Sashes between panes are like the Markdown preview's (9.6): a 1 px line with a 5 px grab area,
+  the focus colour on hover and while dragging, each side at least 15%; double-click evens them
+- Closing a pane gives its space to its neighbour; closing a tab's last pane closes the tab (the
+  next one shows); the project's last pane, when closed, leaves an empty pane showing "New
+  Terminal ⌘T" and "Go to File ⌘P", and ⌘W there closes the project
+- Closing a tab with ×: files with unsaved changes ask Save / Don't Save / Cancel first, and its
+  terminals end
+- Drag a pane by its header onto another pane: near an edge (the outer quarter) it moves to that
+  side of it, in the middle the two swap; the drop area is tinted with the focus colour while
+  dragging. Dropped on a tab (4.5), it moves into that tab, right of its focused pane. A pane
+  that leaves a tab empty closes it
 
 ---
 
@@ -953,32 +1112,54 @@ errors ⚠ warnings.
 
 ---
 
-## Article 12 — Agent panel and terminal
+## Article 12 — Terminal
 
-The right card: VS Code's secondary side bar holding a tabbed terminal.
+VS Code's integrated terminal, as panes in the editor area.
 
-### 12.1 Panel
+### 12.1 Terminals in the editor area
 
-- Starts in the repository root; run any agent in it (claude, codex, aider, …)
-- Each project tab has its own terminals, kept alive when you switch tabs
+- A project opens on one terminal in the editor area (9.1, 9.8), started in the project's
+  folder; run any agent in it (claude, codex, aider, …)
+- ⌘T / ⌃⇧` (and the `+` after the tabs) opens a new login shell in a new tab, and a split (9.8)
+  one in a new pane, in the focused terminal's folder (12.6), else the project's
+- Each project has its own terminals, kept alive when you switch projects
 - The terminal uses the editor background and the theme's terminal palette
-- Restart and clear (right of the tab bar) act on the active tab; when the shell exits, Enter
-  restarts it
+- A terminal is never a preview; its icon follows its process (12.2). When the shell exits,
+  Enter restarts it; View → Clear Terminal clears the screen and scrollback (and the shell's own
+  ⌃L / `clear` work)
+- Closing a terminal's pane ends its shell
 
-### 12.2 Tabs
+### 12.2 Titles
 
-- A card tab bar (4.6), the active tab in the editor colour flowing into the terminal; `×` on
-  the active tab and on hover; tabs share the width and truncate titles), then `+` to open a new
-  login shell in the repository root
-- Titles follow VS Code's `${process}`: the terminal's foreground process (`zsh` at the prompt,
-  `claude`, `nvim`, `cargo` while they run; checked twice a second). A startup command run
-  without job control counts too (the shell's newest child in the foreground group). Falling back
-  to the program's window title (OSC 0/2), then the shell's name once it has exited
-- Tabs close with their `×`; closing the last one reopens a fresh agent shell
+Titles follow VS Code's `${process}`: the terminal's foreground process (`zsh` at the prompt,
+`claude`, `nvim`, `cargo` while they run; checked twice a second). A startup command run without
+job control counts too (the shell's newest child in the foreground group). Falling back to the
+program's window title (OSC 0/2), then the shell's name once it has exited.
+
+The process's name comes from its command line, not its executable: the name it was started as
+(`argv[0]`, so `claude` even when the binary is named after its version, a login shell's `-`
+dropped); for an interpreter (`node`, `bun`, `deno`, `python…`, `ruby`, `perl`) the script it runs
+(`node …/bin/codex` is `codex`, `python -m aider` is `aider`); a name that still looks like a
+version is replaced by its nearest folder other than `versions` / `bin`. When the command line
+can't be read, the executable's name.
+
+A terminal's icon (pane header, tab) is a small app-style tile (16 px, 4 px corners) for its
+program, like macOS app icons:
+- a full-colour logo on a white tile with a hairline border where Scry has one: Vim (`vim`, `vi`),
+  Claude (`claude`), Gemini (`gemini`), Copilot, Cursor, opencode, Node.js (`node`, `npx`), npm,
+  pnpm, Yarn, Bun, Deno, Python (`python…`, `ipython`, `pip`), uv, Rust (`cargo`, `rustc`), Go,
+  Ruby, Java, Lua, Zig, Git (`git`, `lazygit`, `tig`), Docker, Kubernetes (`kubectl`), Make, just,
+  PowerShell (Material Icon Theme, MIT)
+- else its mark in white on a tile of its colour: Neovim's on blue (`nvim`), OpenAI's on black
+  (`codex`), Homebrew's on amber (`brew`), tmux's on green (Simple Icons, CC0), Codicon `server`
+  (`ssh`, `mosh`) and `pulse` (`htop`, `btop`, `top`) on grey
+- shells and anything else: Codicon `terminal` on a dark tile
+
+The logos are bundled with their licences and rasterised at twice their drawn size.
 
 ### 12.3 Startup command
 
-`agent_command = "claude"` (3.5): the first terminal's shell runs it with your interactive setup
+`agent_command = "claude"` (3.5): the project's first terminal runs it with your interactive setup
 (`$SHELL -l -i -c '<cmd>; exec $SHELL -l'`) and stays open as a normal shell afterwards.
 
 ### 12.4 Terminal features
@@ -990,14 +1171,48 @@ Colors, mouse, scrollback, copy / paste, resize (engine: 2.7).
   protocol; hold Shift to select instead. Full-screen programs without mouse support get arrow
   keys from the wheel; otherwise the wheel scrolls the scrollback
 - Keys: all go to the program except ⌘ shortcuts and ⌃⇧ letter chords (5.3)
+- Drawn on a pixel grid, like Ghostty and iTerm: the cell width is the font's character width
+  rounded to whole pixels as Ghostty does (SF Mono 15: 9.03 → 9); the row height is the font's
+  ascent plus descent, times `terminal_line_spacing` (3.5), rounded, with the spare height split
+  above and below the text (SF Mono 15: 9 × 18 px cells, 9 × 22 at 1.24); colours are the 2026
+  palette Scry's themes come from (black `#202020`… light, `#121314`… dark); the font enables `calt`, `liga` and `dlig`, like Ghostty; and each character is painted at its cell's whole-pixel position on a
+  whole-pixel baseline (its own glyphs, fallbacks included), so text stays crisp on 1× displays
+  where a fractional width (14 px SF Mono is 8.4 px wide) would put glyphs between pixels
+- Nerd Font icons follow Ghostty's per-icon rules (its generated table, MIT, ported with its
+  `constrain` logic): each icon's bounding box is scaled (fit, cover, fit-and-cover-one-cell or
+  stretch, keeping its aspect ratio except stretch), padded, and aligned (start, end, centre,
+  centre-in-first-cell) within the font's face box, using two cells when the next one is a space
+  (up to the icon's maximum); the face box is the code font's width × ascent + descent, with
+  icon heights as Ghostty computes them (the face height, or (2 × cap height + face height) / 3
+  for a single cell). Text sits on Ghostty's baseline: the face centred in the unspaced row, the
+  extra line spacing split above and below
+- Box-drawing characters (U+2500–257F: light, heavy and double lines, corners, tees, crosses;
+  dashed and rounded ones drawn solid and square) and block elements (U+2580–259F: full, half
+  and eighth blocks, shades) are drawn as rectangles filling the cell exactly, like Ghostty and
+  iTerm2, so borders join across cells and rows with no gaps (a font's glyphs don't reach the
+  cell's edges)
 
 ### 12.5 Detach
 
 Terminals run on the server ([`client-server.md`](client-server.md) 4.7). Closing the window leaves
 them and their programs running; reattaching replays the screen (a libghostty-vt snapshot taken on
-the server) and continues the live output, so `claude` is just where you left it. Closing a
-terminal tab ends its shell; closing a project tab asks whether to detach (keep its shells and
-unsaved edits for later) or stop them ([`client-server.md`](client-server.md) 5.2).
+the server) and continues the live output, so `claude` is just where you left it, in the same
+tab and pane (3.4). Once the reattached terminal knows its size, it nudges the PTY a row shorter
+and back, so the program redraws for that size even when the server's PTY already had it (the
+replayed screen was laid out in a fresh 80-column grid). Closing a project asks whether to detach (keep its shells and unsaved
+edits for later) or stop them ([`client-server.md`](client-server.md) 5.2).
+
+### 12.6 Working directory
+
+Each terminal knows its working directory, and the last-focused terminal's drives the Explorer's
+root (7.1) and so the Source Control repository (Article 6).
+- Reported by the shell with OSC 7 (`file://host/path`, also OSC 1337 `CurrentDir`), as Ghostty's
+  and VS Code's shell integration do; a report naming another host (e.g. inside `ssh`) is ignored
+- Otherwise read from the system for the terminal's foreground process (macOS `proc_pidinfo`,
+  Linux `/proc/<pid>/cwd`), on the server, with the title's twice-a-second check (12.2). Once a
+  terminal has sent OSC 7 its reports win
+- The Explorer follows a change within ~150 ms of it settling; focusing another terminal moves it
+  to that terminal's folder; focusing a file or diff leaves it where it is
 
 ---
 
@@ -1013,3 +1228,86 @@ code, and near 0% CPU when idle. Open questions:
   Scry's native panes
 - Where extensions are installed from (Open VSX, the VS Code Marketplace, local folders) and how
   they are isolated from Scry's process
+
+---
+
+## Article 14 — Agent panel (ACP)
+
+The right card talks to coding agents over the [Agent Client Protocol](https://agentclientprotocol.com)
+(ACP), the way Zed does, so an agent's work shows as native UI instead of a terminal. ⌥⌘B shows
+or hides it (5.2); ⌘L opens it with the prompt box focused.
+
+### 14.1 Agents
+
+- Protocol: the `agent-client-protocol` crate (Apache-2.0), JSON-RPC over the agent's stdio
+- Built in, found on the project's server (on `PATH`, else through `npx` when Node is there):
+
+  | Agent | Installed | Else |
+  |---|---|---|
+  | Claude | `claude-agent-acp` | `npx -y @agentclientprotocol/claude-agent-acp` |
+  | Codex | `codex-acp` | `npx -y @zed-industries/codex-acp` |
+  | OpenCode | `opencode acp` | — |
+  | Copilot | `copilot --acp --stdio` | — |
+  | pi | `pi-acp` | `npx -y pi-acp` |
+
+- More from `config.toml`: `[[agents]] name, command, args, env` (3.5); one named like a built-in
+  replaces it
+- Agents run on the project's server, tunnelled to the client like language servers
+  ([`client-server.md`](client-server.md) 4.8), in the project's folder; with no server they run
+  locally. Like language servers they end when the client detaches; a thread whose agent ended
+  keeps its transcript and offers **Continue**, which starts the agent again in the same session
+  (ACP `session/load`) when the agent can load sessions, else in a new one
+- An agent that fails to start or exits shows why in its thread (the last lines it wrote to
+  stderr)
+
+### 14.2 The panel
+
+- Its threads are tabs in the title bar, in the part above the panel (as the left pane's tabs sit
+  above it, 4.4): a pill per thread with its agent's logo (Claude's, OpenAI's for Codex,
+  OpenCode's, Copilot's, π for pi, a sparkle for others) and title, a spinner while it works, `×`
+  on hover to end it; then `+`, which lists the agents (new thread with…). That part grows and
+  shrinks with the panel; past what fits, the pills scroll like the project's tabs (the wheel
+  scrolls them sideways, the active one is brought into view). With one thread there are no tabs:
+  its logo and title sit on the title bar, `×` beside them on hover (spinner while it works), then
+  `+`. With no threads it's empty: no pills and no
+  `+` (the panel lists the agents). ⌘N in the panel is a new thread with the last
+  agent used
+- A thread, streamed as the agent works:
+  - your prompts, right-aligned in a soft bubble
+  - the agent's replies as markdown, drawn as the markdown preview draws it (9.6)
+  - its thinking as one dim line, opened by a click
+  - its plan (ACP plan entries) as a checklist: pending, in progress, done
+  - tool calls: kind icon, title, status, output collapsed under them; an edit shows its diff
+    lines and "Open diff" opens it in a diff tab (Article 8)
+  - permission requests: a button per option the agent offers (allow once / always / reject)
+- The prompt box at the bottom grows with what you type, up to 8 lines: Enter sends (with no
+  thread yet, it starts one with the last agent used), ⇧Enter starts a new line, Esc stops the turn
+  (`session/cancel`); the agent's modes under it as pills when it has several (e.g. Claude's plan
+  mode)
+- Completion in the prompt box, in a list above it (↑↓ to choose, Enter or Tab to take, Esc to
+  close; a click takes one too):
+  - `@` then part of a path: the project's files (as Quick Open ranks them, 9.4); taking one writes
+    `@path`. A sent prompt carries each `@path` naming a file as a link to it (ACP `resource_link`,
+    `file://`), beside the text
+  - `/` at the start: the agent's commands (ACP `available_commands_update`) with their
+    descriptions; taking one writes `/name `. The prompt goes as typed, as agents expect
+- Scry serves `fs/read_text_file` and `fs/write_text_file` from its buffers, so agents see unsaved
+  edits and their writes land in an open buffer (else on disk). `terminal/*` isn't offered yet
+- Keys in the panel: ⌘N new thread (last agent), ⌘E edit plan, ⌘↵ approve plan, Esc stop; ⌘L
+  anywhere opens the panel at its prompt box (View ▸ Ask Agent)
+
+### 14.3 Plans
+
+When an agent asks to leave planning (Claude's `ExitPlanMode`, or any permission request whose
+tool call carries a plan), the plan shows in the thread, rendered, with **Approve** (⌘↵),
+**Keep planning**, and **Edit plan** (⌘E). Edit plan opens the plan file in an editor pane beside
+the focused one: the agent's own file when it names one (Claude Code's `~/.claude/plans/*.md`,
+which it reads back when approved, found in the request or as the last `plans/*.md` it wrote),
+else one Scry writes (`/tmp/scry-plan-<id>.md` on the project's machine). Approve saves the plan if it has unsaved edits; when the agent doesn't
+read its own file and the plan was edited, Scry follows the approval with a prompt carrying the
+edited plan.
+
+### 14.4 Later
+
+Agents that outlive a detach (held by the server like terminals), threads kept across restarts
+(titles and transcripts in the session), `terminal/*` as terminal panes, images in the prompt.

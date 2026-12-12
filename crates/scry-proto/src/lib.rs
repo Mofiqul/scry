@@ -12,7 +12,7 @@ use scry_core::{Change, CommitOptions, LspServerConfig, WatchEvent};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// Bumped whenever a message changes shape; client and server must agree (4.2).
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 6;
 
 /// The build's version, sent in the handshake and shown when versions don't match.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -237,6 +237,9 @@ pub struct FolderEntry {
 pub struct Opened {
     pub root: PathBuf,
     pub name: String,
+    /// The repository containing the folder, if any (a project can be any folder, scry.md 3.1).
+    #[serde(default)]
+    pub git_root: Option<PathBuf>,
 }
 
 /// Events the server pushes.
@@ -245,12 +248,20 @@ pub struct Opened {
 pub enum Event {
     /// From the watcher started by `Request::Watch` with this id.
     Watch { id: u64, event: WatchEvent },
-    /// A terminal's foreground process changed (its tab title).
-    TerminalProcess { id: u64, name: Option<String> },
+    /// A terminal's foreground process or its working directory changed (its tab title, and
+    /// where the Explorer goes: scry.md 12.2, 12.6).
+    TerminalProcess {
+        id: u64,
+        name: Option<String>,
+        #[serde(default)]
+        cwd: Option<PathBuf>,
+    },
     /// A terminal's shell exited; the server has forgotten it.
     TerminalExited { id: u64 },
     /// A language server's process ended.
     LspExited { id: u64 },
+    /// An agent's process ended, with the last lines it wrote to stderr (4.9).
+    AgentExited { id: u64, stderr: String },
 }
 
 /// A request and, in its doc, what its `Ok` JSON decodes to (`()` when not said).
@@ -258,8 +269,10 @@ pub enum Event {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Request {
     // Workspace (4.3)
-    /// → `Opened`
+    /// → `Opened`: any existing folder
     Open { path: PathBuf },
+    /// → `Option<PathBuf>`: the top of the repository containing `path`
+    Discover { path: PathBuf },
     /// → `Folder`: subfolders only, sorted, no dot-folders; `""` and `~…` are the home folder
     /// (the remote folder picker, 6.6)
     ListFolders { path: PathBuf },
@@ -283,6 +296,8 @@ pub enum Request {
     Files { root: PathBuf },
     /// → `Vec<FileEntry>`
     ListDir { root: PathBuf, path: String, ignored: bool },
+    /// → `Vec<String>`: files under a folder outside git, for Quick Open (scry.md 9.4)
+    Walk { root: PathBuf, cap: usize },
     /// → `Vec<Commit>`
     Log { root: PathBuf },
     /// → `Vec<Change>`
@@ -334,7 +349,14 @@ pub enum Request {
 
     // Terminals (4.7)
     /// → `u64`
-    TerminalSpawn { root: PathBuf, size: (u16, u16), agent: Option<String> },
+    /// `root` is the project (for adoption); `cwd` is where the shell starts (`root` when absent)
+    TerminalSpawn {
+        root: PathBuf,
+        #[serde(default)]
+        cwd: Option<PathBuf>,
+        size: (u16, u16),
+        agent: Option<String>,
+    },
     /// → `Vec<u8>`: the screen and scrollback as VT sequences; live output follows
     TerminalAttach { id: u64 },
     TerminalResize { id: u64, size: (u16, u16) },
@@ -346,6 +368,12 @@ pub enum Request {
     /// → `u64`, the channel id of its Lsp frames
     LspStart { root: PathBuf, spec: ServerSpec },
     LspStop { id: u64 },
+
+    // Agents (4.9)
+    /// → `Vec<AgentSpec>`
+    ResolveAgents { config: Vec<scry_core::AgentConfig> },
+    /// → `u64`, the channel id of its Lsp frames; stopped with `LspStop`
+    AgentStart { root: PathBuf, spec: scry_core::agents::AgentSpec },
 }
 
 impl Request {
@@ -367,6 +395,7 @@ impl Request {
                 | Request::TerminalKill { .. }
                 | Request::LspStart { .. }
                 | Request::LspStop { .. }
+                | Request::AgentStart { .. }
         )
     }
 }
@@ -465,13 +494,17 @@ mod tests {
             Request::Unwatch { id: 4 },
             Request::BufferUpdate { path: root.join("a"), text: "unsaved".into() },
             Request::BufferClean { path: root.join("a") },
-            Request::TerminalSpawn { root: root.clone(), size: (80, 24), agent: Some("claude".into()) },
+            Request::TerminalSpawn { root: root.clone(), cwd: Some(root.join("src")), size: (80, 24), agent: Some("claude".into()) },
+            Request::Discover { path: root.clone() },
+            Request::Walk { root: root.clone(), cap: 20_000 },
             Request::TerminalAttach { id: 1 },
             Request::TerminalResize { id: 1, size: (100, 30) },
             Request::TerminalKill { id: 1 },
             Request::ResolveLanguageServer { language: "rust".into(), config: HashMap::from([("rust".into(), LspServerConfig::default())]) },
             Request::LspStart { root: root.clone(), spec },
             Request::LspStop { id: 2 },
+            Request::ResolveAgents { config: Vec::new() },
+            Request::AgentStart { root: root.clone(), spec: scry_core::agents::AgentSpec { name: "a".into(), command: "b".into(), args: vec![], env: vec![("K".into(), "V".into())] } },
         ];
         for (id, request) in requests.into_iter().enumerate() {
             message_round_trip(ClientMessage::Request { id: id as u64, request });
@@ -491,10 +524,11 @@ mod tests {
         for event in [
             Event::Watch { id: 1, event: WatchEvent::Changed(vec!["a".into()]) },
             Event::Watch { id: 1, event: WatchEvent::Error("x".into()) },
-            Event::TerminalProcess { id: 2, name: Some("claude".into()) },
-            Event::TerminalProcess { id: 2, name: None },
+            Event::TerminalProcess { id: 2, name: Some("claude".into()), cwd: Some("/tmp".into()) },
+            Event::TerminalProcess { id: 2, name: None, cwd: None },
             Event::TerminalExited { id: 2 },
             Event::LspExited { id: 3 },
+            Event::AgentExited { id: 4, stderr: "oops".into() },
         ] {
             message_round_trip(ServerMessage::Event(event));
         }

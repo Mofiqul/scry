@@ -22,7 +22,8 @@ type Reply = oneshot::Sender<Result<Value, String>>;
 /// What a terminal's subscriber receives.
 pub enum TerminalUpdate {
     Output(Vec<u8>),
-    Process(Option<String>),
+    /// The foreground process's name and working directory.
+    Process(Option<String>, Option<std::path::PathBuf>),
     Exited,
 }
 
@@ -32,6 +33,8 @@ struct Routes {
     watches: HashMap<u64, async_mpsc::UnboundedSender<WatchEvent>>,
     terminals: HashMap<u64, async_mpsc::UnboundedSender<TerminalUpdate>>,
     lsp: HashMap<u64, mpsc::Sender<Vec<u8>>>,
+    /// Agents that ended: the last lines they wrote to stderr (client-server.md 4.9).
+    agent_stderr: HashMap<u64, String>,
     /// Set once the connection has dropped: new requests fail at once.
     closed: bool,
 }
@@ -143,9 +146,9 @@ impl Connection {
                                 let _ = tx.unbounded_send(event);
                             }
                         }
-                        Event::TerminalProcess { id, name } => {
+                        Event::TerminalProcess { id, name, cwd } => {
                             if let Some(tx) = routes.terminals.get(&id) {
-                                let _ = tx.unbounded_send(TerminalUpdate::Process(name));
+                                let _ = tx.unbounded_send(TerminalUpdate::Process(name, cwd));
                             }
                         }
                         Event::TerminalExited { id } => {
@@ -155,6 +158,10 @@ impl Connection {
                         }
                         Event::LspExited { id } => {
                             routes.lsp.remove(&id);
+                        }
+                        Event::AgentExited { id, stderr } => {
+                            routes.lsp.remove(&id);
+                            routes.agent_stderr.insert(id, stderr);
                         }
                     },
                     Ok(_) => {}
@@ -271,6 +278,11 @@ impl Connection {
 
     pub fn unroute_lsp(&self, id: u64) {
         self.routes.lock().unwrap().lsp.remove(&id);
+    }
+
+    /// What an ended agent last wrote to stderr (once).
+    pub fn take_agent_stderr(&self, id: u64) -> Option<String> {
+        self.routes.lock().unwrap().agent_stderr.remove(&id)
     }
 }
 

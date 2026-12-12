@@ -26,6 +26,24 @@ impl Head {
     }
 }
 
+/// A project's folder (spec 3.1): any existing folder, and the repository containing it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Folder {
+    pub root: PathBuf,
+    pub name: String,
+    pub git_root: Option<PathBuf>,
+}
+
+/// Opens a folder as a project (a file opens the folder it's in); git is optional.
+pub fn open_folder(path: &Path) -> Result<Folder, String> {
+    let path = if path.is_file() { path.parent().unwrap_or(path) } else { path };
+    if !path.is_dir() {
+        return Err(format!("{} does not exist", path.display()));
+    }
+    let folder = Repository::new(path);
+    Ok(Folder { name: folder.name(), git_root: Repository::discover_root(folder.root()), root: folder.root })
+}
+
 impl Repository {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         let root = root.into();
@@ -68,6 +86,12 @@ impl Repository {
             return Err(GitError(format!("{} is not inside a Git working tree", dir.display())));
         }
         Ok(Self::new(top))
+    }
+
+    /// The top of the repository containing `path`, or `None` when it isn't in one (or doesn't
+    /// exist): a project can be any folder (spec 3.1).
+    pub fn discover_root(path: &Path) -> Option<PathBuf> {
+        Self::discover(path).ok().map(|repo| repo.root)
     }
 
     /// Current status, grouped for the file list. Includes every untracked file (not just folders).

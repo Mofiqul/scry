@@ -66,7 +66,7 @@ fn works_over_real_ssh_and_survives_a_disconnect() {
     assert!(status.changes.iter().any(|c| c.path == "a.txt"), "{status:?}");
     call(&mut launched, 5, Request::BufferUpdate { path: root.join("a.txt"), text: "unsaved over ssh".into() }).0.unwrap();
 
-    let (id, ..) = call(&mut launched, 6, Request::TerminalSpawn { root: root.clone(), size: (80, 24), agent: Some("echo remote_$((40+2)); sleep 600".into()) });
+    let (id, ..) = call(&mut launched, 6, Request::TerminalSpawn { root: root.clone(), cwd: None, size: (80, 24), agent: Some("echo remote_$((40+2)); sleep 600".into()) });
     let id: u64 = serde_json::from_value(id.unwrap()).unwrap();
     let mut seen = Vec::new();
     let mut n = 7;

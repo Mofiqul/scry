@@ -282,16 +282,65 @@ impl Explorer {
         cx.notify();
     }
 
-    /// Git decorations from the latest status.
-    pub fn set_status(&mut self, status: &Status, cx: &mut Context<Self>) {
+    /// The folder the tree shows, on the project's machine.
+    pub fn root(&self) -> &std::path::Path {
+        self.backend.root()
+    }
+
+    /// The backend at the tree's folder: paths in its events are relative to it.
+    pub fn backend(&self) -> &Backend {
+        &self.backend
+    }
+
+    /// Shows another folder (spec 12.6): the tree starts over, collapsed, until the next
+    /// `set_files`.
+    pub fn set_root(&mut self, backend: Backend, cx: &mut Context<Self>) {
+        if backend.root() == self.backend.root() {
+            return;
+        }
+        self.root_name = backend.root().file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| backend.root().display().to_string());
+        self.backend = backend;
+        self.entries.clear();
+        self.loaded.clear();
+        self.local_dirs.clear();
         self.statuses.clear();
         self.folder_statuses.clear();
+        self.expanded = HashSet::from([String::new()]);
+        self.selected = None;
+        self.selected_path = None;
+        self.input = None;
+        self.clipboard = None;
+        self.drop_target = None;
+        self.error = None;
+        self.scroll = UniformListScrollHandle::new();
+        self.rebuild();
+        cx.notify();
+    }
+
+    /// Git decorations from the latest status. `prefix` is the tree's folder inside the
+    /// repository (`""` at its top, `None` outside any): status paths are relative to the
+    /// repository, the tree's to its folder.
+    pub fn set_status(&mut self, status: Option<&Status>, prefix: Option<&str>, cx: &mut Context<Self>) {
+        self.statuses.clear();
+        self.folder_statuses.clear();
+        let (Some(status), Some(prefix)) = (status, prefix) else {
+            cx.notify();
+            return;
+        };
         for change in &status.changes {
-            let entry = self.statuses.entry(change.path.clone()).or_insert(change.status);
+            let path = if prefix.is_empty() {
+                change.path.as_str()
+            } else {
+                match change.path.strip_prefix(prefix).and_then(|rest| rest.strip_prefix('/')) {
+                    Some(rest) => rest,
+                    None => continue,
+                }
+            };
+            let entry = self.statuses.entry(path.to_string()).or_insert(change.status);
             if rank(change.status) > rank(*entry) {
                 *entry = change.status;
             }
-            let mut dir = change.path.as_str();
+            let mut dir = path;
             while let Some((parent, _)) = dir.rsplit_once('/') {
                 let folder = self.folder_statuses.entry(parent.to_string()).or_insert(change.status);
                 if rank(change.status) > rank(*folder) {
@@ -1357,10 +1406,18 @@ mod tests {
         );
         let status = scry_core::status::parse_porcelain_v2(&out);
         explorer.update(cx, |e, cx| {
-            e.set_status(&status, cx);
+            e.set_status(Some(&status), Some(""), cx);
             assert_eq!(e.folder_statuses.get("src"), Some(&FileStatus::Modified), "modified beats untracked");
             assert_eq!(e.folder_statuses.get("src/ui"), Some(&FileStatus::Untracked));
             assert_eq!(e.statuses.get("src/a.rs"), Some(&FileStatus::Modified));
+            // The tree at `src` inside the repository: its own relative paths.
+            e.set_status(Some(&status), Some("src"), cx);
+            assert_eq!(e.statuses.get("a.rs"), Some(&FileStatus::Modified));
+            assert_eq!(e.folder_statuses.get("ui"), Some(&FileStatus::Untracked));
+            assert_eq!(e.statuses.len(), 2);
+            // Outside git: no decorations.
+            e.set_status(Some(&status), None, cx);
+            assert!(e.statuses.is_empty() && e.folder_statuses.is_empty());
         });
     }
 

@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 /// Searched after `PATH`.
 const EXTRA_PATHS: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"];
 
-fn search_path(path_var: Option<&str>) -> String {
+/// `PATH` plus the usual install folders: what programs Scry starts get, so `npx` finds `node`.
+pub fn search_path(path_var: Option<&str>) -> String {
     let mut dirs: Vec<String> = path_var.unwrap_or("").split(':').filter(|d| !d.is_empty()).map(str::to_string).collect();
     if let Some(home) = std::env::var_os("HOME") {
         dirs.push(PathBuf::from(home).join(".local/bin").to_string_lossy().into_owned());

@@ -54,16 +54,17 @@ pub struct TerminalHandle {
 }
 
 impl TerminalHandle {
-    /// Starts a login shell in `root` (running `agent` first). `on_exit` runs on the mirror's
+    /// Starts a login shell in `cwd` (running `agent` first), for the project at `root`. `on_exit` runs on the mirror's
     /// thread once the shell has exited.
     pub fn spawn(
         id: u64,
         root: &Path,
+        cwd: &Path,
         (cols, rows): (u16, u16),
         agent: Option<&str>,
         on_exit: impl FnOnce() + Send + 'static,
     ) -> Result<TerminalHandle, String> {
-        let (pty, mut output) = Pty::spawn(root, (cols, rows), agent, &terminal_env())?;
+        let (pty, mut output) = Pty::spawn(cwd, (cols, rows), agent, &terminal_env())?;
         let pty = Arc::new(Mutex::new(pty));
         let (commands, inbox) = mpsc::sync_channel(QUEUED_CHUNKS);
 
@@ -86,7 +87,7 @@ impl TerminalHandle {
             .name(format!("scry-terminal-{id}"))
             .spawn(move || {
                 match Terminal::new(TerminalOptions { cols, rows, ..Default::default() }) {
-                    Ok(terminal) => Mirror { id, terminal, pty: mirror_pty, attached: HashMap::new(), process: None }.run(inbox),
+                    Ok(terminal) => Mirror { id, terminal, pty: mirror_pty, attached: HashMap::new(), process: (None, None) }.run(inbox),
                     Err(e) => eprintln!("scry-server: couldn't create terminal {id}'s mirror: {e:?}"),
                 }
                 on_exit();
@@ -140,7 +141,8 @@ struct Mirror {
     terminal: Terminal,
     pty: Arc<Mutex<Pty>>,
     attached: HashMap<u64, Outbox>,
-    process: Option<String>,
+    /// The foreground process's name and working directory, as last polled.
+    process: (Option<String>, Option<PathBuf>),
 }
 
 impl Mirror {
@@ -195,8 +197,8 @@ impl Mirror {
             outbox.send(Frame::Terminal { id: self.id, data: chunk.to_vec() });
         }
         outbox.send(Frame::message(&ServerMessage::Response { id: request, result: Ok(serde_json::Value::Null) }));
-        if self.process.is_some() {
-            outbox.send(Frame::message(&ServerMessage::Event(Event::TerminalProcess { id: self.id, name: self.process.clone() })));
+        if self.process != (None, None) {
+            outbox.send(Frame::message(&ServerMessage::Event(self.process_event())));
         }
         self.attached.insert(connection, outbox);
     }
@@ -224,11 +226,15 @@ impl Mirror {
     }
 
     fn poll_process(&mut self) {
-        let process = self.pty.lock().unwrap().process_name();
+        let process = self.pty.lock().unwrap().process();
         if process != self.process {
             self.process = process;
-            self.broadcast(Frame::message(&ServerMessage::Event(Event::TerminalProcess { id: self.id, name: self.process.clone() })));
+            self.broadcast(Frame::message(&ServerMessage::Event(self.process_event())));
         }
+    }
+
+    fn process_event(&self) -> Event {
+        Event::TerminalProcess { id: self.id, name: self.process.0.clone(), cwd: self.process.1.clone() }
     }
 
     /// Flow control (6A.4): waits while a connection is far behind, so the PTY isn't read and the
@@ -258,7 +264,7 @@ mod tests {
     /// fast as it can, and the output queued for that client stays near the cap (6A.4).
     #[test]
     fn a_client_that_stops_reading_pauses_the_terminal() {
-        let terminal = TerminalHandle::spawn(1, &std::env::temp_dir(), (80, 24), Some("yes scry_flow_control"), || {}).unwrap();
+        let terminal = TerminalHandle::spawn(1, &std::env::temp_dir(), &std::env::temp_dir(), (80, 24), Some("yes scry_flow_control"), || {}).unwrap();
         let (tx, frames) = mpsc::channel();
         let outbox = crate::Outbox { tx, queued: Default::default() };
         terminal.attach(7, outbox.clone(), 1).unwrap();

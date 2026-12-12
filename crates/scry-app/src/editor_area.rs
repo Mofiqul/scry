@@ -1,13 +1,8 @@
-//! The editor area's tabs (spec 9.1): VS Code's preview tabs (a single click
-//! opens a tab the next single click replaces; a double-click, Enter or an edit keeps it), opening
-//! an already-open file focuses its tab, and closing picks the neighbour.
+//! Preview bookkeeping (spec 9.1): VS Code's preview tabs (a single click opens one the next
+//! single click replaces; a double-click, Enter or an edit keeps it). A pane keeps its one item
+//! in a [`Tabs`] for its key and preview state.
 //!
 //! [`Tabs`] is plain bookkeeping, generic over what a tab holds, so it's tested without a UI.
-
-use gpui::{AnyElement, App, ClickEvent, ElementId, Hsla, IntoElement, SharedString, Window, div, prelude::*, px};
-
-use crate::icons::{self, icon};
-use crate::theme::Theme;
 
 pub struct Tab<T> {
     /// Identity: the same key opens the same tab (`file:<path>`, `diff:<group>:<path>`).
@@ -91,83 +86,6 @@ impl<T> Tabs<T> {
         self.active = if self.tabs.is_empty() { None } else { self.active.map(|a| active_after_removal(a, index)) };
         Some(tab)
     }
-
-    /// ⌃Tab / ⌃⇧Tab: the next or previous tab, wrapping around.
-    pub fn cycle(&mut self, forward: bool) -> Option<usize> {
-        let len = self.tabs.len();
-        let active = self.active?;
-        let next = if forward { (active + 1) % len } else { (active + len - 1) % len };
-        self.active = Some(next);
-        Some(next)
-    }
-}
-
-/// What a tab shows in the bar.
-pub struct TabLook {
-    pub title: String,
-    pub glyph: &'static str,
-    pub glyph_color: Option<Hsla>,
-    pub title_color: Option<Hsla>,
-    pub preview: bool,
-    pub dirty: bool,
-    pub deleted: bool,
-}
-
-/// One editor tab in a card tab bar (spec 4.6). A dot stands in for the close button while there
-/// are unsaved changes; hovering shows `×`.
-pub fn render_tab(
-    place: crate::card_tabs::Place,
-    look: TabLook,
-    theme: &Theme,
-    on_select: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    on_close: impl Fn(&mut Window, &mut App) + 'static,
-) -> AnyElement {
-    let (index, active) = (place.index, place.active);
-    let group: SharedString = format!("editor-tab-{index}").into();
-    let fg: Hsla = if active { theme.tab_active_fg.into() } else { theme.tab_inactive_fg.into() };
-
-    let close = div()
-        .id(ElementId::NamedInteger("close-editor-tab".into(), index as u64))
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .size(px(18.))
-        .rounded_sm()
-        .hover(|s| s.bg(theme.button_hover_bg))
-        .on_click(move |_, window, cx| {
-            cx.stop_propagation();
-            on_close(window, cx);
-        });
-    let close = if look.dirty {
-        // Dot, swapped for × on hover.
-        close
-            .child(div().group_hover(group.clone(), |s| s.invisible()).child(icon(icons::CIRCLE_FILLED, 10.).text_color(fg)))
-            .child(div().absolute().invisible().group_hover(group.clone(), |s| s.visible()).child(icon(icons::CLOSE, 16.).text_color(fg)))
-            .relative()
-    } else {
-        close
-            .child(icon(icons::CLOSE, 16.).text_color(fg))
-            .when(!active, |d| d.invisible().group_hover(group.clone(), |s| s.visible()))
-    };
-
-    crate::card_tabs::tab(ElementId::NamedInteger("editor-tab".into(), index as u64), place, theme.tab_active_bg, theme)
-        .group(group)
-        .min_w(px(80.))
-        .max_w(px(220.))
-        .text_size(px(13.))
-        .text_color(fg)
-        .when(!active, |d| d.hover(|s| s.text_color(theme.tab_active_fg)))
-        .child(icon(look.glyph, 16.).text_color(look.glyph_color.unwrap_or(fg)))
-        .child(
-            crate::card_tabs::title(look.title)
-                .when_some(look.title_color, |d, c| d.text_color(c))
-                .when(look.preview, |d| d.italic())
-                .when(look.deleted, |d| d.line_through()),
-        )
-        .child(close)
-        .on_click(on_select)
-        .into_any_element()
 }
 
 #[cfg(test)]
@@ -207,13 +125,11 @@ mod tests {
     }
 
     #[test]
-    fn closing_and_cycling() {
+    fn closing() {
         let mut tabs = Tabs::default();
         for key in ["a", "b", "c"] {
             tabs.open(key.into(), false, || ());
         }
-        assert_eq!(tabs.cycle(true), Some(0), "wraps to the first");
-        assert_eq!(tabs.cycle(false), Some(2), "and back to the last");
         tabs.close(2);
         assert_eq!(tabs.active, Some(1), "the active last tab: the one before");
         tabs.close(0);

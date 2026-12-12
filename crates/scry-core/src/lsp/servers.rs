@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use crate::config::LspServerConfig;
 
 /// A server to start.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ServerSpec {
     /// Shown in the status bar (`rust-analyzer`).
     pub name: String,
@@ -27,7 +27,7 @@ impl ServerSpec {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Resolution {
     Found(ServerSpec),
     /// `enabled = false` in the config.

@@ -2,7 +2,7 @@
 //! Source Control view: Staged Changes / Changes / Merge Changes.
 
 /// What happened to a file, as shown by the status letter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum FileStatus {
     Modified,
     TypeChanged,
@@ -44,7 +44,7 @@ impl FileStatus {
 }
 
 /// Which section of the Source Control view a change belongs to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub enum Group {
     /// Conflicts, listed first like VS Code.
     Merge,
@@ -56,7 +56,7 @@ pub enum Group {
 
 /// One row in the file list. A file that is both staged and modified again appears twice,
 /// once in Staged and once in Changes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Change {
     /// Path relative to the repository root, `/`-separated.
     pub path: String,
@@ -67,7 +67,7 @@ pub struct Change {
 }
 
 /// Branch line of `git status --branch`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BranchInfo {
     /// `None` when HEAD is detached.
     pub head: Option<String>,
@@ -78,7 +78,7 @@ pub struct BranchInfo {
     pub behind: u32,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Status {
     pub branch: BranchInfo,
     /// Sorted by group (Merge, Staged, Changes), then path.
@@ -86,7 +86,7 @@ pub struct Status {
 }
 
 /// Counts for the status bar and tab badge.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Counts {
     pub modified: usize,
     pub added: usize,

@@ -3,7 +3,7 @@
 //! providers GPUI Kit's editor calls for completion, hover and go to definition.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -13,10 +13,11 @@ use gpui::{App, AppContext as _, Context, EventEmitter, Task, WeakEntity, Window
 use gpui_kit::base::input::{CodeActionProvider, CompletionProvider, DefinitionProvider, EditorState, HoverProvider, Rope};
 use scry_core::lsp::lsp_types::{self, CompletionContext, CompletionResponse, Hover, LocationLink};
 use scry_core::lsp::positions::{offset_of, position_of, to_char_position};
-use scry_core::lsp::{Client, Encoding, Locator, Resolution, ServerEvent, ServerSpec, file_uri, servers};
+use scry_core::lsp::{Client, Encoding, Resolution, ServerEvent, ServerSpec, file_uri, servers};
 use serde_json::{Value, json};
 
 use crate::completion::{rank, score};
+use crate::backend::Backend;
 use crate::settings::Settings;
 
 pub enum LspEvent {
@@ -65,7 +66,7 @@ struct Document {
 }
 
 pub struct LspManager {
-    root: PathBuf,
+    backend: Backend,
     servers: HashMap<String, Server>,
     languages: HashMap<String, LanguageServer>,
     documents: HashMap<String, Document>,
@@ -75,8 +76,8 @@ pub struct LspManager {
 impl EventEmitter<LspEvent> for LspManager {}
 
 impl LspManager {
-    pub fn new(root: PathBuf) -> Self {
-        Self { root, servers: HashMap::new(), languages: HashMap::new(), documents: HashMap::new(), diagnostics: HashMap::new() }
+    pub fn new(backend: Backend) -> Self {
+        Self { backend, servers: HashMap::new(), languages: HashMap::new(), documents: HashMap::new(), diagnostics: HashMap::new() }
     }
 
     // MARK: Documents
@@ -216,9 +217,9 @@ impl LspManager {
         self.languages.insert(language.to_string(), LanguageServer::Resolving);
         let config = cx.global::<Settings>().config.lsp.clone();
         let language = language.to_string();
+        let resolve = self.backend.resolve_language_server(language.clone(), config);
         cx.spawn(async move |this, cx| {
-            let lang = language.clone();
-            let resolution = cx.background_executor().spawn(async move { servers::resolve(&lang, &config, &Locator::system()) }).await;
+            let resolution = resolve.await;
             this.update(cx, |this, cx| {
                 let state = match resolution {
                     Resolution::Found(spec) => {
@@ -242,7 +243,7 @@ impl LspManager {
 
     fn start(&mut self, key: String, spec: ServerSpec, cx: &mut Context<Self>) {
         let restarts = self.servers.get(&key).map_or(0, |s| s.restarts);
-        let (client, events) = match Client::spawn(&spec.command, &spec.args, &self.root) {
+        let (client, events) = match self.backend.start_language_server(&spec) {
             Ok(pair) => pair,
             Err(error) => {
                 let state = ServerState::Failed(format!("couldn't start: {error}"));
@@ -251,7 +252,7 @@ impl LspManager {
             }
         };
         let client = Arc::new(client);
-        let root = self.root.clone();
+        let root = self.backend.root().to_path_buf();
         let task_key = key.clone();
         let task_client = client.clone();
         let task = cx.spawn(async move |this, cx| {
@@ -616,6 +617,7 @@ impl LspProvider {
 impl DefinitionProvider for LspProvider {
     fn definitions(&self, text: &Rope, offset: usize, _window: &mut Window, cx: &mut App) -> Task<Result<Vec<LocationLink>>> {
         let uri = self.uri.clone();
+        let backend = self.manager.upgrade().map(|m| m.read(cx).backend.clone());
         self.request(
             "textDocument/definition",
             text,
@@ -638,7 +640,7 @@ impl DefinitionProvider for LspProvider {
                     .map(|mut link| {
                         if encoding != Encoding::Utf32 {
                             let target = link.target_uri.as_str().to_string();
-                            let other = (target != uri).then(|| scry_core::lsp::uri_path(&target).and_then(|p| std::fs::read_to_string(p).ok())).flatten();
+                            let other = (target != uri).then(|| scry_core::lsp::uri_path(&target).zip(backend.as_ref()).and_then(|(p, b)| b.read_text(&p).ok())).flatten();
                             let source = other.as_deref().unwrap_or(text);
                             link.target_range = char_range(source, link.target_range, encoding);
                             link.target_selection_range = char_range(source, link.target_selection_range, encoding);
@@ -934,6 +936,7 @@ pub fn providers(manager: WeakEntity<LspManager>, uri: String) -> Rc<LspProvider
 #[cfg(test)]
 mod tests {
     use super::*;
+    use scry_core::lsp::Locator;
     use crate::file_editor::{FileEditor, FileEditorEvent};
 
     #[test]
@@ -1151,6 +1154,7 @@ mod tests {
         cx.executor().allow_parking();
         let dir = std::env::temp_dir().join(format!("scry-gopls-dot-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap(); // the backend's root is canonical
         std::fs::write(dir.join("go.mod"), "module demo\n\ngo 1.21\n").unwrap();
         let saved = "package main\n\ntype Box struct{ Width int }\n\nfunc main() {\n\tb := Box{}\n\t_ = b\n}\n";
         std::fs::write(dir.join("main.go"), saved).unwrap();
@@ -1159,10 +1163,10 @@ mod tests {
             cx.set_global(crate::settings::Settings::defaults());
             crate::theme::Theme::dark_2026().install(cx);
         });
-        let manager = cx.new(|_| LspManager::new(dir.clone()));
+        let manager = cx.new(|cx| LspManager::new(crate::backend::test_backend(dir.clone(), cx)));
         let weak = manager.downgrade();
         let root = dir.clone();
-        let window = cx.add_window(move |window, cx| FileEditor::new(&root, "main.go".into(), Some(weak), window, cx));
+        let window = cx.add_window(move |window, cx| FileEditor::new(crate::backend::test_backend(&root, cx), "main.go".into(), Some(weak), window, cx));
         let mut vcx = VisualTestContext::from_window(window.into(), cx);
         let uri = scry_core::lsp::file_uri(&dir.join("main.go"));
         let ready = |vcx: &mut VisualTestContext| vcx.update(|_, cx| manager.read(cx).client_for_uri(&uri).is_some());
@@ -1216,6 +1220,7 @@ mod tests {
         cx.executor().allow_parking();
         let dir = std::env::temp_dir().join(format!("scry-ra-symbols-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("src")).unwrap();
+        let dir = dir.canonicalize().unwrap(); // the backend's root is canonical
         std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
         let mut text = String::from("//! Demo.\n\nuse std::fmt;\n\n");
         for i in 0..60 {
@@ -1228,10 +1233,10 @@ mod tests {
             cx.set_global(crate::settings::Settings::defaults());
             crate::theme::Theme::dark_2026().install(cx);
         });
-        let manager = cx.new(|_| LspManager::new(dir.clone()));
+        let manager = cx.new(|cx| LspManager::new(crate::backend::test_backend(dir.clone(), cx)));
         let weak = manager.downgrade();
         let root = dir.clone();
-        let window = cx.add_window(move |window, cx| FileEditor::new(&root, "src/main.rs".into(), Some(weak), window, cx));
+        let window = cx.add_window(move |window, cx| FileEditor::new(crate::backend::test_backend(&root, cx), "src/main.rs".into(), Some(weak), window, cx));
         let editor = window.root(cx).unwrap();
         let mut vcx = VisualTestContext::from_window(window.into(), cx);
         let uri = scry_core::lsp::file_uri(&dir.join("src/main.rs"));
@@ -1273,6 +1278,7 @@ mod tests {
         cx.executor().allow_parking();
         let dir = std::env::temp_dir().join(format!("scry-gopls-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap(); // the backend's root is canonical
         std::fs::write(dir.join("go.mod"), "module demo\n\ngo 1.21\n").unwrap();
         std::fs::write(dir.join("util.go"), "package main\n\nfunc helper() int { return 1 }\n").unwrap();
         // `é` before the error: gopls counts UTF-16, the editor characters.
@@ -1284,10 +1290,10 @@ mod tests {
             crate::theme::Theme::dark_2026().install(cx);
             crate::actions::bind_keys(cx);
         });
-        let manager = cx.new(|_| LspManager::new(dir.clone()));
+        let manager = cx.new(|cx| LspManager::new(crate::backend::test_backend(dir.clone(), cx)));
         let weak = manager.downgrade();
         let root = dir.clone();
-        let window = cx.add_window(move |window, cx| FileEditor::new(&root, "main.go".into(), Some(weak), window, cx));
+        let window = cx.add_window(move |window, cx| FileEditor::new(crate::backend::test_backend(&root, cx), "main.go".into(), Some(weak), window, cx));
         let editor: Entity<FileEditor> = window.root(cx).unwrap();
         let mut vcx = VisualTestContext::from_window(window.into(), cx);
         let opened = std::rc::Rc::new(std::cell::RefCell::new(None));

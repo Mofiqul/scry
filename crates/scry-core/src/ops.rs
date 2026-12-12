@@ -9,7 +9,7 @@ use crate::repository::Repository;
 use crate::status::{Change, FileStatus};
 
 /// How to commit (see [`Repository::commit`]).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CommitOptions {
     pub stage_all: bool,
     pub amend: bool,

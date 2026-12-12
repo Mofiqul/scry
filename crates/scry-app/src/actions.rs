@@ -6,7 +6,10 @@ actions!(
     scry,
     [
         Quit,
+        QuitServer,
         OpenProject,
+        OpenRemote,
+        NewTab,
         CloseTab,
         NextTab,
         PreviousTab,
@@ -21,11 +24,12 @@ actions!(
         ActivateLastTab,
         ToggleFileList,
         ToggleAgentPanel,
+        FocusAgentPrompt,
         ShowExplorer,
         ShowSourceControl,
         SaveFile,
-        NextEditorTab,
-        PreviousEditorTab,
+        NextProject,
+        PreviousProject,
         ShowSideBySide,
         ShowInline,
         ToggleDiffMode,
@@ -34,11 +38,25 @@ actions!(
         FocusFileList,
         FocusTerminal,
         GoToFile,
+        NewTerminal,
+        SplitRight,
+        SplitDown,
+        ToggleZoomPane,
+        ClearTerminal,
+        FocusGroupLeft,
+        FocusGroupRight,
+        FocusGroupUp,
+        FocusGroupDown,
     ]
 );
 
 // Quick Open's box (key context "QuickOpen").
 actions!(quick_open, [SelectNextResult, SelectPreviousResult, ConfirmResult, DismissQuickOpen]);
+// The agent panel (spec 14.2, 14.3).
+actions!(
+    agent,
+    [SendAgentPrompt, NewAgentThread, CancelAgentTurn, EditAgentPlan, ApproveAgentPlan, CompletionNext, CompletionPrevious, AcceptCompletion, DismissCompletion]
+);
 
 // File list (key context "FileList"; spec 10.2).
 actions!(
@@ -91,11 +109,12 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-o", OpenProject, None),
-        KeyBinding::new("cmd-t", OpenProject, None),
+        KeyBinding::new("cmd-shift-o", OpenRemote, None),
+        KeyBinding::new("cmd-t", NewTab, None),
         KeyBinding::new("cmd-w", CloseTab, None),
-        // ⌃Tab cycles editor tabs (spec 9.1); project tabs keep ⌘⇧] / ⌘⇧[.
-        KeyBinding::new("ctrl-tab", NextEditorTab, None),
-        KeyBinding::new("ctrl-shift-tab", PreviousEditorTab, None),
+        // ⌃Tab cycles projects; a project's tabs keep ⌘⇧] / ⌘⇧[ (spec 5.1).
+        KeyBinding::new("ctrl-tab", NextProject, None),
+        KeyBinding::new("ctrl-shift-tab", PreviousProject, None),
         KeyBinding::new("cmd-s", SaveFile, None),
         // Language server actions in the editor (GPUI Kit's editor has no keys for them).
         KeyBinding::new("f12", gpui_kit::component::input::GoToDefinition, Some("Input")),
@@ -118,6 +137,20 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-9", ActivateLastTab, None),
         KeyBinding::new("cmd-b", ToggleFileList, None),
         KeyBinding::new("cmd-alt-b", ToggleAgentPanel, None),
+        KeyBinding::new("cmd-l", FocusAgentPrompt, None),
+        KeyBinding::new("escape", CancelAgentTurn, Some("AgentPanel")),
+        KeyBinding::new("cmd-n", NewAgentThread, Some("AgentPanel")),
+        KeyBinding::new("cmd-e", EditAgentPlan, Some("AgentPanel")),
+        KeyBinding::new("cmd-enter", ApproveAgentPlan, Some("AgentPanel")),
+        // The prompt's `@` / `/` list (14.2): bound at the text area's own level so these win over
+        // its own keys, only while the list is open.
+        KeyBinding::new("down", CompletionNext, Some("AgentCompleting > Input")),
+        KeyBinding::new("ctrl-n", CompletionNext, Some("AgentCompleting > Input")),
+        KeyBinding::new("up", CompletionPrevious, Some("AgentCompleting > Input")),
+        KeyBinding::new("ctrl-p", CompletionPrevious, Some("AgentCompleting > Input")),
+        KeyBinding::new("enter", AcceptCompletion, Some("AgentCompleting > Input")),
+        KeyBinding::new("tab", AcceptCompletion, Some("AgentCompleting > Input")),
+        KeyBinding::new("escape", DismissCompletion, Some("AgentCompleting > Input")),
         // VS Code's keys elsewhere; the terminal keeps ⌃B (tmux, shells).
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-b", ToggleFileList, Some("!Terminal")),
@@ -130,6 +163,17 @@ pub fn bind_keys(cx: &mut App) {
         // The selected change's file in a file tab at the diff's line (spec 9.1).
         KeyBinding::new("cmd-e", OpenFile, None),
         KeyBinding::new("cmd-`", FocusTerminal, None),
+        // Terminals and editor groups (spec 9.8, 12.1).
+        KeyBinding::new("ctrl-shift-`", NewTerminal, None),
+        KeyBinding::new("ctrl-~", NewTerminal, None),
+        KeyBinding::new("cmd-\\", SplitRight, None),
+        KeyBinding::new("cmd-k cmd-\\", SplitDown, None),
+        // Full: the focused pane fills its tab (spec 9.8).
+        KeyBinding::new("cmd-shift-enter", ToggleZoomPane, None),
+        KeyBinding::new("cmd-k cmd-left", FocusGroupLeft, None),
+        KeyBinding::new("cmd-k cmd-right", FocusGroupRight, None),
+        KeyBinding::new("cmd-k cmd-up", FocusGroupUp, None),
+        KeyBinding::new("cmd-k cmd-down", FocusGroupDown, None),
         KeyBinding::new("cmd-p", GoToFile, None),
         KeyBinding::new("down", SelectNextResult, Some("QuickOpen")),
         KeyBinding::new("ctrl-n", SelectNextResult, Some("QuickOpen")),

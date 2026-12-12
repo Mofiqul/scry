@@ -263,7 +263,7 @@ pub fn render(blocks: &[Block], theme: &Theme, cx: &App, on_action: impl Fn(usiz
         let element: AnyElement = match block {
             Block::Code { language, text } => {
                 let lines = scry_core::highlight::highlight(path_for(language), text);
-                let mut code = div().flex().flex_col().px_2().py_1().font_family(fonts.code.clone()).text_size(px(fonts.code_size)).text_color(theme.code_fg);
+                let mut code = div().flex().flex_col().px_2().py_1().font(fonts.code_font()).text_size(px(fonts.code_size)).text_color(theme.code_fg);
                 for (row, line) in text.split('\n').enumerate() {
                     let highlights: Vec<(Range<usize>, HighlightStyle)> = lines
                         .as_ref()

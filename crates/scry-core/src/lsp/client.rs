@@ -43,6 +43,8 @@ pub struct Client {
     pending: Pending,
     next_id: AtomicI64,
     child: Mutex<Option<Child>>,
+    /// Run when the client is dropped (a tunnel's close, client-server.md 4.8).
+    on_drop: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// How positions are counted, from `initialize`.
     encoding: Mutex<Encoding>,
     /// The server's capabilities, from `initialize`.
@@ -84,10 +86,17 @@ impl Client {
             pending,
             next_id: AtomicI64::new(1),
             child: Mutex::new(None),
+            on_drop: Mutex::new(None),
             encoding: Mutex::new(Encoding::Utf16),
             capabilities: Mutex::new(Value::Null),
         };
         (client, events)
+    }
+
+    /// Runs `f` when the client is dropped: for a connection over a tunnel, which a dropped
+    /// client should close (a spawned server is killed instead).
+    pub fn on_drop(&self, f: impl FnOnce() + Send + 'static) {
+        *self.on_drop.lock().unwrap() = Some(Box::new(f));
     }
 
     /// Sends a request; the receiver gets the result (or the server's error).
@@ -221,6 +230,10 @@ impl Drop for Client {
             self.notify("exit", Value::Null);
             let _ = child.kill();
             let _ = child.wait();
+        }
+        if let Some(on_drop) = self.on_drop.lock().unwrap().take() {
+            self.notify("exit", Value::Null);
+            on_drop();
         }
     }
 }

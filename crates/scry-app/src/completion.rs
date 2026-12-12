@@ -275,7 +275,7 @@ pub fn render(menu: &CompletionMenu, theme: &Theme, cx: &App, on_pick: impl Fn(u
         .bg(theme.side_bar)
         .shadow_lg()
         .overflow_hidden()
-        .font_family(fonts.code.clone())
+        .font(fonts.code_font())
         .text_size(px(fonts.code_size))
         .child(list)
         .into_any_element()

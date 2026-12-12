@@ -17,7 +17,8 @@ pub fn socket_path() -> Option<PathBuf> {
 
 const MAX_SOCKET_PATH: usize = 100;
 
-fn short_enough(path: PathBuf) -> PathBuf {
+/// `path`, or a short stable name in the temp folder when it's too long for a Unix socket.
+pub fn short_enough(path: PathBuf) -> PathBuf {
     if path.as_os_str().len() <= MAX_SOCKET_PATH {
         return path;
     }

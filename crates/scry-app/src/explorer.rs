@@ -10,9 +10,10 @@ use gpui::{
     Point, Render, Rgba, ScrollStrategy, Subscription, UniformListScrollHandle, Window, div, prelude::*, px,
     uniform_list,
 };
-use scry_core::{FileEntry, FileStatus, Repository, Status};
+use scry_core::{FileEntry, FileStatus, Status};
 
 use crate::actions::*;
+use crate::backend::Backend;
 use crate::file_list::status_color;
 use crate::icons::{self, icon};
 use crate::native_menu::MenuEntry;
@@ -93,7 +94,7 @@ fn drop_folder(row: &Row) -> Option<String> {
 /// folder it's already in.
 fn can_move(from: &str, into: &str) -> bool {
     let parent = from.rsplit_once('/').map_or("", |(parent, _)| parent);
-    !crate::file_ops::is_within(into, from) && parent != into
+    !scry_core::file_ops::is_within(into, from) && parent != into
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -200,7 +201,7 @@ struct FileClipboard {
 }
 
 pub struct Explorer {
-    repository: Repository,
+    backend: Backend,
     root_name: String,
     entries: Vec<FileEntry>,
     /// Contents of lazily listed folders that have been opened, by folder path.
@@ -234,10 +235,10 @@ pub struct Explorer {
 impl EventEmitter<ExplorerEvent> for Explorer {}
 
 impl Explorer {
-    pub fn new(repository: Repository, cx: &mut Context<Self>) -> Self {
+    pub fn new(backend: Backend, cx: &mut Context<Self>) -> Self {
         let mut this = Self {
-            root_name: repository.name(),
-            repository,
+            root_name: backend.name(),
+            backend,
             entries: Vec::new(),
             loaded: HashMap::new(),
             local_dirs: HashSet::new(),
@@ -271,7 +272,7 @@ impl Explorer {
                 // Re-read opened lazy folders: their contents may have changed too.
                 let open: Vec<(String, bool)> = self.loaded.keys().map(|p| (p.clone(), self.lazy_is_ignored(p))).collect();
                 for (path, ignored) in open {
-                    let contents = self.repository.list_dir(&path, ignored);
+                    let contents = self.backend.list_dir(&path, ignored);
                     self.loaded.insert(path, contents);
                 }
             }
@@ -281,16 +282,65 @@ impl Explorer {
         cx.notify();
     }
 
-    /// Git decorations from the latest status.
-    pub fn set_status(&mut self, status: &Status, cx: &mut Context<Self>) {
+    /// The folder the tree shows, on the project's machine.
+    pub fn root(&self) -> &std::path::Path {
+        self.backend.root()
+    }
+
+    /// The backend at the tree's folder: paths in its events are relative to it.
+    pub fn backend(&self) -> &Backend {
+        &self.backend
+    }
+
+    /// Shows another folder (spec 12.6): the tree starts over, collapsed, until the next
+    /// `set_files`.
+    pub fn set_root(&mut self, backend: Backend, cx: &mut Context<Self>) {
+        if backend.root() == self.backend.root() {
+            return;
+        }
+        self.root_name = backend.root().file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| backend.root().display().to_string());
+        self.backend = backend;
+        self.entries.clear();
+        self.loaded.clear();
+        self.local_dirs.clear();
         self.statuses.clear();
         self.folder_statuses.clear();
+        self.expanded = HashSet::from([String::new()]);
+        self.selected = None;
+        self.selected_path = None;
+        self.input = None;
+        self.clipboard = None;
+        self.drop_target = None;
+        self.error = None;
+        self.scroll = UniformListScrollHandle::new();
+        self.rebuild();
+        cx.notify();
+    }
+
+    /// Git decorations from the latest status. `prefix` is the tree's folder inside the
+    /// repository (`""` at its top, `None` outside any): status paths are relative to the
+    /// repository, the tree's to its folder.
+    pub fn set_status(&mut self, status: Option<&Status>, prefix: Option<&str>, cx: &mut Context<Self>) {
+        self.statuses.clear();
+        self.folder_statuses.clear();
+        let (Some(status), Some(prefix)) = (status, prefix) else {
+            cx.notify();
+            return;
+        };
         for change in &status.changes {
-            let entry = self.statuses.entry(change.path.clone()).or_insert(change.status);
+            let path = if prefix.is_empty() {
+                change.path.as_str()
+            } else {
+                match change.path.strip_prefix(prefix).and_then(|rest| rest.strip_prefix('/')) {
+                    Some(rest) => rest,
+                    None => continue,
+                }
+            };
+            let entry = self.statuses.entry(path.to_string()).or_insert(change.status);
             if rank(change.status) > rank(*entry) {
                 *entry = change.status;
             }
-            let mut dir = change.path.as_str();
+            let mut dir = path;
             while let Some((parent, _)) = dir.rsplit_once('/') {
                 let folder = self.folder_statuses.entry(parent.to_string()).or_insert(change.status);
                 if rank(change.status) > rank(*folder) {
@@ -424,7 +474,7 @@ impl Explorer {
         if expanded {
             if self.is_lazy(&path) && !self.loaded.contains_key(&path) {
                 let ignored = self.lazy_is_ignored(&path);
-                let contents = self.repository.list_dir(&path, ignored);
+                let contents = self.backend.list_dir(&path, ignored);
                 self.loaded.insert(path.clone(), contents);
             }
             self.expanded.insert(path);
@@ -460,7 +510,7 @@ impl Explorer {
             dir = join(&dir, part);
             if self.is_lazy(&dir) && !self.loaded.contains_key(&dir) {
                 let ignored = self.lazy_is_ignored(&dir);
-                let contents = self.repository.list_dir(&dir, ignored);
+                let contents = self.backend.list_dir(&dir, ignored);
                 self.loaded.insert(dir.clone(), contents);
             }
             self.expanded.insert(dir.clone());
@@ -691,6 +741,9 @@ impl Explorer {
     }
 
     fn on_reveal(&mut self, _: &RevealInFinder, _: &mut Window, cx: &mut Context<Self>) {
+        if self.backend.is_remote() {
+            return;
+        }
         if let Some((path, _, _)) = self.selected_info() {
             cx.emit(ExplorerEvent::Reveal(path));
         }
@@ -721,7 +774,7 @@ impl Explorer {
 
     fn on_copy_path(&mut self, _: &CopyFilePath, _: &mut Window, cx: &mut Context<Self>) {
         if let Some((path, _, _)) = self.selected_info() {
-            let abs = if path.is_empty() { self.repository.root().to_path_buf() } else { self.repository.root().join(&path) };
+            let abs = if path.is_empty() { self.backend.root().to_path_buf() } else { self.backend.root().join(&path) };
             cx.write_to_clipboard(gpui::ClipboardItem::new_string(abs.display().to_string()));
         }
     }
@@ -767,7 +820,8 @@ impl Explorer {
             Some(("New Folder", Box::new(NewFolder), false)),
             None,
             Some(("Open to Side", Box::new(OpenToSide), root || is_dir)),
-            Some((reveal, Box::new(RevealInFinder), false)),
+            // A remote project's files aren't on this machine (client-server.md 3).
+            Some((reveal, Box::new(RevealInFinder), self.backend.is_remote())),
             None,
             Some(("Cut", Box::new(CutFile), root)),
             Some(("Copy", Box::new(CopyFile), root)),
@@ -1040,7 +1094,7 @@ impl Explorer {
         cx.has_active_drag()
             && match row {
                 Row::Root => target.is_empty(),
-                Row::Folder { path, .. } | Row::File { path, .. } => crate::file_ops::is_within(path, target),
+                Row::Folder { path, .. } | Row::File { path, .. } => scry_core::file_ops::is_within(path, target),
                 Row::Input { .. } => false,
             }
     }
@@ -1306,7 +1360,7 @@ mod tests {
         let temp = std::env::temp_dir().join(format!("scry-explorer-{}", std::process::id()));
         std::fs::create_dir_all(temp.join("target/debug")).unwrap();
         std::fs::write(temp.join("target/debug/app"), "").unwrap();
-        let explorer = cx.new(|cx| Explorer::new(Repository::new(&temp), cx));
+        let explorer = cx.new(|cx| Explorer::new(crate::backend::test_backend(&temp, cx), cx));
         explorer.update(cx, |e, cx| {
             e.set_files(
                 Ok(vec![
@@ -1345,23 +1399,31 @@ mod tests {
     #[gpui::test]
     fn folders_take_the_strongest_status_inside(cx: &mut TestAppContext) {
         cx.update(|cx| cx.set_global(Theme::dark_2026()));
-        let explorer = cx.new(|cx| Explorer::new(Repository::new(std::env::temp_dir()), cx));
+        let explorer = cx.new(|cx| Explorer::new(crate::backend::test_backend(std::env::temp_dir(), cx), cx));
         let out = format!(
             "1 .M N... 100644 100644 100644 {o} {o} src/a.rs\0? src/ui/new.rs\0",
             o = "1111111111111111111111111111111111111111"
         );
         let status = scry_core::status::parse_porcelain_v2(&out);
         explorer.update(cx, |e, cx| {
-            e.set_status(&status, cx);
+            e.set_status(Some(&status), Some(""), cx);
             assert_eq!(e.folder_statuses.get("src"), Some(&FileStatus::Modified), "modified beats untracked");
             assert_eq!(e.folder_statuses.get("src/ui"), Some(&FileStatus::Untracked));
             assert_eq!(e.statuses.get("src/a.rs"), Some(&FileStatus::Modified));
+            // The tree at `src` inside the repository: its own relative paths.
+            e.set_status(Some(&status), Some("src"), cx);
+            assert_eq!(e.statuses.get("a.rs"), Some(&FileStatus::Modified));
+            assert_eq!(e.folder_statuses.get("ui"), Some(&FileStatus::Untracked));
+            assert_eq!(e.statuses.len(), 2);
+            // Outside git: no decorations.
+            e.set_status(Some(&status), None, cx);
+            assert!(e.statuses.is_empty() && e.folder_statuses.is_empty());
         });
     }
 
     fn two_file_tree(cx: &mut TestAppContext) -> Entity<Explorer> {
         cx.update(|cx| cx.set_global(Theme::dark_2026()));
-        let explorer = cx.new(|cx| Explorer::new(Repository::new(std::env::temp_dir()), cx));
+        let explorer = cx.new(|cx| Explorer::new(crate::backend::test_backend(std::env::temp_dir(), cx), cx));
         explorer.update(cx, |e, cx| {
             e.set_files(Ok(vec![entry("src/lib.rs", false, false), entry("src/main.rs", false, false)]), cx);
             e.set_expanded("src".into(), true, cx);
@@ -1523,7 +1585,7 @@ mod tests {
             cx.set_global(Theme::dark_2026());
             cx.set_global(crate::settings::Settings::defaults());
         });
-        let (explorer, vcx) = cx.add_window_view(|_, cx| Explorer::new(Repository::new(std::env::temp_dir()), cx));
+        let (explorer, vcx) = cx.add_window_view(|_, cx| Explorer::new(crate::backend::test_backend(std::env::temp_dir(), cx), cx));
         explorer.update(vcx, |e, cx| {
             e.set_files(
                 Ok(vec![entry("docs/readme.md", false, false), entry("src/lib.rs", false, false), entry("src/main.rs", false, false)]),
@@ -1587,7 +1649,7 @@ mod tests {
             cx.set_global(Theme::dark_2026());
             cx.set_global(crate::settings::Settings::defaults());
         });
-        let (explorer, vcx) = cx.add_window_view(|_, cx| Explorer::new(Repository::new(std::env::temp_dir()), cx));
+        let (explorer, vcx) = cx.add_window_view(|_, cx| Explorer::new(crate::backend::test_backend(std::env::temp_dir(), cx), cx));
         explorer.update(vcx, |e, cx| {
             e.set_files(Ok(vec![entry("docs/readme.md", false, false), entry("main.rs", false, false)]), cx);
             e.set_expanded("docs".into(), true, cx);
@@ -1629,7 +1691,7 @@ mod tests {
             cx.set_global(Theme::dark_2026());
             cx.set_global(crate::settings::Settings::defaults());
         });
-        let (explorer, vcx) = cx.add_window_view(|_, cx| Explorer::new(Repository::new(std::env::temp_dir()), cx));
+        let (explorer, vcx) = cx.add_window_view(|_, cx| Explorer::new(crate::backend::test_backend(std::env::temp_dir(), cx), cx));
         explorer.update(vcx, |e, cx| {
             e.set_files(Ok(vec![entry("docs/readme.md", false, false), entry("main.rs", false, false)]), cx);
         });

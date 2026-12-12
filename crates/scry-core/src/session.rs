@@ -23,6 +23,9 @@ impl Default for Session {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TabState {
+    /// The SSH host the project is on (client-server.md 6.1); `None` for this machine.
+    pub host: Option<String>,
+    /// The project's folder, on its host.
     pub path: PathBuf,
     /// `true` for inline, `false` for side by side.
     pub inline: bool,
@@ -34,16 +37,122 @@ pub struct TabState {
     pub tree: bool,
     /// The left pane shows the Explorer rather than Source Control.
     pub explorer: bool,
-    /// Open file tabs (repo-relative paths) and which one is active.
+    /// Open file tabs and which one is active: from before editor groups, read into one group.
     pub files: Vec<String>,
     pub active_file: Option<usize>,
     /// Quick Open's recently opened files, most recent first.
     pub recent: Vec<String>,
+    /// The editor groups from before tabs (spec 9.8); read into tabs (`spaces_or_migrated`).
+    pub groups: Option<GroupLayout>,
+    /// The active group, by its place in reading order (with `groups`).
+    pub active_group: usize,
+    /// The project's tabs (spec 9.8), each a split tree of one-item panes.
+    pub spaces: Vec<SpaceState>,
+    /// The active tab.
+    pub active_space: usize,
+    /// The Explorer's folder (spec 12.6).
+    pub explorer_root: Option<PathBuf>,
+}
+
+/// One tab (spec 9.8): its split tree, each pane holding one kept item, and the focused pane by
+/// its place in reading order.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpaceState {
+    pub layout: GroupLayout,
+    pub active_pane: usize,
+    /// Panes floating above the splits (spec 9.8).
+    pub floating: Vec<FloatState>,
+}
+
+impl Default for SpaceState {
+    fn default() -> Self {
+        Self { layout: GroupLayout::Group(GroupState::default()), active_pane: 0, floating: Vec::new() }
+    }
+}
+
+/// A floating pane: its kept item and its place, as fractions of the tab's area.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FloatState {
+    pub pane: GroupState,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+/// A tab's split tree (spec 9.8), as the session keeps it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum GroupLayout {
+    /// `row`: side by side; otherwise one above the other. (First: a group's fields are all
+    /// optional, so it would match a split too.)
+    Split { row: bool, ratios: Vec<f32>, children: Vec<GroupLayout> },
+    Group(GroupState),
+}
+
+/// One pane's kept item (a list, as groups before tabs kept several; `active` picks one).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GroupState {
+    pub tabs: Vec<SavedTab>,
+    pub active: Option<usize>,
+}
+
+/// A kept tab: a file (relative to the project's folder, or absolute outside it), or a terminal
+/// (its id on the server, to adopt it again; a fresh shell when it's gone).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SavedTab {
+    File { file: String },
+    Terminal { terminal: Option<u64> },
 }
 
 impl Default for TabState {
     fn default() -> Self {
-        Self { path: PathBuf::new(), inline: false, show_files: true, show_agent: true, files_width: 280.0, agent_width: 400.0, tree: false, explorer: false, files: Vec::new(), active_file: None, recent: Vec::new() }
+        Self { host: None, path: PathBuf::new(), inline: false, show_files: true, show_agent: true, files_width: 280.0, agent_width: 400.0, tree: false, explorer: false, files: Vec::new(), active_file: None, recent: Vec::new(), groups: None, active_group: 0, spaces: Vec::new(), active_space: 0, explorer_root: None }
+    }
+}
+
+impl TabState {
+    /// The tabs and the active one. A session from before tabs (spec 3.4): its split tree becomes
+    /// the first tab, each group showing its active item, and every other item it kept gets a tab
+    /// of its own; from before groups, its file tabs, the active one first.
+    pub fn spaces_or_migrated(&self) -> (Vec<SpaceState>, usize) {
+        if !self.spaces.is_empty() {
+            return (self.spaces.clone(), self.active_space.min(self.spaces.len() - 1));
+        }
+        let old = self.groups.clone().unwrap_or_else(|| {
+            GroupLayout::Group(GroupState { tabs: self.files.iter().map(|f| SavedTab::File { file: f.clone() }).collect(), active: self.active_file })
+        });
+        let mut rest = Vec::new();
+        let first = SpaceState { layout: one_per_group(&old, &mut rest), active_pane: self.active_group, floating: Vec::new() };
+        let mut spaces = vec![first];
+        spaces.extend(rest.into_iter().map(|tab| SpaceState { layout: GroupLayout::Group(GroupState { tabs: vec![tab], active: Some(0) }), ..Default::default() }));
+        (spaces, 0)
+    }
+}
+
+/// `layout` with each group down to its active tab (else its first); the others go to `rest`.
+fn one_per_group(layout: &GroupLayout, rest: &mut Vec<SavedTab>) -> GroupLayout {
+    match layout {
+        GroupLayout::Split { row, ratios, children } => {
+            GroupLayout::Split { row: *row, ratios: ratios.clone(), children: children.iter().map(|c| one_per_group(c, rest)).collect() }
+        }
+        GroupLayout::Group(state) => {
+            let keep = state.active.filter(|&i| i < state.tabs.len()).unwrap_or(0);
+            let mut kept = Vec::new();
+            for (index, tab) in state.tabs.iter().enumerate() {
+                if index == keep {
+                    kept.push(tab.clone());
+                } else {
+                    rest.push(tab.clone());
+                }
+            }
+            let active = (!kept.is_empty()).then_some(0);
+            GroupLayout::Group(GroupState { tabs: kept, active })
+        }
     }
 }
 
@@ -70,7 +179,12 @@ impl Session {
     }
 
     pub fn load_from(path: &Path) -> Self {
-        std::fs::read_to_string(path).ok().and_then(|text| toml::from_str(&text).ok()).unwrap_or_default()
+        std::fs::read_to_string(path).map(|text| Self::from_toml(&text)).unwrap_or_default()
+    }
+
+    /// Parses a session (the server's layout snapshot); broken text gives an empty one.
+    pub fn from_toml(text: &str) -> Self {
+        toml::from_str(text).unwrap_or_default()
     }
 
     pub fn to_toml(&self) -> String {
@@ -92,7 +206,8 @@ impl Session {
         let mut active = 0;
         let mut tabs = Vec::new();
         for (i, tab) in self.tabs.iter().enumerate() {
-            if tab.path.is_dir() {
+            // A remote folder can't be checked from here; its server says if it's gone.
+            if tab.host.is_some() || tab.path.is_dir() {
                 if i == self.active {
                     active = tabs.len();
                 }
@@ -135,6 +250,81 @@ mod tests {
         let broken = dir.0.join("broken.toml");
         std::fs::write(&broken, "tabs = 7").unwrap();
         assert_eq!(Session::load_from(&broken), Session::default());
+    }
+
+    #[test]
+    fn editor_groups_round_trip() {
+        let dir = TempDir::new("scry-session");
+        let path = dir.0.join("groups.toml");
+        let groups = GroupLayout::Split {
+            row: true,
+            ratios: vec![0.4, 0.6],
+            children: vec![
+                GroupLayout::Group(GroupState { tabs: vec![SavedTab::Terminal { terminal: Some(7) }, SavedTab::File { file: "src/a.rs".into() }], active: Some(1) }),
+                GroupLayout::Split {
+                    row: false,
+                    ratios: vec![0.5, 0.5],
+                    children: vec![
+                        GroupLayout::Group(GroupState { tabs: vec![SavedTab::Terminal { terminal: None }], active: Some(0) }),
+                        GroupLayout::Group(GroupState::default()),
+                    ],
+                },
+            ],
+        };
+        let session = Session {
+            tabs: vec![TabState { path: dir.0.clone(), groups: Some(groups), active_group: 2, explorer_root: Some(dir.0.join("src")), ..Default::default() }],
+            ..Default::default()
+        };
+        session.save_to(&path).unwrap();
+        assert_eq!(Session::load_from(&path), session);
+    }
+
+    #[test]
+    fn tabs_round_trip() {
+        let dir = TempDir::new("scry-session");
+        let path = dir.0.join("spaces.toml");
+        let pane = |tab: SavedTab| GroupLayout::Group(GroupState { tabs: vec![tab], active: Some(0) });
+        let spaces = vec![
+            SpaceState {
+                layout: GroupLayout::Split { row: true, ratios: vec![0.5, 0.5], children: vec![pane(SavedTab::Terminal { terminal: Some(3) }), pane(SavedTab::File { file: "a.rs".into() })] },
+                active_pane: 1,
+                floating: vec![FloatState { pane: GroupState { tabs: vec![SavedTab::File { file: "b.rs".into() }], active: Some(0) }, x: 0.2, y: 0.1, w: 0.6, h: 0.5 }],
+            },
+            SpaceState { layout: pane(SavedTab::Terminal { terminal: None }), active_pane: 0, floating: Vec::new() },
+        ];
+        let session = Session { tabs: vec![TabState { path: dir.0.clone(), spaces: spaces.clone(), active_space: 1, ..Default::default() }], ..Default::default() };
+        session.save_to(&path).unwrap();
+        let loaded = Session::load_from(&path);
+        assert_eq!(loaded, session);
+        assert_eq!(loaded.tabs[0].spaces_or_migrated(), (spaces, 1));
+    }
+
+    #[test]
+    fn sessions_from_before_tabs_migrate() {
+        let pane = |tab: SavedTab| GroupLayout::Group(GroupState { tabs: vec![tab], active: Some(0) });
+        let (a, b, t) = (SavedTab::File { file: "a.rs".into() }, SavedTab::File { file: "b.rs".into() }, SavedTab::Terminal { terminal: Some(7) });
+        // Editor groups: the tree stays as the first tab with each group's active item; the rest
+        // get a tab each.
+        let groups = GroupLayout::Split {
+            row: true,
+            ratios: vec![0.4, 0.6],
+            children: vec![
+                GroupLayout::Group(GroupState { tabs: vec![t.clone(), a.clone()], active: Some(1) }),
+                GroupLayout::Group(GroupState { tabs: vec![b.clone()], active: Some(0) }),
+            ],
+        };
+        let state = TabState { groups: Some(groups), active_group: 1, ..Default::default() };
+        let (spaces, active) = state.spaces_or_migrated();
+        assert_eq!(active, 0);
+        assert_eq!(spaces.len(), 2);
+        assert_eq!(spaces[0].layout, GroupLayout::Split { row: true, ratios: vec![0.4, 0.6], children: vec![pane(a.clone()), pane(b.clone())] });
+        assert_eq!(spaces[0].active_pane, 1);
+        assert_eq!(spaces[1].layout, pane(t));
+
+        // Before groups: the active file in the first tab, the other files after it.
+        let state = TabState { files: vec!["a.rs".into(), "b.rs".into()], active_file: Some(1), ..Default::default() };
+        let (spaces, _) = state.spaces_or_migrated();
+        assert_eq!(spaces.iter().map(|s| s.layout.clone()).collect::<Vec<_>>(), [pane(b), pane(a)]);
     }
 
     #[test]

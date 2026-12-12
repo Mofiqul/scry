@@ -16,11 +16,9 @@ use crate::text_input::TextInput;
 use crate::lsp::LspManager;
 use crate::native_menu::MenuEntry;
 use crate::diff_view::decode;
+use crate::backend::Backend;
 use crate::settings::Settings;
 use crate::theme::Theme;
-
-/// Files bigger than this open as a message instead of an editor.
-const MAX_SIZE: u64 = 8 * 1024 * 1024;
 
 pub enum FileEditorEvent {
     /// The unsaved-changes state flipped (the tab shows a dot).
@@ -39,6 +37,8 @@ pub enum FileEditorEvent {
     OpenLocation { path: PathBuf, line: usize, character: usize },
     /// The Markdown preview opened or closed (the tab bar's preview button follows it).
     PreviewChanged,
+    /// The file changed on disk while the tab has unsaved edits: the project asks what to do.
+    DiskConflict,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,12 +101,7 @@ fn snapshot(state: &Entity<EditorState>, cx: &gpui::App) -> (String, Lines) {
 }
 
 /// Why a file can't be shown in the editor.
-#[derive(Clone, Debug, PartialEq)]
-enum Blocked {
-    Binary,
-    TooLarge(u64),
-    Unreadable(String),
-}
+use scry_core::file_ops::ReadError as Blocked;
 
 pub struct FileEditor {
     /// Repo-relative path (for titles and the breadcrumb).
@@ -158,12 +153,20 @@ pub struct FileEditor {
     hover_pending: Option<std::ops::Range<usize>>,
     /// Closes the card shortly after the mouse leaves its word, so there's time to reach it.
     _hover_close: Option<gpui::Task<()>>,
-    /// Git gutter (spec 9.7): the repository root, the file's index version, and the marks.
-    root: std::path::PathBuf,
+    /// The project's machine: file reads and writes, and (spec 9.7) the gutter's index version.
+    backend: Backend,
     git_base: Option<String>,
     gutter: Option<(gpui_kit::base::input::GutterDecorationCollection, gpui_kit::base::input::OverviewRulerDecorationCollection)>,
     _gutter_task: Option<gpui::Task<()>>,
     _git_base_task: Option<gpui::Task<()>>,
+    /// The file's repository and its path in it, once looked up (`Some(None)`: not in one).
+    git_repo: Option<Option<(Backend, String)>>,
+    /// Sends the unsaved text to the server a moment after the last edit (client-server.md 4.6).
+    _buffer_sync: Option<gpui::Task<()>>,
+    /// The disk check in flight (async: a round trip to the server, client-server.md 3).
+    _disk_check: Option<gpui::Task<()>>,
+    /// Bumped by every save and load, so a disk check that started before one is ignored.
+    disk_generation: u64,
     /// Markdown preview (spec 9.6): off, beside the editor (⌘K V), or alone (⌘⇧V).
     preview: Preview,
     /// The tab's own focus (the preview alone has no editor to hold it).
@@ -189,48 +192,23 @@ pub struct FileEditor {
 
 impl EventEmitter<FileEditorEvent> for FileEditor {}
 
-/// Reads a file for the editor: text, or why it can't be shown.
-fn read(path: &Path) -> Result<String, Blocked> {
-    let size = std::fs::metadata(path).map_err(|e| Blocked::Unreadable(e.to_string()))?.len();
-    if size > MAX_SIZE {
-        return Err(Blocked::TooLarge(size));
-    }
-    let bytes = std::fs::read(path).map_err(|e| Blocked::Unreadable(e.to_string()))?;
-    if bytes.iter().take(8000).any(|&b| b == 0) {
-        return Err(Blocked::Binary);
-    }
-    String::from_utf8(bytes).map_err(|_| Blocked::Binary)
-}
-
-/// Writes `text` to `path` atomically: a temp file in the same folder, then a rename (keeping the
-/// file's permissions).
-pub fn write_atomically(path: &Path, text: &str) -> std::io::Result<()> {
-    let dir = path.parent().unwrap_or(Path::new("."));
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let tmp = dir.join(format!(".{name}.scry-{}.tmp", std::process::id()));
-    std::fs::write(&tmp, text)?;
-    if let Ok(meta) = std::fs::metadata(path) {
-        let _ = std::fs::set_permissions(&tmp, meta.permissions());
-    }
-    std::fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
-}
-
 impl FileEditor {
-    pub fn new(root: &Path, path: String, lsp: Option<gpui::WeakEntity<LspManager>>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let abs = root.join(&path);
+    pub fn new(backend: Backend, path: String, lsp: Option<gpui::WeakEntity<LspManager>>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let abs = backend.root().join(&path);
         let language = scry_core::highlight::language_name(&path).unwrap_or("text");
         let path_for_language = path.clone();
-        let mut this = Self { path, abs, state: None, blocked: None, saved: String::new(), dirty: false, deleted: false, applying: false, conflict: None, vim: Vim::editable(), applied_caret: None, applied_selection: None, click_count: 0, right_click_at: Default::default(), context_menu: None, _intercept: None, language: scry_core::highlight::language_name(&path_for_language), lsp, _lsp_sync: None, provider: None, rename: None, _rename_task: None, completion: None, completer: None, _completion_task: None, own_edit: None, hover: None, _hover_task: None, hover_pending: None, _hover_close: None, root: root.to_path_buf(), git_base: None, gutter: None, _gutter_task: None, _git_base_task: None, preview: Preview::Off, focus_handle: cx.focus_handle(), after_cmd_k: false, md_preview: crate::markdown_preview::MarkdownPreview::new(), split: 0.5, split_dragging: false, split_bounds: Default::default(), last_editor_line: None, last_preview_line: None, editor_settle: 0, preview_settle: 0, preview_text_changed: false };
+        let mut this = Self { path, abs, state: None, blocked: None, saved: String::new(), dirty: false, deleted: false, applying: false, conflict: None, vim: Vim::editable(), applied_caret: None, applied_selection: None, click_count: 0, right_click_at: Default::default(), context_menu: None, _intercept: None, language: scry_core::highlight::language_name(&path_for_language), lsp, _lsp_sync: None, provider: None, rename: None, _rename_task: None, completion: None, completer: None, _completion_task: None, own_edit: None, hover: None, _hover_task: None, hover_pending: None, _hover_close: None, backend, git_base: None, gutter: None, _gutter_task: None, _git_base_task: None, git_repo: None, _buffer_sync: None, _disk_check: None, disk_generation: 0, preview: Preview::Off, focus_handle: cx.focus_handle(), after_cmd_k: false, md_preview: crate::markdown_preview::MarkdownPreview::new(), split: 0.5, split_dragging: false, split_bounds: Default::default(), last_editor_line: None, last_preview_line: None, editor_settle: 0, preview_settle: 0, preview_text_changed: false };
         let vim_mode = cx.global::<Settings>().config.vim_mode;
-        match read(&this.abs) {
+        match this.backend.read_text(&this.abs) {
             Ok(text) => {
+                // Unsaved text the server kept from an earlier window (client-server.md 4.6).
+                let unsaved = this.backend.take_unsaved(&this.abs).filter(|u| *u != text);
+                let initial = unsaved.clone().unwrap_or_else(|| text.clone());
                 // VS Code's gutter: line numbers, then the git change strip, then the fold icons.
                 let order = [gpui_kit::base::input::GutterColumn::FoldIcons, gpui_kit::base::input::GutterColumn::Decorations, gpui_kit::base::input::GutterColumn::LineNumbers];
                 let state = cx.new(|cx| {
                     let wrap = cx.global::<Settings>().config.soft_wrap;
-                    let mut state = EditorState::new(window, cx).soft_wrap(wrap).language(language).gutter_order(order).default_value(text.clone());
+                    let mut state = EditorState::new(window, cx).soft_wrap(wrap).language(language).gutter_order(order).default_value(initial);
                     // Long Markdown files keep their inline styling (see markdown_highlight).
                     if language == "markdown" {
                         state.set_highlighter_factory(crate::markdown_highlight::factory(), cx);
@@ -245,6 +223,7 @@ impl FileEditor {
                             cx.emit(FileEditorEvent::DirtyChanged);
                         }
                         cx.emit(FileEditorEvent::Edited);
+                        this.sync_buffer(cx);
                         this.sync_to_server(cx);
                         this.schedule_gutter(cx);
                         let own = this.own_edit.take().is_some_and(|own| own.as_str() == state.read(cx).value().as_ref());
@@ -256,6 +235,7 @@ impl FileEditor {
                 })
                 .detach();
                 this.saved = text;
+                this.dirty = unsaved.is_some();
                 if vim_mode {
                     // Normal mode: no typing, a block cursor on the first character.
                     state.update(cx, |s, cx| {
@@ -293,6 +273,38 @@ impl FileEditor {
         self.dirty
     }
 
+    /// Keeps the server's copy of the unsaved text current: sent half a second after the last
+    /// edit, and cleared once the buffer is clean (client-server.md 4.6).
+    fn sync_buffer(&mut self, cx: &mut Context<Self>) {
+        if !self.dirty {
+            self._buffer_sync = None;
+            self.backend.buffer_clean(&self.abs);
+            return;
+        }
+        self._buffer_sync = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
+            this.update(cx, |this, cx| {
+                if let Some(state) = &this.state
+                    && this.dirty
+                {
+                    this.backend.buffer_update(&this.abs, state.read(cx).value().to_string());
+                }
+            })
+            .ok();
+        }));
+    }
+
+    /// The unsaved text, if there is any (a detaching project keeps it on the server).
+    pub fn unsaved_text(&self, cx: &gpui::App) -> Option<String> {
+        self.state.as_ref().filter(|_| self.dirty).map(|s| s.read(cx).value().to_string())
+    }
+
+    /// The tab is closing without saving: the server forgets its unsaved text.
+    pub fn discard_unsaved(&mut self) {
+        self._buffer_sync = None;
+        self.backend.buffer_clean(&self.abs);
+    }
+
     pub fn focus(&self, window: &mut Window, cx: &mut gpui::App) {
         if let Some(state) = &self.state {
             let handle = state.read(cx).focus_handle(cx);
@@ -327,6 +339,12 @@ impl FileEditor {
         self.state.as_ref().map(|s| s.read(cx).value().to_string()).unwrap_or_default()
     }
 
+    /// Marks the buffer as having unsaved changes, without typing (tests elsewhere).
+    #[cfg(test)]
+    pub fn set_dirty_for_test(&mut self, dirty: bool) {
+        self.dirty = dirty;
+    }
+
     #[cfg(test)]
     pub fn rename_open(&self) -> bool {
         self.rename.is_some()
@@ -344,11 +362,16 @@ impl FileEditor {
 
     /// The file was renamed or moved on disk: keep the buffer and follow the new path (and its
     /// language server document).
-    pub fn renamed(&mut self, root: &Path, path: String, cx: &mut Context<Self>) {
+    pub fn renamed(&mut self, path: String, cx: &mut Context<Self>) {
         if path == self.path {
             return;
         }
-        let old_abs = std::mem::replace(&mut self.abs, root.join(&path));
+        let old_abs = std::mem::replace(&mut self.abs, self.backend.root().join(&path));
+        self.git_repo = None;
+        if self.dirty {
+            self.backend.buffer_clean(&old_abs);
+            self.sync_buffer(cx);
+        }
         if let Some(manager) = self.lsp.as_ref().and_then(|m| m.upgrade()) {
             manager.update(cx, |manager, _| manager.close(&old_abs));
         }
@@ -1365,12 +1388,14 @@ impl FileEditor {
     pub fn save(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
         let Some(state) = &self.state else { return Ok(()) };
         let text = state.read(cx).value().to_string();
-        write_atomically(&self.abs, &text).map_err(|e| format!("Couldn't save {}: {e}", self.path))?;
+        self.backend.write_atomic(&self.abs, &text).map_err(|e| format!("Couldn't save {}: {e}", self.path))?;
+        self.disk_generation += 1;
         self.saved = text;
         self.deleted = false;
         self.conflict = None;
         if self.dirty {
             self.dirty = false;
+            self.sync_buffer(cx);
             cx.emit(FileEditorEvent::DirtyChanged);
         }
         // The server gets the saved text right away, then `didSave`.
@@ -1384,41 +1409,55 @@ impl FileEditor {
         Ok(())
     }
 
-    /// The file may have changed on disk (watcher refresh). Returns `true` when it changed while
-    /// the tab has unsaved edits, so the caller can ask what to do.
-    pub fn check_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    /// The file may have changed on disk (watcher refresh): reads it in the background, then
+    /// reloads it, marks it deleted, or (with unsaved edits) emits `DiskConflict` so the caller can
+    /// ask what to do.
+    pub fn check_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Staging, commits and checkouts change the gutter's base.
         self.refresh_git_base(cx);
-        if !self.abs.exists() {
+        let read = self.backend.read_disk(&self.abs);
+        let generation = self.disk_generation;
+        self._disk_check = Some(cx.spawn_in(window, async move |this, cx| {
+            let disk = read.await;
+            this.update_in(cx, |this, window, cx| {
+                if this.disk_generation == generation {
+                    this.apply_disk(disk, window, cx);
+                }
+            })
+            .ok();
+        }));
+    }
+
+    fn apply_disk(&mut self, disk: Option<Result<String, Blocked>>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(read) = disk else {
             if !self.deleted {
                 self.deleted = true;
                 cx.emit(FileEditorEvent::DirtyChanged);
                 cx.notify();
             }
-            return false;
-        }
+            return;
+        };
         if self.deleted {
             self.deleted = false;
             cx.notify();
         }
-        let Ok(text) = read(&self.abs) else { return false };
+        let Ok(text) = read else { return };
         if text == self.saved {
-            return false;
+            return;
         }
         if self.dirty {
-            if self.conflict.as_ref() == Some(&text) {
-                return false; // already asked about this version
+            if self.conflict.as_ref() != Some(&text) {
+                self.conflict = Some(text);
+                cx.emit(FileEditorEvent::DiskConflict);
             }
-            self.conflict = Some(text);
-            return true;
+            return;
         }
         self.load(text, window, cx);
-        false
     }
 
     /// Replaces the buffer with the disk version (also used for "Reload" after a conflict).
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Ok(text) = read(&self.abs) {
+        if let Ok(text) = self.backend.read_text(&self.abs) {
             self.load(text, window, cx);
         }
     }
@@ -1432,11 +1471,13 @@ impl FileEditor {
             state.set_cursor_position(cursor, window, cx);
         });
         self.applying = false;
+        self.disk_generation += 1;
         self.saved = text;
         self.send_text(cx);
         self.update_gutter(cx);
         if self.dirty {
             self.dirty = false;
+            self.sync_buffer(cx);
             cx.emit(FileEditorEvent::DirtyChanged);
         }
         cx.notify();
@@ -1478,23 +1519,7 @@ impl FileEditor {
 
     /// The preview's style: VS Code's preview heading sizes, the theme's code colors.
     fn preview_style(&self, cx: &Context<Self>) -> gpui_kit::component::text::TextViewStyle {
-        let kit = gpui_kit::component::Theme::global(cx);
-        gpui_kit::component::text::TextViewStyle {
-            heading_base_font_size: px(14.),
-            heading_font_size: Some(std::sync::Arc::new(|level, base| {
-                base * match level {
-                    1 => 2.0,
-                    2 => 1.5,
-                    3 => 1.25,
-                    4 => 1.0,
-                    5 => 0.875,
-                    _ => 0.85,
-                }
-            })),
-            highlight_theme: kit.highlight_theme.clone(),
-            is_dark: cx.global::<Theme>().is_dark,
-            ..Default::default()
-        }
+        crate::markdown_preview::markdown_style(cx)
     }
 
     /// The editor's top line in the file, fractional: its scroll offset in display rows, through
@@ -1678,9 +1703,25 @@ impl FileEditor {
         if self.state.is_none() {
             return;
         }
-        let (root, path) = (self.root.clone(), self.path.clone());
+        // The repository containing the file, found once: files can be anywhere (spec 9.7).
+        let known = self.git_repo.clone();
+        let (backend, abs) = (self.backend.clone(), self.abs.clone());
         self._git_base_task = Some(cx.spawn(async move |this, cx| {
-            let base = cx.background_spawn(async move { scry_core::content::index_text(&root, &path) }).await;
+            let repo = match known {
+                Some(repo) => repo,
+                None => {
+                    let found = backend.discover(abs.clone()).await.and_then(|root| {
+                        let relative = abs.strip_prefix(&root).ok()?.to_string_lossy().into_owned();
+                        Some((backend.at(root), relative))
+                    });
+                    this.update(cx, |this, _| this.git_repo = Some(found.clone())).ok();
+                    found
+                }
+            };
+            let base = match repo {
+                Some((repo, path)) => repo.index_text(path).await,
+                None => None,
+            };
             this.update(cx, |this, cx| {
                 if this.git_base != base {
                     this.git_base = base;
@@ -1968,21 +2009,6 @@ impl Render for FileEditor {
 mod tests {
     use super::*;
 
-    #[test]
-    fn atomic_write_replaces_the_file_and_keeps_permissions() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("scry-save-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("script.sh");
-        std::fs::write(&file, "old").unwrap();
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
-        write_atomically(&file, "new").unwrap();
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "new");
-        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o755);
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temp file left behind");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     #[gpui::test]
     fn source_files_open_with_their_language(cx: &mut gpui::TestAppContext) {
         let dir = std::env::temp_dir().join(format!("scry-lang-{}", std::process::id()));
@@ -1997,8 +2023,8 @@ mod tests {
         let window = cx.add_window(|_, _| gpui::Empty);
         let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
         let (rust, text) = vcx.update(|window, cx| {
-            let rust = cx.new(|cx| FileEditor::new(&dir, "src/main.rs".into(), None, window, cx));
-            let text = cx.new(|cx| FileEditor::new(&dir, "notes.txt".into(), None, window, cx));
+            let rust = cx.new(|cx| FileEditor::new(crate::backend::test_backend(&dir, cx), "src/main.rs".into(), None, window, cx));
+            let text = cx.new(|cx| FileEditor::new(crate::backend::test_backend(&dir, cx), "notes.txt".into(), None, window, cx));
             (rust, text)
         });
         vcx.update(|_, cx| {
@@ -2009,7 +2035,7 @@ mod tests {
         });
         // A rename that changes the extension changes the highlighting (spec 7.2).
         std::fs::rename(dir.join("notes.txt"), dir.join("notes.rs")).unwrap();
-        vcx.update(|_, cx| text.update(cx, |e, cx| e.renamed(&dir, "notes.rs".into(), cx)));
+        vcx.update(|_, cx| text.update(cx, |e, cx| e.renamed("notes.rs".into(), cx)));
         vcx.update(|_, cx| {
             let editor = text.read(cx);
             assert_eq!(editor.path, "notes.rs");
@@ -2032,7 +2058,7 @@ mod tests {
             crate::theme::Theme::dark_2026().install(cx);
             crate::actions::bind_keys(cx);
         });
-        let window = cx.add_window(|window, cx| FileEditor::new(&dir, "a.rs".into(), None, window, cx));
+        let window = cx.add_window(|window, cx| FileEditor::new(crate::backend::test_backend(&dir, cx), "a.rs".into(), None, window, cx));
         let editor = window.root(cx).unwrap();
         let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
         vcx.update(|window, cx| editor.update(cx, |e, cx| e.focus(window, cx)));
@@ -2303,10 +2329,10 @@ mod tests {
             crate::theme::Theme::dark_2026().install(cx);
             crate::actions::bind_keys(cx);
         });
-        let manager = cx.new(|_| crate::lsp::LspManager::new(dir.clone()));
+        let manager = cx.new(|cx| crate::lsp::LspManager::new(crate::backend::test_backend(dir.clone(), cx)));
         let weak = manager.downgrade();
         let root = dir.clone();
-        let window = cx.add_window(move |window, cx| FileEditor::new(&root, "notes.txt".into(), Some(weak), window, cx));
+        let window = cx.add_window(move |window, cx| FileEditor::new(crate::backend::test_backend(&root, cx), "notes.txt".into(), Some(weak), window, cx));
         let editor = window.root(cx).unwrap();
         let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
         vcx.update(|window, cx| editor.update(cx, |e, cx| e.focus(window, cx)));
@@ -2336,6 +2362,59 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The disk check runs off the UI thread: a clean tab reloads, an edited one reports a
+    /// conflict once per disk version, and a deleted file is marked.
+    #[gpui::test]
+    fn disk_changes_reload_or_raise_a_conflict(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let dir = std::env::temp_dir().join(format!("scry-disk-check-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(crate::settings::Settings::defaults());
+            crate::theme::Theme::dark_2026().install(cx);
+        });
+        let root = dir.clone();
+        let window = cx.add_window(move |window, cx| FileEditor::new(crate::backend::test_backend(&root, cx), "a.txt".into(), None, window, cx));
+        let editor = window.root(cx).unwrap();
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let conflicts = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = conflicts.clone();
+        vcx.update(|_, cx| {
+            cx.subscribe(&editor, move |_, event, _| {
+                if matches!(event, FileEditorEvent::DiskConflict) {
+                    seen.set(seen.get() + 1);
+                }
+            })
+            .detach()
+        });
+        let check = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|window, cx| editor.update(cx, |e, cx| e.check_disk(window, cx)));
+            for _ in 0..10 {
+                vcx.run_until_parked();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+
+        std::fs::write(dir.join("a.txt"), "two\n").unwrap();
+        check(&mut vcx);
+        assert_eq!(text_of(&editor, &mut vcx), "two\n", "a clean tab follows the disk");
+
+        vcx.update(|window, cx| editor.update(cx, |e, cx| e.replace(0..0, "edit ".into(), window, cx)));
+        std::fs::write(dir.join("a.txt"), "three\n").unwrap();
+        check(&mut vcx);
+        check(&mut vcx);
+        assert_eq!(conflicts.get(), 1, "asked once for this disk version");
+        assert_eq!(text_of(&editor, &mut vcx), "edit two\n", "unsaved edits are kept");
+
+        std::fs::remove_file(dir.join("a.txt")).unwrap();
+        check(&mut vcx);
+        assert!(vcx.update(|_, cx| editor.read(cx).deleted));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The git gutter against the index: a modified line, then a deletion, then staging clears it.
     #[gpui::test]
     fn git_gutter_marks_changes_against_the_index(cx: &mut gpui::TestAppContext) {
@@ -2353,7 +2432,7 @@ mod tests {
             crate::theme::Theme::dark_2026().install(cx);
         });
         let root = dir.clone();
-        let window = cx.add_window(move |window, cx| FileEditor::new(&root, "a.txt".into(), None, window, cx));
+        let window = cx.add_window(move |window, cx| FileEditor::new(crate::backend::test_backend(&root, cx), "a.txt".into(), None, window, cx));
         let editor = window.root(cx).unwrap();
         let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
         let settle = |vcx: &mut gpui::VisualTestContext| {
@@ -2407,7 +2486,7 @@ mod tests {
             crate::actions::bind_keys(cx);
         });
         let root = dir.clone();
-        let window = cx.add_window(move |window, cx| FileEditor::new(&root, "README.md".into(), None, window, cx));
+        let window = cx.add_window(move |window, cx| FileEditor::new(crate::backend::test_backend(&root, cx), "README.md".into(), None, window, cx));
         let editor = window.root(cx).unwrap();
         let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
         vcx.update(|window, cx| editor.update(cx, |e, cx| e.focus(window, cx)));
@@ -2446,7 +2525,7 @@ mod tests {
             crate::actions::bind_keys(cx);
         });
         let root = dir.clone();
-        let window = cx.add_window(move |window, cx| FileEditor::new(&root, "long.md".into(), None, window, cx));
+        let window = cx.add_window(move |window, cx| FileEditor::new(crate::backend::test_backend(&root, cx), "long.md".into(), None, window, cx));
         let editor = window.root(cx).unwrap();
         let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
         vcx.update(|window, cx| editor.update(cx, |e, cx| e.focus(window, cx)));
@@ -2531,7 +2610,7 @@ mod tests {
             crate::actions::bind_keys(cx);
         });
         let root = dir.clone();
-        let window = cx.add_window(move |window, cx| FileEditor::new(&root, "long.md".into(), None, window, cx));
+        let window = cx.add_window(move |window, cx| FileEditor::new(crate::backend::test_backend(&root, cx), "long.md".into(), None, window, cx));
         let editor = window.root(cx).unwrap();
         let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
         vcx.update(|window, cx| editor.update(cx, |e, cx| e.focus(window, cx)));
@@ -2556,18 +2635,6 @@ mod tests {
         frames(&mut vcx);
         assert_eq!(vcx.update(|_, cx| editor.read(cx).editor_top_line(cx)), Some(40.0));
         assert_eq!(vcx.update(|_, cx| editor.read(cx).md_preview.list.logical_scroll_top().item_ix), 20, "`## Section 10` at the preview's top");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn binary_and_huge_files_are_not_opened() {
-        let dir = std::env::temp_dir().join(format!("scry-read-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("a.bin"), [0u8, 1, 2]).unwrap();
-        std::fs::write(dir.join("a.txt"), "hi").unwrap();
-        assert_eq!(read(&dir.join("a.bin")), Err(Blocked::Binary));
-        assert_eq!(read(&dir.join("a.txt")), Ok("hi".to_string()));
-        assert!(matches!(read(&dir.join("missing")), Err(Blocked::Unreadable(_))));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

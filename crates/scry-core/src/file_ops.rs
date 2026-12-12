@@ -1,11 +1,11 @@
-//! The Explorer's file operations (spec 7.2): create, rename, copy, move and reveal, plus the
-//! Trash helper shared with the Source Control discard action.
+//! File-system work the server side does: the Explorer's file operations (spec 7.2: create,
+//! rename, copy, move), the Trash helper shared with the Source Control discard action, and the
+//! editor's file read and atomic write (spec 9.2).
 //!
-//! Paths are repo-relative, `/`-separated strings (like [`scry_core::FileEntry::path`]); the
+//! Paths are repo-relative, `/`-separated strings (like [`crate::FileEntry::path`]); the
 //! helpers reject names that would leave the repository.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// `parent/name`, with the root as the empty parent.
 pub fn join(parent: &str, name: &str) -> String {
@@ -174,6 +174,59 @@ pub fn copy_external(root: &Path, source: &Path, into: &str) -> Result<String, S
     Ok(join(into, &name))
 }
 
+/// A file or folder dropped from Finder onto a remote tree, read on the client to be written by
+/// the server (client-server.md 4.5): its entries as paths inside it (`""` is the dropped file
+/// itself), with their bytes, or `None` for folders. Symlinks are skipped.
+pub fn read_upload(source: &Path) -> std::io::Result<Vec<(String, Option<Vec<u8>>)>> {
+    fn walk(dir: &Path, prefix: &str, out: &mut Vec<(String, Option<Vec<u8>>)>) -> std::io::Result<()> {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect::<Result<_, _>>()?;
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else { continue };
+            let path = join(prefix, &name);
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                out.push((path.clone(), None));
+                walk(&entry.path(), &path, out)?;
+            } else if kind.is_file() {
+                out.push((path, Some(std::fs::read(entry.path())?)));
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    if source.is_dir() {
+        out.push((String::new(), None));
+        walk(source, "", &mut out)?;
+    } else {
+        out.push((String::new(), Some(std::fs::read(source)?)));
+    }
+    Ok(out)
+}
+
+/// Writes an upload (`read_upload`'s entries) named `name` into the folder `into`, under an
+/// unused name as `copy_external` picks. Returns its relative path.
+pub fn write_upload(root: &Path, into: &str, name: &str, entries: &[(String, Option<Vec<u8>>)]) -> Result<String, String> {
+    if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+        return Err(format!("Can't copy {name}"));
+    }
+    let target = parent_path(root, into);
+    std::fs::create_dir_all(&target).map_err(|e| io_error("create the folder", &target, e))?;
+    let name = if target.join(name).symlink_metadata().is_ok() { free_copy_name(&target, name) } else { name.to_string() };
+    let dest = target.join(&name);
+    for (path, data) in entries {
+        if path.split('/').any(|part| part == ".." || part == ".") || path.starts_with('/') {
+            return Err(format!("Can't copy {path}"));
+        }
+        let file = if path.is_empty() { dest.clone() } else { dest.join(path) };
+        match data {
+            None => std::fs::create_dir_all(&file).map_err(|e| io_error("create the folder", &file, e))?,
+            Some(bytes) => std::fs::write(&file, bytes).map_err(|e| io_error("copy", &file, e))?,
+        }
+    }
+    Ok(join(into, &name))
+}
+
 /// Moves `from` into the folder `into`. Returns the new relative path.
 pub fn move_path(root: &Path, from: &str, into: &str) -> Result<String, String> {
     if is_within(into, from) {
@@ -193,27 +246,43 @@ pub fn move_path(root: &Path, from: &str, into: &str) -> Result<String, String> 
     Ok(join(into, name))
 }
 
-/// Shows `path` in the system's file manager (selecting it where the platform allows).
-pub fn reveal(path: &Path) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    let mut command = {
-        let mut command = Command::new("open");
-        command.arg("-R").arg(path);
-        command
-    };
-    #[cfg(target_os = "windows")]
-    let mut command = {
-        let mut command = Command::new("explorer");
-        command.arg(format!("/select,{}", path.display()));
-        command
-    };
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let mut command = {
-        let mut command = Command::new("xdg-open");
-        command.arg(path.parent().unwrap_or(path));
-        command
-    };
-    command.spawn().map(|_| ()).map_err(|e| format!("Couldn't reveal {}: {e}", path.display()))
+/// Files larger than this aren't opened in the editor.
+pub const MAX_EDIT_SIZE: u64 = 8 * 1024 * 1024;
+
+/// Why a file can't be shown in the editor.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ReadError {
+    Binary,
+    TooLarge(u64),
+    Unreadable(String),
+}
+
+/// Reads a file for the editor: its text, or why it can't be shown.
+pub fn read_text(path: &Path) -> Result<String, ReadError> {
+    let size = std::fs::metadata(path).map_err(|e| ReadError::Unreadable(e.to_string()))?.len();
+    if size > MAX_EDIT_SIZE {
+        return Err(ReadError::TooLarge(size));
+    }
+    let bytes = std::fs::read(path).map_err(|e| ReadError::Unreadable(e.to_string()))?;
+    if bytes.iter().take(8000).any(|&b| b == 0) {
+        return Err(ReadError::Binary);
+    }
+    String::from_utf8(bytes).map_err(|_| ReadError::Binary)
+}
+
+/// Writes `text` to `path` atomically: a temp file in the same folder, then a rename (keeping the
+/// file's permissions).
+pub fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = dir.join(format!(".{name}.scry-{}.tmp", std::process::id()));
+    std::fs::write(&tmp, text)?;
+    if let Ok(meta) = std::fs::metadata(path) {
+        let _ = std::fs::set_permissions(&tmp, meta.permissions());
+    }
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
 }
 
 /// Moves a file or folder to the Trash (spec 6.6). Uses the system's file manager call rather
@@ -236,6 +305,33 @@ pub fn move_to_trash(path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uploads_write_files_and_folders_under_unused_names() {
+        let source = temp("scry-upload-src");
+        std::fs::create_dir_all(source.join("dir/sub")).unwrap();
+        std::fs::write(source.join("dir/a.txt"), "a").unwrap();
+        std::fs::write(source.join("dir/sub/b.txt"), "b").unwrap();
+        std::fs::write(source.join("one.txt"), "1").unwrap();
+        let root = temp("scry-upload-dst");
+        std::fs::write(root.join("one.txt"), "taken").unwrap();
+
+        let folder = read_upload(&source.join("dir")).unwrap();
+        assert_eq!(folder.iter().map(|(p, d)| (p.as_str(), d.is_some())).collect::<Vec<_>>(), [("", false), ("a.txt", true), ("sub", false), ("sub/b.txt", true)]);
+        assert_eq!(write_upload(&root, "", "dir", &folder).unwrap(), "dir");
+        assert_eq!(std::fs::read_to_string(root.join("dir/sub/b.txt")).unwrap(), "b");
+
+        let file = read_upload(&source.join("one.txt")).unwrap();
+        let copy = write_upload(&root, "", "one.txt", &file).unwrap();
+        assert_ne!(copy, "one.txt", "an existing name gets a free one");
+        assert_eq!(std::fs::read_to_string(root.join(&copy)).unwrap(), "1");
+        assert_eq!(std::fs::read_to_string(root.join("one.txt")).unwrap(), "taken");
+
+        assert!(write_upload(&root, "", "../x", &file).is_err());
+        assert!(write_upload(&root, "", "x", &[("../escape".into(), Some(vec![]))]).is_err());
+        let _ = std::fs::remove_dir_all(&source);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     fn temp(prefix: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("scry-file-ops-{prefix}-{}", std::process::id()));
@@ -316,5 +412,32 @@ mod tests {
         assert!(root.join("b/a").is_dir());
         assert!(move_path(&root, "b/a", "b/a").unwrap_err().contains("itself"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn atomic_write_replaces_the_file_and_keeps_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("scry-save-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("script.sh");
+        std::fs::write(&file, "old").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_atomic(&file, "new").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "new");
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temp file left behind");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn binary_and_huge_files_are_not_opened() {
+        let dir = std::env::temp_dir().join(format!("scry-read-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.bin"), [0u8, 1, 2]).unwrap();
+        std::fs::write(dir.join("a.txt"), "hi").unwrap();
+        assert_eq!(read_text(&dir.join("a.bin")), Err(ReadError::Binary));
+        assert_eq!(read_text(&dir.join("a.txt")), Ok("hi".to_string()));
+        assert!(matches!(read_text(&dir.join("missing")), Err(ReadError::Unreadable(_))));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

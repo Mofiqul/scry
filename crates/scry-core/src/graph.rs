@@ -9,7 +9,7 @@ use crate::status::{Change, FileStatus, Group};
 /// How many commits the graph shows.
 pub const LIMIT: usize = 200;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum RefKind {
     /// The checked-out branch (`HEAD -> main`), or `HEAD` itself when detached.
     Head,
@@ -18,14 +18,14 @@ pub enum RefKind {
     Tag,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Ref {
     pub kind: RefKind,
     /// Short name: `main`, `origin/main`, `v1.0`.
     pub name: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Commit {
     pub id: String,
     pub parents: Vec<String>,

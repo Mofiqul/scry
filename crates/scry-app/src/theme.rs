@@ -20,9 +20,16 @@ pub struct Theme {
     pub tab_active_fg: Rgba,
     pub tab_inactive_fg: Rgba,
     pub tab_active_border_top: Rgba,
+    /// An inactive tab under the pointer (spec 4.6).
     pub tab_hover_bg: Rgba,
     /// Background of the terminal panel's tab bar (a shade darker than the panel).
     pub tab_bar_bg: Rgba,
+    /// The rounded track behind the title bar's pill tabs (spec 4.6).
+    pub tab_track_bg: Rgba,
+    /// The active pill tab.
+    pub tab_pill_bg: Rgba,
+    /// Headers of panes that aren't focused (spec 9.8).
+    pub pane_header_muted_bg: Rgba,
 
     pub side_bar: Rgba,
     pub side_bar_title: Rgba,
@@ -116,9 +123,12 @@ impl Theme {
             tab_active_fg: rgb(0xbfbfbf),
             tab_inactive_fg: rgb(0x8c8c8c),
             tab_active_border_top: rgb(0x3994bc),
-            tab_hover_bg: rgb(0x121314),
+            tab_hover_bg: rgb(0x282929),
             // VS Code's dark tab bar (sampled), so the active tab (the editor colour) stands out.
             tab_bar_bg: rgb(0x202122),
+            tab_track_bg: rgb(0x18191a),
+            tab_pill_bg: rgb(0x313233),
+            pane_header_muted_bg: rgb(0x1a1b1c),
 
             side_bar: rgb(0x191a1b),
             side_bar_title: rgb(0xbfbfbf),
@@ -193,8 +203,11 @@ impl Theme {
             tab_active_fg: rgb(0x202020),
             tab_inactive_fg: rgb(0x606060),
             tab_active_border_top: rgb(0x000000),
-            tab_hover_bg: rgb(0xffffff),
+            tab_hover_bg: rgb(0xe8e8eb),
             tab_bar_bg: rgb(0xf0f0f3),
+            tab_track_bg: rgb(0xe4e4e8),
+            tab_pill_bg: rgb(0xffffff),
+            pane_header_muted_bg: rgb(0xf5f5f7),
 
             side_bar: rgb(0xfafafd),
             side_bar_title: rgb(0x202020),
@@ -257,14 +270,15 @@ impl Theme {
     /// white, then the bright variants).
     pub fn terminal_ansi(&self) -> [u32; 16] {
         if self.is_dark {
+            // The 2026 palette (as in the matching Ghostty / iTerm2 themes, spec 12.4).
             [
-                0x000000, 0xcd3131, 0x0dbc79, 0xe5e510, 0x2472c8, 0xbc3fbc, 0x11a8cd, 0xe5e5e5,
-                0x666666, 0xf14c4c, 0x23d18b, 0xf5f543, 0x3b8eea, 0xd670d6, 0x29b8db, 0xe5e5e5,
+                0x121314, 0xf48771, 0x73c991, 0xe5ba7d, 0x569cd6, 0xd2a8ff, 0x4ec9b0, 0xbbbebf,
+                0x8b949e, 0xf48771, 0x73c991, 0xe5ba7d, 0x569cd6, 0xd2a8ff, 0x4ec9b0, 0xededed,
             ]
         } else {
             [
-                0x000000, 0xcd3131, 0x00bc00, 0x949800, 0x0451a5, 0xbc05bc, 0x0598bc, 0x555555,
-                0x666666, 0xcd3131, 0x14ce14, 0xb5ba00, 0x0451a5, 0xbc05bc, 0x0598bc, 0xa5a5a5,
+                0x202020, 0xad0707, 0x587c0c, 0x667309, 0x0550ae, 0x8250df, 0x267f99, 0x606060,
+                0x6e7781, 0xad0707, 0x587c0c, 0x667309, 0x0550ae, 0x8250df, 0x267f99, 0x202020,
             ]
         }
     }

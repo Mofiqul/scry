@@ -1,11 +1,10 @@
-//! The AI agent panel's terminal (spec Article 12). A login shell runs in a PTY
-//! (`portable-pty`) in the repository root; libghostty-vt (`ghostty-vt`) parses its output, keeps
-//! the screen and scrollback, and encodes keys (legacy and Kitty keyboard protocol). Scry draws the
-//! screen with GPUI. libghostty handles are `!Send`, so the terminal lives on the UI thread and a
-//! reader thread forwards PTY output over a channel.
+//! A terminal tab in the editor area (spec Article 12). A login shell runs in a PTY in the
+//! project's folder (or another one, 12.6), reached through the project's [`Backend`]; libghostty-vt (`ghostty-vt`) parses its output,
+//! keeps the screen and scrollback, and encodes keys (legacy and Kitty keyboard protocol). Scry
+//! draws the screen with GPUI. libghostty handles are `!Send`, so the terminal lives on the UI
+//! thread and the PTY's output arrives over a channel.
 
-use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use futures::StreamExt as _;
 use ghostty_vt::key::{self, Action, Mods};
@@ -18,44 +17,38 @@ use ghostty_vt::terminal::{Event, Mode, Point, PointCoordinate, ScrollViewport};
 use ghostty_vt::{Terminal, TerminalOptions};
 use gpui::{
     Context, EventEmitter, FocusHandle, FontStyle, FontWeight, HighlightStyle, Hsla, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render, ScrollEvent, SharedString, StrikethroughStyle, StyledText, Task, UnderlineStyle, Window,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render, ScrollEvent, SharedString, StrikethroughStyle, Task, UnderlineStyle, Window,
     canvas, div, font, prelude::*, px,
 };
-use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 use std::cell::Cell;
 use std::rc::Rc;
 
+use crate::backend::{Backend, TerminalChannel, TerminalOutput};
 use crate::settings::Fonts;
 use crate::theme::Theme;
 
 const PADDING: f32 = 8.0;
 
-/// A running shell: the PTY, the child process and libghostty's terminal state.
+/// A running shell: its PTY channel (dropping it kills the shell) and libghostty's terminal state.
 struct Session {
     terminal: Terminal,
-    writer: Box<dyn Write + Send>,
-    master: Box<dyn MasterPty + Send>,
-    child: Box<dyn Child + Send + Sync>,
+    channel: TerminalChannel,
     exited: bool,
-}
-
-impl Drop for Session {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-    }
 }
 
 /// Something the project should react to.
 pub enum TerminalEvent {
     /// The tab title changed (the foreground process or the program's window title).
     TitleChanged,
+    /// The working directory changed (spec 12.6): the Explorer follows the focused terminal.
+    CwdChanged,
 }
 
 impl EventEmitter<TerminalEvent> for TerminalView {}
 
 pub struct TerminalView {
-    root: PathBuf,
+    backend: Backend,
     /// Run when the shell starts (the agent), then the shell stays open.
     agent_command: Option<String>,
     /// Take keyboard focus the first time it's drawn (new shells, replacement tabs).
@@ -76,6 +69,9 @@ pub struct TerminalView {
     pub title: Option<String>,
     /// The terminal's foreground process (`zsh`, `claude`, `nvim`): the tab title.
     process: Option<String>,
+    /// The working directory (spec 12.6): from OSC 7 once the shell has sent one, else polled.
+    cwd: Option<PathBuf>,
+    osc7_seen: bool,
     _process_poll: Option<Task<()>>,
     focus: FocusHandle,
     render_state: RenderState,
@@ -84,6 +80,8 @@ pub struct TerminalView {
     encoder: key::Encoder,
     key_event: key::Event,
     size: (u16, u16),
+    /// Attached to a running server terminal: its first resize makes the program redraw (12.5).
+    redraw_on_resize: bool,
     cell_width: Option<f32>,
     /// The font the cell width was measured for, and the line height (from the settings).
     metrics_for: Option<Fonts>,
@@ -91,27 +89,61 @@ pub struct TerminalView {
     palette_dark: Option<bool>,
     scroll_remainder: f32,
     _reader: Option<Task<()>>,
+    /// The connection the shell's session came over (its link's generation), and the wait for a
+    /// new one after it's lost (6A.3).
+    session_generation: u64,
+    _reconnect: Option<Task<()>>,
 }
 
 impl TerminalView {
-    pub fn new(root: PathBuf, agent_command: Option<String>, cx: &mut Context<Self>) -> Self {
-        let mut view = Self::new_idle(root, cx);
+    pub fn new(backend: Backend, agent_command: Option<String>, cwd: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
+        let mut view = Self::new_idle(backend, cx);
         view.agent_command = agent_command;
+        view.cwd = cwd;
         view.start(true, cx);
         view
     }
 
-    /// A plain login shell, opened from the panel's + button (run anything in it).
-    pub fn new_shell(root: PathBuf, cx: &mut Context<Self>) -> Self {
-        let mut view = Self::new_idle(root, cx);
+    /// A plain login shell in `cwd` (else the project's folder), from ⌃⇧` or a split; it takes
+    /// focus when first drawn.
+    pub fn new_shell(backend: Backend, cwd: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
+        let mut view = Self::new_idle(backend, cx);
+        view.cwd = cwd;
         view.focus_on_start = true;
         view.start(true, cx);
         view
     }
 
-    fn new_idle(root: PathBuf, cx: &mut Context<Self>) -> Self {
+    /// Picks up a terminal still running on the server (client-server.md 4.7); if it's gone,
+    /// starts a fresh agent shell instead.
+    pub fn attach(backend: Backend, id: u64, agent_command: Option<String>, cx: &mut Context<Self>) -> Self {
+        let mut view = Self::new_idle(backend, cx);
+        view.agent_command = agent_command;
+        match attach(&view.backend, view.size, id) {
+            Ok((session, output)) => {
+                view.run(session, output, cx);
+                view.await_size();
+            }
+            Err(_) => view.start(true, cx),
+        }
+        view
+    }
+
+    /// The server's id for the shell, while it's running there (a detached project keeps it).
+    pub fn running_server_id(&self) -> Option<u64> {
+        self.session.as_ref().filter(|s| !s.exited).and_then(|s| s.channel.server_id())
+    }
+
+    /// Ends the shell on purpose (its tab or project is closing). Detaching just drops the view.
+    pub fn kill(&mut self) {
+        if let Some(session) = &mut self.session {
+            session.channel.kill();
+        }
+    }
+
+    fn new_idle(backend: Backend, cx: &mut Context<Self>) -> Self {
         Self {
-            root,
+            backend,
             agent_command: None,
             focus_on_start: false,
             default_title: shell_name(),
@@ -124,6 +156,8 @@ impl TerminalView {
             error: None,
             title: None,
             process: None,
+            cwd: None,
+            osc7_seen: false,
             _process_poll: None,
             focus: cx.focus_handle(),
             render_state: RenderState::new().expect("libghostty render state"),
@@ -132,12 +166,15 @@ impl TerminalView {
             encoder: key::Encoder::new().expect("libghostty key encoder"),
             key_event: key::Event::new().expect("libghostty key event"),
             size: (80, 24),
+            redraw_on_resize: false,
             cell_width: None,
             metrics_for: None,
             line_height: Fonts::default().terminal_line_height(),
             palette_dark: None,
             scroll_remainder: 0.0,
             _reader: None,
+            session_generation: 0,
+            _reconnect: None,
         }
     }
 
@@ -158,54 +195,95 @@ impl TerminalView {
 
     /// The tab title: the foreground process, else the running program's title, else the shell's
     /// name.
+    /// The foreground process's name, else the shell's (for its icon, spec 12.2).
+    pub fn process_name(&self) -> String {
+        self.process.clone().unwrap_or_else(|| self.default_title.clone())
+    }
+
     pub fn display_title(&self) -> String {
         title_of(self.process.as_deref(), self.title.as_deref(), &self.default_title)
     }
 
-    /// Re-reads the foreground process; a change retitles the tab.
+    /// The working directory, once known (spec 12.6).
+    pub fn cwd(&self) -> Option<&Path> {
+        self.cwd.as_deref()
+    }
+
+    /// Re-reads the foreground process and its folder; a change retitles the tab or moves the
+    /// Explorer (unless the shell reports its folder itself with OSC 7).
     fn check_process(&mut self, cx: &mut Context<Self>) {
-        let process = self
-            .session
-            .as_ref()
-            .filter(|s| !s.exited)
-            .and_then(|s| foreground_process(s.master.process_group_leader()?, s.child.process_id()? as libc::pid_t))
-            .and_then(process_name);
+        let Some(session) = self.session.as_ref().filter(|s| !s.exited) else {
+            if self.process.take().is_some() {
+                cx.emit(TerminalEvent::TitleChanged);
+                cx.notify();
+            }
+            return;
+        };
+        let (process, cwd) = session.channel.process();
         if process != self.process {
             self.process = process;
             cx.emit(TerminalEvent::TitleChanged);
             cx.notify();
         }
+        if !self.osc7_seen {
+            self.set_cwd(cwd, cx);
+        }
+    }
+
+    fn set_cwd(&mut self, cwd: Option<PathBuf>, cx: &mut Context<Self>) {
+        if cwd.is_some() && cwd != self.cwd {
+            self.cwd = cwd;
+            cx.emit(TerminalEvent::CwdChanged);
+        }
     }
 
     /// Starts (or restarts) the shell. `run_agent` types `agent_command` into it.
     fn start(&mut self, run_agent: bool, cx: &mut Context<Self>) {
-        self.session = None; // kills the old shell
-        self._reader = None;
+        self.kill();
+        let agent = if run_agent { self.agent_command.clone().filter(|c| !c.trim().is_empty()) } else { None };
+        self.osc7_seen = false;
+        match spawn(&self.backend, self.cwd.clone(), self.size, agent.as_deref()) {
+            Ok((session, output)) => self.run(session, output, cx),
+            Err(error) => {
+                self.session = None;
+                self._reader = None;
+                self.error = Some(error);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Shows a running shell: feeds its output to the screen and polls its foreground process.
+    fn run(&mut self, session: Session, mut output: futures::channel::mpsc::UnboundedReceiver<TerminalOutput>, cx: &mut Context<Self>) {
         self.title = None;
         self.process = None;
         self.palette_dark = None;
-        let agent = if run_agent { self.agent_command.clone().filter(|c| !c.trim().is_empty()) } else { None };
-        match spawn(&self.root, self.size, agent.as_deref()) {
-            Ok((session, mut output)) => {
-                self.session = Some(session);
-                self.error = None;
-                self._reader = Some(cx.spawn(async move |this, cx| {
-                    while let Some(mut chunk) = output.next().await {
-                        // Batch whatever else already arrived into one update.
-                        let mut exited = chunk.is_empty();
-                        while let Ok(more) = output.try_recv() {
-                            exited |= more.is_empty();
-                            chunk.extend_from_slice(&more);
-                        }
-                        let alive = this.update(cx, |this, cx| this.feed(&chunk, exited, cx)).is_ok();
-                        if !alive || exited {
-                            break;
-                        }
-                    }
-                }));
+        self.session = Some(session);
+        self.session_generation = self.backend.link_generation();
+        self._reconnect = None;
+        self.error = None;
+        self._reader = Some(cx.spawn(async move |this, cx| {
+            while let Some(first) = output.next().await {
+                // Batch whatever else already arrived into one update.
+                let (mut chunk, mut exited, mut lost) = (Vec::new(), false, false);
+                let mut take = |item: TerminalOutput| match item {
+                    TerminalOutput::Bytes(bytes) => chunk.extend_from_slice(&bytes),
+                    TerminalOutput::Exited => exited = true,
+                    TerminalOutput::Lost => lost = true,
+                };
+                take(first);
+                while let Ok(more) = output.try_recv() {
+                    take(more);
+                }
+                let alive = this.update(cx, |this, cx| this.feed(&chunk, exited, cx)).is_ok();
+                if lost && !exited {
+                    this.update(cx, |this, cx| this.connection_lost(cx)).ok();
+                }
+                if !alive || exited || lost {
+                    break;
+                }
             }
-            Err(error) => self.error = Some(error),
-        }
+        }));
         // No event says when the foreground process changes (VS Code polls too).
         self._process_poll = Some(cx.spawn(async move |this, cx| {
             loop {
@@ -218,6 +296,48 @@ impl TerminalView {
         cx.notify();
     }
 
+    /// The server connection dropped (6A.3): keep the screen, say so, and re-attach once the
+    /// link is back.
+    fn connection_lost(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = &mut self.session else { return };
+        session.terminal.vt_write(b"\r\n\x1b[2m[Connection lost. Reconnecting\xe2\x80\xa6]\x1b[0m\r\n");
+        cx.notify();
+        let Some(mut changes) = self.backend.link_changes() else { return };
+        self._reconnect = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let back = this
+                    .update(cx, |this, _| this.backend.is_connected() && this.backend.link_generation() != this.session_generation)
+                    .unwrap_or(false);
+                if back {
+                    this.update(cx, |this, cx| this.reattach(cx)).ok();
+                    return;
+                }
+                if changes.next().await.is_none() {
+                    return;
+                }
+            }
+        }));
+    }
+
+    /// Picks the shell up again over the new connection: a fresh screen from the server's
+    /// snapshot, or the exited message if the server no longer has it.
+    fn reattach(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.session.as_ref().and_then(|s| s.channel.server_id()) else { return };
+        match attach(&self.backend, self.size, id) {
+            Ok((session, output)) => {
+                self.run(session, output, cx);
+                self.await_size();
+            }
+            Err(_) => {
+                if let Some(session) = &mut self.session {
+                    session.exited = true;
+                    session.terminal.vt_write(b"\r\n\x1b[2m[The terminal ended while disconnected. Press Enter for a new shell.]\x1b[0m\r\n");
+                }
+                cx.notify();
+            }
+        }
+    }
+
     pub fn restart(&mut self, cx: &mut Context<Self>) {
         self.start(false, cx);
     }
@@ -226,26 +346,42 @@ impl TerminalView {
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         if let Some(session) = &mut self.session {
             session.terminal.vt_write(b"\x1b[H\x1b[2J\x1b[3J");
-            let _ = session.writer.write_all(b"\x0c");
+            session.channel.write(b"\x0c");
         }
         cx.notify();
     }
 
     /// PTY output → libghostty, then act on what it asks for.
     fn feed(&mut self, bytes: &[u8], exited: bool, cx: &mut Context<Self>) {
+        let mut pwd = None;
+        self.feed_screen(bytes, exited, &mut pwd, cx);
+        if pwd.is_some() {
+            self.set_cwd(pwd, cx);
+        }
+    }
+
+    fn feed_screen(&mut self, bytes: &[u8], exited: bool, pwd: &mut Option<PathBuf>, cx: &mut Context<Self>) {
         let Some(session) = &mut self.session else { return };
         session.terminal.vt_write(bytes);
         let events: Vec<Event> = session.terminal.events().collect();
         for event in events {
             match event {
                 Event::PtyWrite(reply) => {
-                    let _ = session.writer.write_all(&reply);
+                    session.channel.write(&reply);
                 }
                 Event::TitleChanged(title) => {
                     let title = Some(title).filter(|t| !t.is_empty());
                     if title != self.title {
                         self.title = title;
                         cx.emit(TerminalEvent::TitleChanged);
+                    }
+                }
+                // Only a local shell's reports are trusted: a remote server's terminals have
+                // their folder polled on the server (one inside `ssh` names another host).
+                Event::PwdChanged(raw) if !self.backend.is_remote() => {
+                    if let Some(path) = parse_pwd(&raw, local_host_name().as_deref()) {
+                        self.osc7_seen = true;
+                        *pwd = Some(path);
                     }
                 }
                 _ => {}
@@ -263,8 +399,15 @@ impl TerminalView {
             // Typing brings the view back to the live screen and drops any selection.
             session.terminal.scroll_viewport(ScrollViewport::Bottom);
             let _ = session.terminal.set_selection(None);
-            let _ = session.writer.write_all(bytes);
+            session.channel.write(bytes);
         }
+    }
+
+    /// After attaching: the replayed screen was laid out for the fresh grid, not the pane, so
+    /// the next frame's size goes to the program as a change it redraws for (spec 12.5).
+    fn await_size(&mut self) {
+        self.redraw_on_resize = true;
+        self.size = (0, 0);
     }
 
     fn resize(&mut self, cols: u16, rows: u16, cell_width: f32) {
@@ -272,8 +415,14 @@ impl TerminalView {
             return;
         }
         self.size = (cols, rows);
+        let nudge = std::mem::take(&mut self.redraw_on_resize);
         if let Some(session) = &mut self.session {
-            let _ = session.master.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 });
+            // A row shorter and back: a size change (SIGWINCH) even when the server's PTY
+            // already had this size, so the program redraws.
+            if nudge && rows > 1 {
+                session.channel.resize(cols, rows - 1);
+            }
+            session.channel.resize(cols, rows);
             let _ = session.terminal.resize(cols, rows, cell_width.round() as u32, self.line_height as u32);
         }
     }
@@ -409,7 +558,7 @@ impl TerminalView {
             };
             let bytes = key.repeat(count);
             if let Some(session) = &mut self.session {
-                let _ = session.writer.write_all(&bytes);
+                session.channel.write(&bytes);
             }
         } else if let Some(session) = &mut self.session {
             // Wheel down (negative delta) moves toward the live screen.
@@ -439,7 +588,7 @@ impl TerminalView {
         if let Some(session) = &mut self.session
             && !bytes.is_empty()
         {
-            let _ = session.writer.write_all(&bytes);
+            session.channel.write(&bytes);
         }
     }
 
@@ -575,68 +724,79 @@ impl TerminalView {
     }
 }
 
-/// Opens a PTY and starts a login shell in `root`. Returns the session and a stream of output
-/// chunks; an empty chunk means the shell exited.
-/// With `agent`, the shell runs it first (with the user's interactive setup, so aliases work) and
-/// then stays open as a normal shell when it exits.
+/// Starts a login shell through the backend and a libghostty terminal for its screen. Returns the
+/// session and a stream of output chunks; an empty chunk means the shell exited.
+/// With `agent`, the shell runs it first, then stays open as a normal shell (spec 12.3).
 fn spawn(
-    root: &PathBuf,
+    backend: &Backend,
+    cwd: Option<PathBuf>,
     (cols, rows): (u16, u16),
     agent: Option<&str>,
-) -> Result<(Session, futures::channel::mpsc::UnboundedReceiver<Vec<u8>>), String> {
+) -> Result<(Session, futures::channel::mpsc::UnboundedReceiver<TerminalOutput>), String> {
+    let (cols, rows) = if cols == 0 || rows == 0 { (80, 24) } else { (cols, rows) };
     let terminal = Terminal::new(TerminalOptions { cols, rows, ..Default::default() })
         .map_err(|e| format!("couldn't create the terminal: {e:?}"))?;
-    let pair = native_pty_system()
-        .openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
-        .map_err(|e| format!("couldn't open a pty: {e}"))?;
-
-    let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/zsh".into());
-    let mut command = CommandBuilder::new(&shell);
-    command.arg("-l");
-    if let Some(agent) = agent {
-        let quoted_shell = shlex::try_quote(&shell).map(|q| q.into_owned()).unwrap_or_else(|_| shell.clone());
-        let script = format!("{agent}; exec {quoted_shell} -l");
-        command.args(["-i", "-c", &script]);
-    }
-    command.cwd(root);
     // Ghostty's own terminfo describes exactly what libghostty supports.
-    match ghostty_vt::terminfo::dir() {
-        Ok(dir) => {
-            command.env("TERM", "xterm-ghostty");
-            command.env("TERMINFO", dir);
-        }
-        Err(_) => command.env("TERM", "xterm-256color"),
+    let mut env = match ghostty_vt::terminfo::dir() {
+        Ok(dir) => vec![("TERM".to_string(), "xterm-ghostty".to_string()), ("TERMINFO".to_string(), dir.to_string_lossy().into_owned())],
+        Err(_) => vec![("TERM".to_string(), "xterm-256color".to_string())],
+    };
+    env.push(("COLORTERM".into(), "truecolor".into()));
+    env.push(("TERM_PROGRAM".into(), "scry".into()));
+    let (channel, output) = backend.spawn_terminal(cwd, (cols, rows), agent, env)?;
+    Ok((Session { terminal, channel, exited: false }, output))
+}
+
+/// A shell's working-directory report (spec 12.6): OSC 7's `file://host/path` (percent-encoded),
+/// or a bare absolute path (OSC 1337 `CurrentDir`). A URI naming a host other than this one (or
+/// `localhost`) is ignored: the shell is on another machine, e.g. inside `ssh`.
+pub fn parse_pwd(raw: &str, local_host: Option<&str>) -> Option<PathBuf> {
+    let raw = raw.trim();
+    let Some(rest) = raw.strip_prefix("file://") else {
+        return raw.starts_with('/').then(|| PathBuf::from(raw));
+    };
+    let slash = rest.find('/')?;
+    let (host, path) = rest.split_at(slash);
+    let same_host = |name: &str| host.eq_ignore_ascii_case(name) || host.split('.').next().is_some_and(|h| h.eq_ignore_ascii_case(name.split('.').next().unwrap_or(name)));
+    if !(host.is_empty() || host.eq_ignore_ascii_case("localhost") || local_host.is_some_and(same_host)) {
+        return None;
     }
-    command.env("COLORTERM", "truecolor");
-    command.env("TERM_PROGRAM", "scry");
+    let mut bytes = Vec::with_capacity(path.len());
+    let mut iter = path.bytes();
+    while let Some(b) = iter.next() {
+        if b == b'%' {
+            let hex = [iter.next()?, iter.next()?];
+            bytes.push(u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?);
+        } else {
+            bytes.push(b);
+        }
+    }
+    use std::os::unix::ffi::OsStringExt as _;
+    Some(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
+}
 
-    let child = pair.slave.spawn_command(command).map_err(|e| format!("couldn't start {shell}: {e}"))?;
-    drop(pair.slave);
-    let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
-    let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
+/// This machine's host name, for OSC 7's host check.
+fn local_host_name() -> Option<String> {
+    let mut buffer = [0u8; 256];
+    // SAFETY: gethostname writes at most `buffer.len()` bytes, NUL-terminated when it fits.
+    let ok = unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len()) } == 0;
+    let end = buffer.iter().position(|&b| b == 0)?;
+    ok.then(|| String::from_utf8_lossy(&buffer[..end]).into_owned())
+}
 
-    let (tx, rx) = futures::channel::mpsc::unbounded();
-    std::thread::Builder::new()
-        .name("scry-pty-reader".into())
-        .spawn(move || {
-            let mut buf = vec![0u8; 64 * 1024];
-            loop {
-                match reader.read(&mut buf) {
-                    Ok(0) | Err(_) => {
-                        let _ = tx.unbounded_send(Vec::new());
-                        break;
-                    }
-                    Ok(n) => {
-                        if tx.unbounded_send(buf[..n].to_vec()).is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-        })
-        .map_err(|e| e.to_string())?;
-
-    Ok((Session { terminal, writer, master: pair.master, child, exited: false }, rx))
+/// Attaches to a server's terminal with a fresh libghostty terminal, which the snapshot at the
+/// start of its output fills in.
+fn attach(
+    backend: &Backend,
+    (cols, rows): (u16, u16),
+    id: u64,
+) -> Result<(Session, futures::channel::mpsc::UnboundedReceiver<TerminalOutput>), String> {
+    // Not measured yet: a default grid until the first frame resizes it.
+    let (cols, rows) = if cols == 0 || rows == 0 { (80, 24) } else { (cols, rows) };
+    let terminal = Terminal::new(TerminalOptions { cols, rows, ..Default::default() })
+        .map_err(|e| format!("couldn't create the terminal: {e:?}"))?;
+    let (channel, output) = backend.attach_terminal(id)?;
+    Ok((Session { terminal, channel, exited: false }, output))
 }
 
 /// GPUI key name → libghostty key code (physical key, US layout names).
@@ -687,62 +847,8 @@ fn title_of(process: Option<&str>, title: Option<&str>, default: &str) -> String
 
 /// The login shell's name (`zsh`), from `$SHELL`.
 fn shell_name() -> String {
-    let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/zsh".into());
+    let shell = scry_core::pty::login_shell();
     shell.rsplit('/').next().unwrap_or(&shell).to_string()
-}
-
-/// The process to name a tab after: the foreground process group's leader, except when that's
-/// our own shell running a startup command (`zsh -i -c 'claude; exec zsh -l'` has no job control,
-/// so the command stays in the shell's group): then the shell's newest child in that group.
-fn foreground_process(leader: libc::pid_t, shell: libc::pid_t) -> Option<libc::pid_t> {
-    if leader != shell {
-        return Some(leader);
-    }
-    // SAFETY: getpgid only reads the process table.
-    let in_group = |pid: libc::pid_t| unsafe { libc::getpgid(pid) } == leader;
-    Some(child_pids(shell).into_iter().filter(|&pid| in_group(pid)).max().unwrap_or(shell))
-}
-
-/// A process's direct children.
-fn child_pids(pid: libc::pid_t) -> Vec<libc::pid_t> {
-    #[cfg(target_os = "macos")]
-    {
-        let mut buffer = [0 as libc::pid_t; 64];
-        let size = std::mem::size_of_val(&buffer) as libc::c_int;
-        // SAFETY: the call fills at most `size` bytes of the zeroed buffer.
-        let result = unsafe { libc::proc_listchildpids(pid, buffer.as_mut_ptr().cast(), size) };
-        if result <= 0 {
-            return Vec::new();
-        }
-        buffer.into_iter().filter(|&p| p > 0).collect()
-    }
-    #[cfg(target_os = "linux")]
-    {
-        std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
-            .map(|s| s.split_whitespace().filter_map(|p| p.parse().ok()).collect())
-            .unwrap_or_default()
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        let _ = pid;
-        Vec::new()
-    }
-}
-
-/// A process's name (its executable's, as `ps -o comm` shows it), without a login shell's `-`.
-fn process_name(pid: libc::pid_t) -> Option<String> {
-    #[cfg(target_os = "macos")]
-    let name = {
-        let mut buffer = [0u8; 256];
-        // SAFETY: proc_name writes at most `buffer.len()` bytes and returns how many it wrote.
-        let written = unsafe { libc::proc_name(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
-        (written > 0).then(|| String::from_utf8_lossy(&buffer[..written as usize]).into_owned())
-    };
-    #[cfg(target_os = "linux")]
-    let name = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok();
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    let name: Option<String> = { let _ = pid; None };
-    name.map(|n| n.trim().trim_start_matches('-').to_string()).filter(|n| !n.is_empty())
 }
 
 fn hsla(c: RgbColor) -> Hsla {
@@ -762,14 +868,23 @@ impl Render for TerminalView {
         let fonts = Fonts::get(cx).clone();
         if self.metrics_for.as_ref() != Some(&fonts) {
             let font_id = window.text_system().resolve_font(&font(fonts.code.clone()));
+            // Whole pixels, rounded as Ghostty does (9.03 → 9), so every cell starts on a pixel
+            // (spec 12.4).
             self.cell_width = Some(
                 window
                     .text_system()
                     .advance(font_id, px(fonts.terminal_size), 'm')
                     .map(|size| f32::from(size.width))
-                    .unwrap_or(fonts.terminal_size * 0.6),
+                    .map(f32::round)
+                    .unwrap_or((fonts.terminal_size * 0.6).round())
+                    .max(1.0),
             );
-            self.line_height = fonts.terminal_line_height();
+            // The row height from the font's own metrics, like Ghostty: ascent + descent, times the
+            // line spacing (Ghostty's `adjust-cell-height`), rounded (SF Mono 15: 18 px rows).
+            let size = px(fonts.terminal_size);
+            let ascent = f32::from(window.text_system().ascent(font_id, size));
+            let descent = f32::from(window.text_system().descent(font_id, size)).abs();
+            self.line_height = ((ascent + descent) * fonts.terminal_spacing).round().max(1.0);
             if self.metrics_for.is_some() {
                 self.size = (0, 0); // re-fit the PTY to the new cell size
             }
@@ -795,7 +910,7 @@ impl Render for TerminalView {
             .overflow_hidden()
             .p(px(PADDING))
             .bg(theme.editor)
-            .font_family(fonts.code.clone())
+            .font(fonts.terminal_font())
             .text_size(px(fonts.terminal_size))
             .line_height(px(line_height))
             .cursor_text();
@@ -829,14 +944,26 @@ impl Render for TerminalView {
         .right(px(PADDING))
         .bottom(px(PADDING));
 
-        let lines = self.screen_lines(&theme, focused);
-        root.child(sizer).children(lines)
+        // The screen, painted on the pixel grid (spec 12.4).
+        let rows = self.screen_rows(&theme, focused);
+        let (code_font, font_size) = (fonts.terminal_font(), px(fonts.terminal_size));
+        let symbol_font = fonts.symbol_fallbacks.first().map(|name| font(name.clone()));
+        let grid = canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| paint_grid(&rows, bounds.origin, cell_width, line_height, &code_font, symbol_font.as_ref(), font_size, window),
+        )
+        .absolute()
+        .top(px(PADDING))
+        .left(px(PADDING))
+        .right(px(PADDING))
+        .bottom(px(PADDING));
+        root.child(sizer).child(grid)
     }
 }
 
 impl TerminalView {
-    /// The visible screen as one styled text line per row.
-    fn screen_lines(&mut self, theme: &Theme, focused: bool) -> Vec<gpui::AnyElement> {
+    /// The visible screen, row by row: text, styles and where each cell starts.
+    fn screen_rows(&mut self, theme: &Theme, focused: bool) -> Vec<GridRow> {
         let Some(session) = &self.session else { return Vec::new() };
         let Ok(snapshot) = self.render_state.update(&session.terminal) else { return Vec::new() };
         let colors = snapshot.colors().ok();
@@ -924,20 +1051,323 @@ impl TerminalView {
             }
 
             let runs: Vec<_> = gpui::combine_highlights(std::iter::empty(), runs).collect();
-            lines.push(
-                div()
-                    .h(px(self.line_height))
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .text_color(default_fg)
-                    .child(StyledText::new(SharedString::from(text)).with_highlights(runs))
-                    .into_any_element(),
-            );
+            lines.push(GridRow { text: SharedString::from(text), runs, cells: cell_starts, default_fg });
             y += 1;
         }
         let _ = snapshot.clean();
         lines
     }
+}
+
+/// One screen row to paint: its text, merged styles by byte range, and the byte where each cell
+/// starts (one more at the end).
+struct GridRow {
+    text: SharedString,
+    runs: Vec<(std::ops::Range<usize>, HighlightStyle)>,
+    cells: Vec<usize>,
+    default_fg: Hsla,
+}
+
+impl GridRow {
+    /// The cell holding byte `index`.
+    fn column(&self, index: usize) -> usize {
+        self.cells.partition_point(|&start| start <= index).saturating_sub(1)
+    }
+
+    /// The style at byte `index`.
+    fn style_at(&self, index: usize) -> Option<&HighlightStyle> {
+        self.runs.iter().find(|(range, _)| range.contains(&index)).map(|(_, style)| style)
+    }
+}
+
+/// Paints the screen on the pixel grid (spec 12.4): each row's backgrounds, then each glyph at
+/// its cell's whole-pixel x on a whole-pixel baseline, then underlines and strikethroughs. The
+/// row is shaped once for its glyphs (and fallback fonts); only their positions are replaced.
+#[allow(clippy::too_many_arguments)]
+fn paint_grid(
+    rows: &[GridRow],
+    origin: gpui::Point<Pixels>,
+    cell_width: f32,
+    line_height: f32,
+    base: &gpui::Font,
+    symbol: Option<&gpui::Font>,
+    font_size: Pixels,
+    window: &mut Window,
+) {
+    let origin = gpui::point(px(f32::from(origin.x).round()), px(f32::from(origin.y).round()));
+    let base_id = window.text_system().resolve_font(base);
+    // The cell and the font's face box in it, as Ghostty works them out; text sits on its
+    // baseline, and icons are sized and placed against the face box (spec 12.4).
+    let metrics = {
+        let text = window.text_system();
+        let face_width = text.advance(base_id, font_size, 'm').map(|s| f32::from(s.width)).unwrap_or(cell_width);
+        let ascent = f32::from(text.ascent(base_id, font_size));
+        let descent = f32::from(text.descent(base_id, font_size)).abs();
+        let cap_height = f32::from(text.cap_height(base_id, font_size));
+        crate::nerd_font::Metrics::new(face_width as f64, ascent as f64, descent as f64, cap_height as f64, cell_width as f64, line_height as f64)
+    };
+    let baseline = line_height - metrics.cell_baseline as f32;
+    let x_of = |column: usize| origin.x + px(column as f32 * cell_width);
+    for (row_index, row) in rows.iter().enumerate() {
+        let top = origin.y + px(row_index as f32 * line_height);
+        // Backgrounds, by cell.
+        for (range, style) in &row.runs {
+            if let Some(background) = style.background_color {
+                let (from, to) = (row.column(range.start), row.column(range.end.saturating_sub(1)) + 1);
+                let bounds = gpui::Bounds::new(gpui::point(x_of(from), top), gpui::size(px((to - from) as f32 * cell_width), px(line_height)));
+                window.paint_quad(gpui::fill(bounds, background));
+            }
+        }
+        if row.text.trim().is_empty() {
+            continue;
+        }
+        // Box drawing and block elements: drawn to fill their cells, not from the font.
+        let mut drawn = std::collections::HashSet::new();
+        for column in 0..row.cells.len().saturating_sub(1) {
+            let start = row.cells[column];
+            let Some(ch) = row.text.get(start..).and_then(|s| s.chars().next()) else { continue };
+            let cell = gpui::Bounds::new(gpui::point(x_of(column), top), gpui::size(px(cell_width), px(line_height)));
+            let color = row.style_at(start).and_then(|s| s.color).unwrap_or(row.default_fg);
+            if paint_cell_graphic(ch, cell, color, window) {
+                drawn.insert(start);
+            }
+        }
+        // Glyphs: shaped with each run's font, painted at their cells.
+        let mut text_runs = Vec::new();
+        let mut at = 0;
+        // Each style run, split so icon characters (the Private Use Areas, where Nerd Fonts keep
+        // their icons) go straight to the symbol font, like Ghostty's `font-codepoint-map`,
+        // rather than to whatever fallback macOS picks.
+        let mut cursor = 0;
+        let mut push = |len: usize, style: Option<&HighlightStyle>| {
+            let mut font = base.clone();
+            if let Some(weight) = style.and_then(|s| s.font_weight) {
+                font.weight = weight;
+            }
+            if let Some(font_style) = style.and_then(|s| s.font_style) {
+                font.style = font_style;
+            }
+            let text = &row.text[cursor..cursor + len];
+            cursor += len;
+            let mut piece: Option<(bool, usize)> = None;
+            let flush = |icon: bool, len: usize, runs: &mut Vec<gpui::TextRun>| {
+                let font = match (icon, symbol) {
+                    (true, Some(symbol)) => symbol.clone(),
+                    _ => font.clone(),
+                };
+                runs.push(gpui::TextRun { len, font, color: row.default_fg, background_color: None, underline: None, strikethrough: None });
+            };
+            for ch in text.chars() {
+                let icon = is_icon(ch);
+                match &mut piece {
+                    Some((kind, len)) if *kind == icon => *len += ch.len_utf8(),
+                    _ => {
+                        if let Some((kind, len)) = piece.take() {
+                            flush(kind, len, &mut text_runs);
+                        }
+                        piece = Some((icon, ch.len_utf8()));
+                    }
+                }
+            }
+            if let Some((kind, len)) = piece {
+                flush(kind, len, &mut text_runs);
+            }
+        };
+        for (range, style) in &row.runs {
+            if range.start > at {
+                push(range.start - at, None);
+            }
+            push(range.end - range.start, Some(style));
+            at = range.end;
+        }
+        if at < row.text.len() {
+            push(row.text.len() - at, None);
+        }
+        let shaped = window.text_system().shape_line(row.text.clone(), font_size, &text_runs, None);
+        let y = top + px(baseline);
+        for run in &shaped.runs {
+            let mut cell_start: Option<(usize, Pixels)> = None;
+            for glyph in &run.glyphs {
+                if drawn.contains(&glyph.index) {
+                    continue;
+                }
+                let column = row.column(glyph.index);
+                // A combining mark keeps its offset from its cell's first glyph.
+                let offset = match cell_start {
+                    Some((col, x)) if col == column => glyph.position.x - x,
+                    _ => {
+                        cell_start = Some((column, glyph.position.x));
+                        px(0.)
+                    }
+                };
+                let point = gpui::point(x_of(column) + offset, y);
+                let color = row.style_at(glyph.index).and_then(|s| s.color).unwrap_or(row.default_fg);
+                // A Nerd Font icon: scaled and placed by its rule.
+                let icon = row.text.get(glyph.index..).and_then(|t| t.chars().next()).filter(|&c| is_icon(c));
+                if let Some(ch) = icon
+                    && let Some(rule) = crate::nerd_font::constraint_for(ch as u32)
+                    && let Ok(bounds) = window.text_system().typographic_bounds(run.font_id, font_size, ch)
+                {
+                    // Two cells when the next one is blank.
+                    let next = row.cells.get(column + 1).and_then(|&start| row.text.get(start..)).and_then(|t| t.chars().next());
+                    let room = if column + 2 < row.cells.len() && next.is_none_or(|c| c == ' ') { 2 } else { 1 };
+                    let (min_x, min_y) = (f32::from(bounds.origin.x) as f64, f32::from(bounds.origin.y) as f64);
+                    let (width, height) = (f32::from(bounds.size.width) as f64, f32::from(bounds.size.height) as f64);
+                    if width > 0.0 && height > 0.0 {
+                        let placed = rule.constrain(
+                            crate::nerd_font::GlyphSize { width, height, x: min_x, y: metrics.cell_baseline + min_y },
+                            metrics,
+                            room,
+                        );
+                        let scale = placed.height / height;
+                        // A stretched glyph keeps its aspect ratio here: centred in its width.
+                        let x = placed.x - min_x * scale + (placed.width - width * scale) / 2.0;
+                        let baseline_up = placed.y - min_y * scale;
+                        let at = gpui::point(x_of(column) + px(x as f32), top + px(line_height - baseline_up as f32));
+                        let _ = window.paint_glyph(at, run.font_id, glyph.id, font_size * scale as f32, color);
+                        continue;
+                    }
+                }
+                let _ = if glyph.is_emoji {
+                    window.paint_emoji(point, run.font_id, glyph.id, font_size)
+                } else {
+                    window.paint_glyph(point, run.font_id, glyph.id, font_size, color)
+                };
+            }
+        }
+        // Underlines and strikethroughs, by cell.
+        for (range, style) in &row.runs {
+            let (from, to) = (row.column(range.start), row.column(range.end.saturating_sub(1)) + 1);
+            let width = px((to - from) as f32 * cell_width);
+            if let Some(underline) = &style.underline {
+                window.paint_underline(gpui::point(x_of(from), y + px(2.)), width, underline);
+            }
+            if let Some(strikethrough) = &style.strikethrough {
+                window.paint_strikethrough(gpui::point(x_of(from), top + px((line_height / 2.).round())), width, strikethrough);
+            }
+        }
+    }
+}
+
+/// Where Nerd Fonts keep their icons: the Private Use Areas.
+fn is_icon(ch: char) -> bool {
+    matches!(ch as u32, 0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD)
+}
+
+/// A box-drawing character's arms: weight up, right, down, left (0 none, 1 light, 2 heavy,
+/// 3 double). Dashed and rounded forms count as their solid, square ones.
+fn box_arms(ch: char) -> Option<[u8; 4]> {
+    const L: u8 = 1;
+    const H: u8 = 2;
+    const D: u8 = 3;
+    Some(match ch {
+        '─' | '┄' | '┈' | '╌' => [0, L, 0, L],
+        '━' | '┅' | '┉' | '╍' => [0, H, 0, H],
+        '│' | '┆' | '┊' | '╎' => [L, 0, L, 0],
+        '┃' | '┇' | '┋' | '╏' => [H, 0, H, 0],
+        '┌' | '╭' => [0, L, L, 0],
+        '┐' | '╮' => [0, 0, L, L],
+        '└' | '╰' => [L, L, 0, 0],
+        '┘' | '╯' => [L, 0, 0, L],
+        '┏' => [0, H, H, 0],
+        '┓' => [0, 0, H, H],
+        '┗' => [H, H, 0, 0],
+        '┛' => [H, 0, 0, H],
+        '├' => [L, L, L, 0],
+        '┤' => [L, 0, L, L],
+        '┬' => [0, L, L, L],
+        '┴' => [L, L, 0, L],
+        '┼' => [L, L, L, L],
+        '┣' => [H, H, H, 0],
+        '┫' => [H, 0, H, H],
+        '┳' => [0, H, H, H],
+        '┻' => [H, H, 0, H],
+        '╋' => [H, H, H, H],
+        '╴' => [0, 0, 0, L],
+        '╵' => [L, 0, 0, 0],
+        '╶' => [0, L, 0, 0],
+        '╷' => [0, 0, L, 0],
+        '═' => [0, D, 0, D],
+        '║' => [D, 0, D, 0],
+        '╔' => [0, D, D, 0],
+        '╗' => [0, 0, D, D],
+        '╚' => [D, D, 0, 0],
+        '╝' => [D, 0, 0, D],
+        '╠' => [D, D, D, 0],
+        '╣' => [D, 0, D, D],
+        '╦' => [0, D, D, D],
+        '╩' => [D, D, 0, D],
+        '╬' => [D, D, D, D],
+        _ => return None,
+    })
+}
+
+/// A block element's filled part of the cell, as fractions (x, y, width, height), and its
+/// opacity (shades).
+fn block_rect(ch: char) -> Option<(f32, f32, f32, f32, f32)> {
+    let eighth = |n: f32| n / 8.0;
+    Some(match ch {
+        '█' => (0., 0., 1., 1., 1.),
+        '▀' => (0., 0., 1., 0.5, 1.),
+        '▄' => (0., 0.5, 1., 0.5, 1.),
+        '▌' => (0., 0., 0.5, 1., 1.),
+        '▐' => (0.5, 0., 0.5, 1., 1.),
+        '▁' | '▂' | '▃' | '▅' | '▆' | '▇' => {
+            let n = match ch { '▁' => 1., '▂' => 2., '▃' => 3., '▅' => 5., '▆' => 6., _ => 7. };
+            (0., 1. - eighth(n), 1., eighth(n), 1.)
+        }
+        '▔' => (0., 0., 1., eighth(1.), 1.),
+        '▏' => (0., 0., eighth(1.), 1., 1.),
+        '▕' => (1. - eighth(1.), 0., eighth(1.), 1., 1.),
+        '░' => (0., 0., 1., 1., 0.25),
+        '▒' => (0., 0., 1., 1., 0.5),
+        '▓' => (0., 0., 1., 1., 0.75),
+        _ => return None,
+    })
+}
+
+/// Draws a box-drawing character or block element to fill its cell exactly (spec 12.4), so lines
+/// join across cells and rows. `false` for any other character.
+fn paint_cell_graphic(ch: char, cell: gpui::Bounds<Pixels>, color: Hsla, window: &mut Window) -> bool {
+    let (x, y) = (f32::from(cell.origin.x), f32::from(cell.origin.y));
+    let (w, h) = (f32::from(cell.size.width), f32::from(cell.size.height));
+    let rect = |x0: f32, y0: f32, x1: f32, y1: f32| gpui::Bounds::new(gpui::point(px(x0), px(y0)), gpui::size(px(x1 - x0), px(y1 - y0)));
+    if let Some((fx, fy, fw, fh, alpha)) = block_rect(ch) {
+        let (x0, y0) = ((x + fx * w).round(), (y + fy * h).round());
+        let (x1, y1) = ((x + (fx + fw) * w).round(), (y + (fy + fh) * h).round());
+        window.paint_quad(gpui::fill(rect(x0, y0, x1, y1), color.opacity(alpha)));
+        return true;
+    }
+    let Some([up, right, down, left]) = box_arms(ch) else { return false };
+    // Line widths in whole pixels: light about an eighth of the cell width, heavy twice that.
+    let light = (w / 9.0).round().max(1.0);
+    let stroke = |weight: u8| if weight == 2 { light * 2. } else { light };
+    let (cx, cy) = ((x + w / 2.).floor(), (y + h / 2.).floor());
+    // One stroke (or two, for double) from the centre to an edge; `offsets` place double strokes.
+    let mut arm = |weight: u8, vertical: bool, towards_start: bool| {
+        if weight == 0 {
+            return;
+        }
+        let t = stroke(weight);
+        let offsets: &[f32] = if weight == 3 { &[-light, light] } else { &[0.] };
+        // Reach past the centre by the cross stroke's half width, so corners close.
+        let reach = light.max(stroke(up.max(down).max(left).max(right).min(2))) / 2. + if weight == 3 { light } else { 0. };
+        for offset in offsets {
+            let bounds = if vertical {
+                let x0 = cx - (t / 2.).floor() + offset;
+                if towards_start { rect(x0, y, x0 + t, cy + reach.ceil()) } else { rect(x0, cy - reach.floor(), x0 + t, y + h) }
+            } else {
+                let y0 = cy - (t / 2.).floor() + offset;
+                if towards_start { rect(x, y0, cx + reach.ceil(), y0 + t) } else { rect(cx - reach.floor(), y0, x + w, y0 + t) }
+            };
+            window.paint_quad(gpui::fill(bounds, color));
+        }
+    };
+    arm(up, true, true);
+    arm(down, true, false);
+    arm(left, false, true);
+    arm(right, false, false);
+    true
 }
 
 #[cfg(test)]
@@ -967,6 +1397,29 @@ impl TerminalView {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn box_drawing_and_blocks_are_drawn_not_typeset() {
+        assert_eq!(box_arms('─'), Some([0, 1, 0, 1]));
+        assert_eq!(box_arms('╭'), box_arms('┌'), "rounded corners drawn square");
+        assert_eq!(box_arms('╋'), Some([2, 2, 2, 2]));
+        assert_eq!(box_arms('║'), Some([3, 0, 3, 0]));
+        assert_eq!(box_arms('a'), None);
+        assert_eq!(block_rect('▄'), Some((0., 0.5, 1., 0.5, 1.)));
+        assert_eq!(block_rect('▒').map(|b| b.4), Some(0.5));
+        assert_eq!(block_rect('x'), None);
+    }
+
+    #[test]
+    fn parses_working_directory_reports() {
+        assert_eq!(parse_pwd("file:///Users/me/code", None), Some(PathBuf::from("/Users/me/code")));
+        assert_eq!(parse_pwd("file://mac.local/Users/me/my%20code", Some("mac.local")), Some(PathBuf::from("/Users/me/my code")));
+        assert_eq!(parse_pwd("file://mac/Users/me", Some("mac.local")), Some(PathBuf::from("/Users/me")));
+        assert_eq!(parse_pwd("file://localhost/tmp", Some("mac")), Some(PathBuf::from("/tmp")));
+        assert_eq!(parse_pwd("file://server/home/me", Some("mac")), None);
+        assert_eq!(parse_pwd("/opt/x", None), Some(PathBuf::from("/opt/x")));
+        assert_eq!(parse_pwd("file:///bad%2", None), None);
+    }
     use super::*;
     use gpui::{TestAppContext, VisualTestContext};
 
@@ -1000,7 +1453,7 @@ mod tests {
             cx.set_global(crate::settings::Settings::defaults());
         });
         let root = std::env::temp_dir();
-        let window = cx.add_window(|_, cx| TerminalView::new(root, Some("sleep 2".into()), cx));
+        let window = cx.add_window(|_, cx| TerminalView::new(crate::backend::test_backend(root, cx), Some("sleep 2".into()), None, cx));
         let view = window.root(cx).unwrap();
         let mut cx = VisualTestContext::from_window(window.into(), cx);
         let mut titles = Vec::new();
@@ -1030,7 +1483,7 @@ mod tests {
             cx.set_global(crate::settings::Settings::defaults());
         });
         let root = std::env::temp_dir();
-        let window = cx.add_window(|_, cx| TerminalView::new(root, Some("echo agent_started_$((40+2))".into()), cx));
+        let window = cx.add_window(|_, cx| TerminalView::new(crate::backend::test_backend(root, cx), Some("echo agent_started_$((40+2))".into()), None, cx));
         let view = window.root(cx).unwrap();
         let mut cx = VisualTestContext::from_window(window.into(), cx);
 
@@ -1041,6 +1494,81 @@ mod tests {
         view.update_in(&mut cx, |v, window, cx| v.focus(window, cx));
         cx.simulate_keystrokes("e c h o space t y p e d _ o k enter");
         wait_for(&view, &mut cx, "typed_ok\n");
+    }
+
+    #[gpui::test]
+    fn a_server_terminal_survives_the_window_and_comes_back(cx: &mut TestAppContext) {
+        setup(cx);
+        let root = std::env::temp_dir();
+        let server = scry_server::Server::new(None);
+        let backend = cx.update(|cx| crate::backend::test_remote_backend(crate::backend::test_link(&server), root.clone(), cx));
+        let window = cx.add_window(|_, cx| TerminalView::new(backend, Some("echo before_$((40+2))".into()), None, cx));
+        let view = window.root(cx).unwrap();
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        wait_for(&view, &mut vcx, "before_42");
+        view.update_in(&mut vcx, |v, window, cx| v.focus(window, cx));
+        vcx.simulate_keystrokes("e c h o space t y p e d _ o k enter");
+        wait_for(&view, &mut vcx, "typed_ok\n");
+
+        // Detach: the window goes, and with it this client's connection.
+        drop(view);
+        vcx.update(|window, _| window.remove_window());
+        drop(vcx);
+        cx.run_until_parked();
+
+        // A new client finds the terminal still running and gets its screen back.
+        let backend = cx.update(|cx| crate::backend::test_remote_backend(crate::backend::test_link(&server), root, cx));
+        let running = backend.take_running_terminals();
+        assert_eq!(running.len(), 1);
+        let window = cx.add_window(|_, cx| TerminalView::attach(backend, running[0], None, cx));
+        let view = window.root(cx).unwrap();
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let screen = wait_for(&view, &mut vcx, "typed_ok");
+        assert!(screen.contains("before_42"), "{screen}");
+
+        // Live output continues after the snapshot, and closing the tab ends the shell.
+        view.update_in(&mut vcx, |v, window, cx| v.focus(window, cx));
+        vcx.simulate_keystrokes("e c h o space a f t e r _ o k enter");
+        wait_for(&view, &mut vcx, "after_ok\n");
+        view.update(&mut vcx, |v, _| v.kill());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !crate::backend::test_connection(&server).welcome.terminals.is_empty() {
+            assert!(std::time::Instant::now() < deadline, "the killed terminal is still listed");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
+    /// The connection drops under a running terminal (6A.3): it says so, keeps its screen, and
+    /// re-attaches when the link is back, with the server's snapshot and live input again.
+    #[gpui::test]
+    fn a_terminal_reattaches_after_the_connection_drops(cx: &mut TestAppContext) {
+        setup(cx);
+        let server = scry_server::Server::new(None);
+        let link = crate::backend::test_link(&server);
+        let backend = cx.update(|cx| crate::backend::test_remote_backend(link.clone(), std::env::temp_dir(), cx));
+        let window = cx.add_window(|_, cx| TerminalView::new(backend, Some("echo before_$((40+2))".into()), None, cx));
+        let view = window.root(cx).unwrap();
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        wait_for(&view, &mut vcx, "before_42");
+
+        link.connection().close();
+        wait_for(&view, &mut vcx, "Connection lost");
+        // Re-attached: a fresh screen from the snapshot (the notice was only on the old one).
+        for _ in 0..200 {
+            vcx.run_until_parked();
+            let screen = view.update(&mut vcx, |v, _| v.screen_text());
+            if link.generation() == 2 && screen.contains("before_42") && !screen.contains("Connection lost") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        let screen = view.update(&mut vcx, |v, _| v.screen_text());
+        assert!(screen.contains("before_42") && !screen.contains("Connection lost"), "{screen}");
+
+        view.update_in(&mut vcx, |v, window, cx| v.focus(window, cx));
+        vcx.simulate_keystrokes("e c h o space a f t e r _ o k enter");
+        wait_for(&view, &mut vcx, "after_ok\n");
+        view.update(&mut vcx, |v, _| v.kill());
     }
 
     fn setup(cx: &mut TestAppContext) {
@@ -1055,7 +1583,7 @@ mod tests {
     fn quiet_terminal(cx: &mut TestAppContext) -> (gpui::Entity<TerminalView>, VisualTestContext) {
         setup(cx);
         let root = std::env::temp_dir();
-        let window = cx.add_window(|_, cx| TerminalView::new(root, Some("sleep 30".into()), cx));
+        let window = cx.add_window(|_, cx| TerminalView::new(crate::backend::test_backend(root, cx), Some("sleep 30".into()), None, cx));
         let view = window.root(cx).unwrap();
         let vcx = VisualTestContext::from_window(window.into(), cx);
         (view, vcx)

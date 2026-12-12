@@ -9,7 +9,7 @@ use crate::git::{self, GitError};
 use crate::repository::Repository;
 
 /// One path in the work tree, relative to the root, `/`-separated (no trailing slash).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FileEntry {
     pub path: String,
     /// Matched by `.gitignore` (or inside an ignored folder).
@@ -26,9 +26,16 @@ fn split_z(output: &str) -> impl Iterator<Item = &str> {
 impl Repository {
     /// Every file in the work tree. Tracked files deleted from disk are left out (they're not
     /// there to open); ignored folders come back as a single `is_dir` entry each.
+    ///
+    /// The root may be a folder inside the work tree (paths are then relative to it), or a folder
+    /// outside git: its own entries then come back from disk, folders as `is_dir` (spec 7.1).
     pub fn files(&self) -> Result<Vec<FileEntry>, GitError> {
         let root = self.root();
-        let listed = git::run(&["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--deduplicate"], root)?;
+        let listed = match git::run(&["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--deduplicate"], root) {
+            Ok(listed) => listed,
+            Err(e) if e.0.to_lowercase().contains("not a git repository") => return Ok(self.list_dir("", false)),
+            Err(e) => return Err(e),
+        };
         let ignored = git::run(&["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"], root)?;
 
         let mut entries = Vec::new();
@@ -69,6 +76,36 @@ impl Repository {
     }
 }
 
+/// Files under `root` for Quick Open outside git (spec 9.4): relative paths, dot-folders and
+/// dot-files skipped, at most `cap`, breadth first so the nearest files come first.
+pub fn walk(root: &std::path::Path, cap: usize) -> Vec<String> {
+    let mut files = Vec::new();
+    let mut queue = std::collections::VecDeque::from([String::new()]);
+    while let Some(dir) = queue.pop_front() {
+        let Ok(read) = std::fs::read_dir(root.join(&dir)) else { continue };
+        let mut entries: Vec<_> = read.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            let path = join(&dir, &name);
+            match entry.file_type() {
+                Ok(t) if t.is_dir() => queue.push_back(path),
+                Ok(_) => {
+                    files.push(path);
+                    if files.len() >= cap {
+                        return files;
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    files
+}
+
 fn join(dir: &str, name: &str) -> String {
     if dir.is_empty() { name.to_string() } else { format!("{dir}/{name}") }
 }
@@ -88,6 +125,32 @@ mod tests {
         let mut full = vec!["-c", "user.name=Scry", "-c", "user.email=scry@example.com"];
         full.extend_from_slice(args);
         git::run(&full, dir).unwrap();
+    }
+
+    #[test]
+    fn lists_a_subfolder_and_a_plain_folder() {
+        let temp = temp_repo();
+        let root = &temp.0;
+        std::fs::create_dir_all(root.join("src/ui")).unwrap();
+        std::fs::write(root.join("src/ui/tab.rs"), "\n").unwrap();
+        std::fs::write(root.join("top.txt"), "\n").unwrap();
+        // A folder inside the work tree: paths relative to it, nothing from outside it.
+        let paths: Vec<String> = Repository::new(root.join("src")).files().unwrap().into_iter().map(|e| e.path).collect();
+        assert_eq!(paths, ["ui/tab.rs"]);
+
+        // Outside git: the folder's own entries, folders to be read when opened.
+        let plain = std::env::temp_dir().join(format!("scry-plain-files-{}", std::process::id()));
+        std::fs::create_dir_all(plain.join("docs/deep")).unwrap();
+        std::fs::write(plain.join("a.txt"), "a").unwrap();
+        std::fs::write(plain.join("docs/deep/b.txt"), "b").unwrap();
+        std::fs::create_dir_all(plain.join(".hidden")).unwrap();
+        std::fs::write(plain.join(".hidden/c.txt"), "c").unwrap();
+        let entries = Repository::new(&plain).files().unwrap();
+        let summary: Vec<(&str, bool)> = entries.iter().map(|e| (e.path.as_str(), e.is_dir)).collect();
+        assert_eq!(summary, [(".hidden", true), ("a.txt", false), ("docs", true)]);
+        assert_eq!(walk(&plain, 10), ["a.txt", "docs/deep/b.txt"]);
+        assert_eq!(walk(&plain, 1), ["a.txt"]);
+        let _ = std::fs::remove_dir_all(&plain);
     }
 
     #[test]

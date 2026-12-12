@@ -1,25 +1,38 @@
 //! Scry: a live Git diff viewer for you and your AI agents (see specs/scry.md).
 
+mod acp_client;
 mod actions;
+mod agent_panel;
+mod backend;
 mod completion;
+mod connection;
 mod diff_view;
 mod editor_area;
+mod editor_groups;
 mod file_editor;
 mod file_icons_table;
+mod hosts;
+mod link;
 mod hover;
 mod markdown_highlight;
 mod markdown_preview;
 mod lsp;
 mod explorer;
 mod file_list;
-mod file_ops;
 mod card_tabs;
 mod graph_view;
 mod icons;
 mod project;
 mod native_menu;
 mod quick_open;
+mod server_picker;
 mod settings;
+mod motion;
+mod nerd_font;
+mod nerd_font_table;
+mod process_icons;
+mod process_icons_table;
+mod project_switcher;
 mod tab_strip;
 mod terminal;
 mod text_input;
@@ -32,7 +45,7 @@ use gpui::{
     App, Bounds, Focusable, Menu, MenuItem, SystemMenuType, TitlebarOptions, WindowBounds,
     WindowOptions, point, prelude::*, px, size,
 };
-use scry_core::{Repository, Session};
+use scry_core::Session;
 
 use crate::actions::*;
 use crate::settings::Settings;
@@ -43,11 +56,22 @@ fn main() {
     // `scry <path>...`: each path opens as a tab. `--new-instance` skips the single-instance
     // hand-off and keeps no session (a throwaway window). Debug builds are a separate instance
     // from the installed app anyway (their own socket and session file).
+    // `--server-daemon [socket]` runs the local daemon instead (client-server.md 5.1), and
+    // `--kill-server` stops it (5.2).
     let mut new_instance = false;
     let mut paths: Vec<PathBuf> = Vec::new();
-    for arg in std::env::args_os().skip(1) {
-        if arg == "--new-instance" {
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--server-daemon" {
+            let socket = args.next().map(PathBuf::from).or_else(scry_server::socket_path);
+            let Some(socket) = socket else { std::process::exit(1) };
+            std::process::exit(if scry_server::run_daemon(&socket).is_ok() { 0 } else { 1 });
+        } else if arg == "--kill-server" {
+            std::process::exit(kill_server());
+        } else if arg == "--new-instance" {
             new_instance = true;
+        } else if hosts::Location::is_remote_arg(&arg) {
+            paths.push(PathBuf::from(&arg)); // ssh://host/path (client-server.md 6.1)
         } else if let Ok(path) = PathBuf::from(&arg).canonicalize() {
             paths.push(path);
         }
@@ -65,6 +89,20 @@ fn main() {
 
     let session = if new_instance { Session::default() } else { Session::load() };
 
+    // The server that owns the projects (client-server.md 5.1). If it can't be started, the app
+    // works in-process as before, without detach.
+    let (server, server_error) = match scry_server::socket_path().map(hosts::connect_local) {
+        Some(Ok(link)) => (Some(link), None),
+        Some(Err(error)) => (None, Some(error)),
+        None => (None, None),
+    };
+    // The layout lives on the server (5.4); the first time, it comes from the old session file.
+    let layout = server.as_ref().and_then(|link| link.connection().welcome.layout.clone()).filter(|_| !new_instance);
+    let session = match layout {
+        Some(layout) => Session { window: session.window, ..Session::from_toml(&layout) },
+        None => session,
+    };
+
     // Folders dropped on the Dock icon or opened with Finder's "Open With" arrive as file URLs,
     // possibly before the window exists: queue them and open them once it does.
     let (url_tx, mut url_rx) = futures::channel::mpsc::unbounded::<Vec<PathBuf>>();
@@ -80,7 +118,15 @@ fn main() {
         // GPUI Kit's components (the code editor) need their globals before any window opens.
         gpui_kit::init(cx);
         Theme::dark_2026().install(cx);
-        cx.set_global(Settings::load(cx));
+        // Symbols Nerd Font, bundled for terminal icons (spec 4.2), before fonts are resolved.
+        if let Err(error) = cx.text_system().add_fonts(vec![std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/SymbolsNerdFont-Regular.ttf"))]) {
+            eprintln!("scry: couldn't load Symbols Nerd Font: {error}");
+        }
+        let settings = Settings::load(cx);
+        apply_font_thicken(settings.config.font_thicken);
+        motion::sync_reduce_motion(cx);
+        cx.set_global(settings);
+        cx.set_global(hosts::Hosts::new(server));
         actions::bind_keys(cx);
         text_input::bind_keys(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
@@ -97,6 +143,9 @@ fn main() {
                         traffic_light_position: Some(point(px(12.), px((TITLE_BAR_HEIGHT - 12.) / 2.))),
                     }),
                     window_min_size: Some(size(px(720.), px(420.))),
+                    // Scry moves the window from its title bar's empty space itself, so tabs
+                    // there can be dragged (spec 4.4).
+                    app_owns_titlebar_drag: true,
                     ..Default::default()
                 },
                 |window, cx| {
@@ -119,11 +168,15 @@ fn main() {
                 // Last session's tabs, then the ones asked for on the command line.
                 workspace.restore(&session, window, cx);
                 workspace.open_paths(&paths, window, cx);
+                // Nothing to restore: the folder it was started in, or home from the Dock (3.1).
                 if workspace.is_empty()
-                    && let Ok(cwd) = std::env::current_dir()
-                    && Repository::discover(&cwd).is_ok()
+                    && let Some(folder) = launch_folder()
                 {
-                    workspace.open_path(&cwd, window, cx);
+                    workspace.open_path(&folder, window, cx);
+                }
+                if let Some(error) = server_error {
+                    let detail = format!("{error}\n\nScry will run without it: closing the window stops terminals and language servers.");
+                    let _ = window.prompt(gpui::PromptLevel::Warning, "Couldn’t connect to the Scry server", Some(&detail), &["OK"], cx);
                 }
                 if let Some(error) = cx.global::<Settings>().error.clone() {
                     let detail = format!("{error}\n\nUsing the default settings.");
@@ -187,6 +240,7 @@ fn main() {
                     if error.is_none() {
                         cx.set_global(settings);
                     }
+                    motion::sync_reduce_motion(cx);
                     workspace.config_reloaded(error, window, cx);
                 });
             }
@@ -205,6 +259,28 @@ fn main() {
 }
 
 /// The saved window position, if it's still on a connected display; else centred.
+/// `scry --kill-server`: asks a running daemon to stop (client-server.md 5.2).
+fn kill_server() -> i32 {
+    let Some(socket) = scry_server::socket_path() else { return 1 };
+    match connection::Connection::connect_existing(&socket) {
+        None => {
+            eprintln!("No Scry server is running.");
+            0
+        }
+        Some(Err(error)) => {
+            eprintln!("{error}");
+            1
+        }
+        Some(Ok(connection)) => match connection.request_blocking(scry_proto::Request::Shutdown) {
+            Ok(_) => 0,
+            Err(error) => {
+                eprintln!("{error}");
+                1
+            }
+        },
+    }
+}
+
 fn restored_bounds(session: &Session, cx: &App) -> WindowBounds {
     let default = WindowBounds::Windowed(Bounds::centered(None, size(px(1280.), px(800.)), cx));
     let Some(w) = session.window.filter(|w| w.width >= 720. && w.height >= 420.) else { return default };
@@ -225,6 +301,7 @@ fn set_menus(cx: &mut App) {
             items: vec![
                 MenuItem::os_submenu("Services", SystemMenuType::Services),
                 MenuItem::separator(),
+                MenuItem::action("Quit Server", QuitServer),
                 MenuItem::action("Quit Scry", Quit),
             ],
         },
@@ -232,12 +309,13 @@ fn set_menus(cx: &mut App) {
             name: "File".into(),
             disabled: false,
             items: vec![
-                MenuItem::action("New Tab", OpenProject),
+                MenuItem::action("New Tab", NewTab),
                 MenuItem::action("Open Folder…", OpenProject),
+                MenuItem::action("Open Remote…", OpenRemote),
                 MenuItem::separator(),
                 MenuItem::action("Open File", OpenFile),
                 MenuItem::separator(),
-                MenuItem::action("Close Tab", CloseTab),
+                MenuItem::action("Close Pane", CloseTab),
             ],
         },
         Menu {
@@ -246,7 +324,10 @@ fn set_menus(cx: &mut App) {
             items: vec![
                 MenuItem::action("Toggle File List", ToggleFileList),
                 MenuItem::action("Toggle Agent Panel", ToggleAgentPanel),
+                MenuItem::action("Ask Agent", FocusAgentPrompt),
                 MenuItem::action("Focus Agent Terminal", FocusTerminal),
+                MenuItem::action("Clear Terminal", ClearTerminal),
+                MenuItem::action("Toggle Full Pane", ToggleZoomPane),
                 MenuItem::separator(),
                 MenuItem::action("Side by Side", ShowSideBySide),
                 MenuItem::action("Inline", ShowInline),
@@ -258,7 +339,41 @@ fn set_menus(cx: &mut App) {
             items: vec![
                 MenuItem::action("Show Next Tab", NextTab),
                 MenuItem::action("Show Previous Tab", PreviousTab),
+                MenuItem::separator(),
+                MenuItem::action("Show Next Project", NextProject),
+                MenuItem::action("Show Previous Project", PreviousProject),
             ],
         },
     ]);
+}
+
+/// `font_thicken` (spec 3.5): off, Scry's own `AppleFontSmoothing` preference is 0, which GPUI
+/// reads (once, before drawing text) to skip CoreGraphics' stroke thickening, so text is drawn
+/// as Ghostty and iTerm2 draw it; on, the preference is removed and the system's applies.
+#[cfg(target_os = "macos")]
+fn apply_font_thicken(thicken: bool) {
+    use objc2::rc::Retained;
+    use objc2_foundation::{NSNumber, NSString};
+    use std::ffi::c_void;
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFPreferencesCurrentApplication: *const c_void;
+        fn CFPreferencesSetAppValue(key: *const c_void, value: *const c_void, application: *const c_void);
+    }
+    let key = NSString::from_str("AppleFontSmoothing");
+    let zero = NSNumber::new_i32(0);
+    let value: *const c_void = if thicken { std::ptr::null() } else { Retained::as_ptr(&zero).cast() };
+    // SAFETY: NSString and NSNumber are toll-free bridged to CFString and CFNumber; both live
+    // across the call, which copies what it keeps.
+    unsafe { CFPreferencesSetAppValue(Retained::as_ptr(&key).cast(), value, kCFPreferencesCurrentApplication) };
+}
+
+#[cfg(not(target_os = "macos"))]
+fn apply_font_thicken(_: bool) {}
+
+/// Where a launch with nothing to restore opens (spec 3.1): the current folder, or home when
+/// started from the Dock or Finder (whose current folder is `/`).
+fn launch_folder() -> Option<std::path::PathBuf> {
+    let cwd = std::env::current_dir().ok().filter(|dir| dir.parent().is_some());
+    cwd.or_else(|| std::env::var_os("HOME").map(std::path::PathBuf::from)).filter(|dir| dir.is_dir())
 }

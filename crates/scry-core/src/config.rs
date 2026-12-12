@@ -5,13 +5,26 @@
 //! agent_command = "claude"   # run in the agent terminal when a project opens
 //! ui_font = "SF Pro"         # sidebar, tabs, status bar (default: the system font)
 //! code_font = "JetBrains Mono"   # diff and terminal (default: Menlo)
+//! symbol_font = "JetBrainsMono Nerd Font"   # icon glyphs the code font lacks (default: a Nerd Font)
 //! code_font_size = 13        # diff text, 8–32 (default 12)
 //! terminal_font_size = 13    # agent terminal, 8–32 (default 12)
+//! terminal_line_spacing = 1.24   # terminal row height × this, 1–2 (default 1)
+//! font_thicken = false       # macOS stroke thickening (font smoothing); restart to apply
+//! animations = true          # panes and tabs move rather than jump (default true)
 //!
 //! [lsp.rust]                 # language servers, per language (spec 11.1)
 //! command = "rust-analyzer"  # a name on PATH, a path, or a command line
 //! args = []
 //! enabled = true
+//!
+//! [[agents]]                 # ACP agents for the agent panel (spec 14.1), besides the built-ins
+//! name = "Gemini"
+//! command = "gemini"
+//! args = ["--experimental-acp"]
+//! env = { GEMINI_MODEL = "gemini-2.5-pro" }
+//!
+//! [tailscale]                # who may connect to `scry-server --listen tailscale` here
+//! allow = ["alice@example.com"]  # besides this machine's own Tailscale user
 //! ```
 
 use std::collections::HashMap;
@@ -34,14 +47,47 @@ pub struct Config {
     pub commit_message_command: Option<String>,
     pub ui_font: Option<String>,
     pub code_font: Option<String>,
+    /// The font for icon glyphs the code font lacks (scry.md 4.2).
+    pub symbol_font: Option<String>,
     pub code_font_size: Option<f32>,
     pub terminal_font_size: Option<f32>,
+    /// The terminal's row height as a multiple of the font's (scry.md 12.4).
+    pub terminal_line_spacing: Option<f32>,
+    /// Let macOS thicken text strokes (font smoothing); off draws text as Ghostty does.
+    pub font_thicken: bool,
+    /// Panes and tabs move rather than jump (scry.md 4.9).
+    pub animations: bool,
     /// Language server overrides by language name (`rust`, `typescript`, `python`…).
     pub lsp: HashMap<String, LspServerConfig>,
+    /// ACP agents (spec 14.1); one named like a built-in replaces it.
+    pub agents: Vec<AgentConfig>,
+    /// The Tailscale listener (client-server.md 6.4).
+    pub tailscale: TailscaleConfig,
+}
+
+/// `[tailscale]`
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TailscaleConfig {
+    /// Tailscale login names allowed besides this machine's owner.
+    pub allow: Vec<String>,
+}
+
+/// `[[agents]]`
+#[derive(Debug, Clone, PartialEq, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentConfig {
+    pub name: String,
+    /// A program name (searched on PATH) or a path.
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: std::collections::BTreeMap<String, String>,
 }
 
 /// `[lsp.<language>]`
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, serde::Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LspServerConfig {
     /// A program name (searched on PATH), a path, or a whole command line.
@@ -69,9 +115,15 @@ impl Default for Config {
             commit_message_command: None,
             ui_font: None,
             code_font: None,
+            symbol_font: None,
             code_font_size: None,
             terminal_font_size: None,
+            terminal_line_spacing: None,
+            font_thicken: false,
+            animations: true,
             lsp: HashMap::new(),
+            agents: Vec::new(),
+            tailscale: TailscaleConfig::default(),
         }
     }
 }
@@ -124,6 +176,11 @@ impl Config {
             {
                 return Err(format!("{key} = {size} is out of range ({}–{})", FONT_SIZES.start(), FONT_SIZES.end()));
             }
+        }
+        if let Some(spacing) = config.terminal_line_spacing
+            && !(1.0..=2.0).contains(&spacing)
+        {
+            return Err(format!("terminal_line_spacing = {spacing} is out of range (1–2)"));
         }
         Ok(config)
     }

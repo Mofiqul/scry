@@ -13,7 +13,7 @@ use crate::status::{Change, FileStatus, Group};
 pub const MAX_DIFF_BYTES: usize = 2 * 1024 * 1024;
 
 /// One side of a diff.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Side {
     Text(String),
     /// The file doesn't exist on this side (added or deleted).
@@ -43,7 +43,7 @@ impl Side {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Contents {
     pub old: Side,
     pub new: Side,

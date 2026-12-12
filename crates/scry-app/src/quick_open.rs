@@ -15,7 +15,9 @@ use gpui::{
 };
 use scry_core::lsp::lsp_types::SymbolKind;
 
+use crate::card_tabs::{POPOVER_RADIUS, ROW_RADIUS};
 use crate::actions::{ConfirmResult, DismissQuickOpen, SelectNextResult, SelectPreviousResult};
+use crate::backend::Backend;
 use crate::icons::{self, icon};
 use crate::lsp::DocSymbol;
 use crate::text_input::{Changed, TextInput};
@@ -204,8 +206,9 @@ pub fn rank_files<'a>(paths: impl IntoIterator<Item = &'a String>, query: &str) 
     found
 }
 
-/// A pasted path that exists as a file: repo-relative when it's inside `root`, else absolute.
-pub fn resolve_pasted(raw: &str, root: &Path) -> Option<String> {
+/// A pasted path that exists as a file (`is_file`, asked of the project's machine): repo-relative
+/// when it's inside `root`, else absolute.
+pub fn resolve_pasted(raw: &str, root: &Path, is_file: impl Fn(&Path) -> bool) -> Option<String> {
     let looks_like_path = raw.contains('/') || raw.starts_with('~');
     if !looks_like_path {
         return None;
@@ -219,7 +222,7 @@ pub fn resolve_pasted(raw: &str, root: &Path) -> Option<String> {
     } else {
         root.join(raw)
     };
-    if !path.is_file() {
+    if !is_file(&path) {
         return None;
     }
     Some(match path.strip_prefix(root) {
@@ -275,7 +278,7 @@ enum Symbols {
 
 pub struct QuickOpen {
     input: Entity<TextInput>,
-    root: PathBuf,
+    backend: Backend,
     /// Most recent first.
     recent: Vec<String>,
     /// Every file in the work tree (empty until listed).
@@ -293,12 +296,12 @@ pub struct QuickOpen {
 impl EventEmitter<QuickOpenEvent> for QuickOpen {}
 
 impl QuickOpen {
-    pub fn new(root: PathBuf, recent: Vec<String>, files: Vec<String>, active_file: Option<String>, cx: &mut Context<Self>) -> Self {
+    pub fn new(backend: Backend, recent: Vec<String>, files: Vec<String>, active_file: Option<String>, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| TextInput::new("Search files by name (append : to go to line or @ to go to symbol), or paste a path", cx));
         cx.subscribe(&input, |this, _, _: &Changed, cx| this.rebuild(cx)).detach();
         let mut this = Self {
             input,
-            root,
+            backend,
             recent,
             files,
             active_file,
@@ -393,7 +396,7 @@ impl QuickOpen {
                 .collect();
         }
         let mut rows = Vec::new();
-        let pasted = resolve_pasted(&query.raw, &self.root);
+        let pasted = resolve_pasted(&query.raw, self.backend.root(), |p| self.backend.is_file(p));
         if let Some(path) = &pasted {
             rows.push(Row::File {
                 file: FileMatch { path: path.clone(), score: 0, name_positions: Vec::new(), dir_positions: Vec::new() },
@@ -580,7 +583,7 @@ impl Render for QuickOpen {
             .gap(px(6.))
             .w(px(width))
             .p(px(6.))
-            .rounded_lg()
+            .rounded(px(POPOVER_RADIUS))
             .border_1()
             .border_color(theme.card_border)
             .bg(theme.card_bg)
@@ -593,7 +596,7 @@ impl Render for QuickOpen {
                     .items_center()
                     .h(px(26.))
                     .px_2()
-                    .rounded_md()
+                    .rounded(px(ROW_RADIUS))
                     .bg(theme.input_bg)
                     .border_1()
                     .border_color(theme.focus_border)
@@ -616,7 +619,7 @@ fn render_row(index: usize, row: &Row, selected: bool, theme: &Theme, accent: Hs
         .w_full()
         .h(px(ROW_HEIGHT))
         .px_2()
-        .rounded_md()
+        .rounded(px(ROW_RADIUS))
         .whitespace_nowrap()
         .overflow_hidden();
     let pickable = !matches!(row, Row::Message(_));
@@ -645,7 +648,7 @@ fn render_row(index: usize, row: &Row, selected: bool, theme: &Theme, accent: Hs
                     .items_center()
                     .justify_center()
                     .size(px(18.))
-                    .rounded_sm()
+                    .rounded(px(8.))
                     .invisible()
                     .group_hover(group.clone(), |s| s.visible())
                     .hover(|s| s.bg(theme.button_hover_bg))
@@ -731,12 +734,12 @@ mod tests {
         let root = std::env::temp_dir().join(format!("scry-quick-open-{}", std::process::id()));
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::write(root.join("src/a b.rs"), "").unwrap();
-        assert_eq!(resolve_pasted("src/a b.rs", &root).as_deref(), Some("src/a b.rs"));
+        assert_eq!(resolve_pasted("src/a b.rs", &root, Path::is_file).as_deref(), Some("src/a b.rs"));
         let absolute = root.join("src/a b.rs").to_string_lossy().into_owned();
-        assert_eq!(resolve_pasted(&absolute, &root).as_deref(), Some("src/a b.rs"), "inside the repo: relative");
-        assert_eq!(resolve_pasted(&format!("file://{}", absolute.replace(' ', "%20")), &root).as_deref(), Some("src/a b.rs"));
-        assert_eq!(resolve_pasted("a b.rs", &root), None, "a bare name is a search");
-        assert_eq!(resolve_pasted("src/missing.rs", &root), None);
+        assert_eq!(resolve_pasted(&absolute, &root, Path::is_file).as_deref(), Some("src/a b.rs"), "inside the repo: relative");
+        assert_eq!(resolve_pasted(&format!("file://{}", absolute.replace(' ', "%20")), &root, Path::is_file).as_deref(), Some("src/a b.rs"));
+        assert_eq!(resolve_pasted("a b.rs", &root, Path::is_file), None, "a bare name is a search");
+        assert_eq!(resolve_pasted("src/missing.rs", &root, Path::is_file), None);
     }
 
     fn quick_open(cx: &mut gpui::TestAppContext) -> (Entity<QuickOpen>, gpui::VisualTestContext) {
@@ -747,7 +750,7 @@ mod tests {
         });
         let recent = vec!["src/completion.rs".to_string(), "specs/scry.md".to_string()];
         let files: Vec<String> = ["src/completion.rs", "src/config.rs", "specs/scry.md", "README.md"].into_iter().map(String::from).collect();
-        let window = cx.add_window(|_, cx| QuickOpen::new(std::env::temp_dir(), recent, files, Some("src/completion.rs".into()), cx));
+        let window = cx.add_window(|_, cx| QuickOpen::new(crate::backend::test_backend(std::env::temp_dir(), cx), recent, files, Some("src/completion.rs".into()), cx));
         let view = window.root(cx).unwrap();
         (view, gpui::VisualTestContext::from_window(window.into(), cx))
     }

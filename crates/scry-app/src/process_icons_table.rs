@@ -1,0 +1,32 @@
+//! Full-colour marks for terminal processes (spec 12.2): from the Material Icon Theme (MIT); see
+//! `assets/process-icons`. Served as `process-icons/<name>.svg`.
+
+pub const SVGS: &[(&str, &[u8])] = &[
+    ("bun", include_bytes!("../assets/process-icons/bun.svg")),
+    ("claude", include_bytes!("../assets/process-icons/claude.svg")),
+    ("console", include_bytes!("../assets/process-icons/console.svg")),
+    ("copilot", include_bytes!("../assets/process-icons/copilot.svg")),
+    ("cursor", include_bytes!("../assets/process-icons/cursor.svg")),
+    ("deno", include_bytes!("../assets/process-icons/deno.svg")),
+    ("docker", include_bytes!("../assets/process-icons/docker.svg")),
+    ("gemini-ai", include_bytes!("../assets/process-icons/gemini-ai.svg")),
+    ("git", include_bytes!("../assets/process-icons/git.svg")),
+    ("go", include_bytes!("../assets/process-icons/go.svg")),
+    ("java", include_bytes!("../assets/process-icons/java.svg")),
+    ("just", include_bytes!("../assets/process-icons/just.svg")),
+    ("kubernetes", include_bytes!("../assets/process-icons/kubernetes.svg")),
+    ("lua", include_bytes!("../assets/process-icons/lua.svg")),
+    ("makefile", include_bytes!("../assets/process-icons/makefile.svg")),
+    ("nodejs", include_bytes!("../assets/process-icons/nodejs.svg")),
+    ("npm", include_bytes!("../assets/process-icons/npm.svg")),
+    ("opencode", include_bytes!("../assets/process-icons/opencode.svg")),
+    ("pnpm", include_bytes!("../assets/process-icons/pnpm.svg")),
+    ("powershell", include_bytes!("../assets/process-icons/powershell.svg")),
+    ("python", include_bytes!("../assets/process-icons/python.svg")),
+    ("ruby", include_bytes!("../assets/process-icons/ruby.svg")),
+    ("rust", include_bytes!("../assets/process-icons/rust.svg")),
+    ("uv", include_bytes!("../assets/process-icons/uv.svg")),
+    ("vim", include_bytes!("../assets/process-icons/vim.svg")),
+    ("yarn", include_bytes!("../assets/process-icons/yarn.svg")),
+    ("zig", include_bytes!("../assets/process-icons/zig.svg")),
+];

@@ -260,3 +260,42 @@ fn an_agent_gets_its_environment_and_folder_and_says_why_it_ended() {
     let ThreadStatus::Ended(why) = &thread.status else { unreachable!() };
     assert!(why.contains(&format!("hi {}", dir.0.display())), "{why}");
 }
+
+/// Asks the fake agent for its process id, through the thread.
+fn pid(client: &mut Client, thread: &mut Followed) -> String {
+    let before = thread.transcript.entries.len();
+    prompt(client, thread.id, "pid", false).unwrap();
+    thread.until(client, "its pid", |t| t.status == ThreadStatus::Idle && t.transcript.entries.len() > before + 1);
+    thread.replies().rsplit('|').next().unwrap().to_string()
+}
+
+#[test]
+fn an_agents_threads_share_its_process_and_its_exit_ends_them_all() {
+    let dir = TempDir::new();
+    let server = Server::new(None);
+    let mut client = connect(&server);
+    let (a, b) = (new_thread(&mut client, &dir.0), new_thread(&mut client, &dir.0));
+    let (mut a, mut b) = (Followed::attach(&mut client, a), Followed::attach(&mut client, b));
+    a.until(&mut client, "a's agent", |t| t.status == ThreadStatus::Idle);
+    b.until(&mut client, "b's agent", |t| t.status == ThreadStatus::Idle);
+    // One process, a session each (client-server.md 4.9).
+    let first = pid(&mut client, &mut a);
+    assert!(first.starts_with("pid "), "{first}");
+    assert_eq!(pid(&mut client, &mut b), first);
+
+    // Stopping one thread leaves the process to the other; Continue joins it again.
+    let () = client.call(Request::ThreadStop { id: a.id }).unwrap();
+    a.until(&mut client, "a saved", |t| t.status == ThreadStatus::Saved);
+    assert_eq!(pid(&mut client, &mut b), first);
+    let () = client.call(Request::ThreadStart { id: a.id }).unwrap();
+    a.until(&mut client, "a again", |t| t.status == ThreadStatus::Idle);
+    assert_eq!(pid(&mut client, &mut a), first);
+
+    // The process exiting ends every thread on it; the next start is a new process.
+    prompt(&mut client, b.id, "exit", false).unwrap();
+    b.until(&mut client, "b ended", |t| matches!(t.status, ThreadStatus::Ended(_)));
+    a.until(&mut client, "a ended", |t| matches!(t.status, ThreadStatus::Ended(_)));
+    let () = client.call(Request::ThreadStart { id: a.id }).unwrap();
+    a.until(&mut client, "a in a new process", |t| t.status == ThreadStatus::Idle);
+    assert_ne!(pid(&mut client, &mut a), first);
+}

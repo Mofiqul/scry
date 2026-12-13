@@ -25,7 +25,7 @@ use scry_core::transcript::{Change, ThreadStatus, Transcript, is_replayed, slice
 use scry_proto::{Event, Frame, ServerMessage, ThreadInfo, ThreadSnapshot};
 use serde::{Deserialize, Serialize};
 
-use crate::acp::{self, AgentCommand, AgentEvent, Stopper};
+use crate::acp::{AgentCommand, AgentEvent, Process, Session};
 use crate::{Outbox, Shared};
 
 /// How long after a change a thread is written.
@@ -41,6 +41,8 @@ pub(crate) struct Threads {
     save: Mutex<Option<mpsc::Sender<u64>>>,
     /// Held while a thread's file is written or removed.
     files: Mutex<()>,
+    /// Each agent's process, by name, while a thread holds it (one per agent, 4.9).
+    processes: Mutex<HashMap<String, Weak<Process>>>,
 }
 
 struct Thread {
@@ -62,7 +64,8 @@ struct State {
     /// Counts the agent's runs; events from an earlier run (stopped, or restarted) are ignored.
     run: u64,
     commands: Option<UnboundedSender<AgentCommand>>,
-    stopper: Option<Stopper>,
+    /// Its agent's process, shared with the agent's other threads.
+    process: Option<Arc<Process>>,
     /// The agent's permission requests still waiting, by request id.
     responders: HashMap<u64, Responder<RequestPermissionResponse>>,
     next_request: u64,
@@ -101,7 +104,7 @@ impl Threads {
                 map.insert(kept.id, Arc::new(Thread { id: kept.id, root: kept.root, cwd: kept.thread.cwd, agent: kept.thread.agent, state: Mutex::new(state) }));
             }
         }
-        let threads = Threads { dir, map: Mutex::new(map), agents: Mutex::default(), save: Mutex::default(), files: Mutex::default() };
+        let threads = Threads { dir, map: Mutex::new(map), agents: Mutex::default(), save: Mutex::default(), files: Mutex::default(), processes: Mutex::default() };
         (threads, max_id)
     }
 
@@ -174,10 +177,26 @@ impl Threads {
             state.run += 1;
             state.commands = None;
             state.responders.clear();
-            if let Some(stopper) = state.stopper.take() {
-                stopper.kill();
+            if let Some(process) = state.process.take() {
+                process.kill();
             }
         }
+    }
+
+    /// Opens a session for a thread on the agent's process, started if none runs (or its spec
+    /// changed since: new threads get the new one).
+    fn open(&self, spec: &AgentSpec, cwd: &Path, resume: Option<String>) -> Result<(Arc<Process>, Session), String> {
+        let mut processes = self.processes.lock().unwrap();
+        processes.retain(|_, p| p.strong_count() > 0);
+        if let Some(process) = processes.get(&spec.name).and_then(Weak::upgrade).filter(|p| p.spec() == spec)
+            && let Some(session) = process.open(cwd, resume.clone())
+        {
+            return Ok((process, session));
+        }
+        let process = Process::spawn(spec, cwd)?;
+        let session = process.open(cwd, resume).ok_or_else(|| "The agent exited as it started.".to_string())?;
+        processes.insert(spec.name.clone(), Arc::downgrade(&process));
+        Ok((process, session))
     }
 
     fn saved_later(&self, id: u64) {
@@ -235,7 +254,7 @@ impl State {
             replaying: false,
             run: 0,
             commands: None,
-            stopper: None,
+            process: None,
             responders: HashMap::new(),
             next_request: 1,
             follow_up: None,
@@ -263,15 +282,16 @@ impl State {
         self.set_status(id, ThreadStatus::Working);
     }
 
-    /// Ends the agent's run: it's stopped, and nothing it asked waits any more.
+    /// Ends the thread's session: a turn running is cancelled, and what it asked is answered
+    /// cancelled. Its agent's process ends if no other thread holds it.
     fn stop_agent(&mut self, id: u64) {
         self.run += 1;
         self.commands = None;
         self.follow_up = None;
-        self.responders.clear();
-        if let Some(stopper) = self.stopper.take() {
-            stopper.kill();
+        for (_, responder) in self.responders.drain() {
+            let _ = responder.respond(RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled));
         }
+        self.process = None;
         self.emit(id, Change::End);
     }
 }
@@ -444,15 +464,15 @@ fn connect(shared: &Arc<Shared>, thread: &Arc<Thread>, state: &mut State, contin
         return;
     };
     state.run += 1;
-    match acp::start(&spec, &thread.cwd, resume.clone()) {
+    match shared.threads.open(&spec, &thread.cwd, resume.clone()) {
         Err(e) => state.set_status(id, ThreadStatus::Ended(e)),
-        Ok(started) => {
-            state.commands = Some(started.commands);
-            state.stopper = Some(started.stopper);
+        Ok((process, session)) => {
+            state.commands = Some(session.commands);
+            state.process = Some(process);
             state.replaying = resume.is_some();
             state.set_status(id, ThreadStatus::Starting);
             let (shared, thread, run) = (Arc::downgrade(shared), thread.clone(), state.run);
-            let mut events = started.events;
+            let mut events = session.events;
             let _ = std::thread::Builder::new().name(format!("scry-server-thread-{id}")).spawn(move || pump(shared, thread, run, &mut events));
         }
     }
@@ -521,7 +541,7 @@ fn on_event(shared: &Arc<Shared>, thread: &Thread, run: u64, event: AgentEvent) 
         }
         AgentEvent::Ended(why) => {
             state.commands = None;
-            state.stopper = None;
+            state.process = None;
             state.responders.clear();
             state.emit(id, Change::End);
             state.set_status(id, ThreadStatus::Ended(why));

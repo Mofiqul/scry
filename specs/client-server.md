@@ -5,7 +5,7 @@ the window detaches: agents, terminals and unsaved edits keep running on the ser
 can attach later and pick up where you left off. The server can also run on another machine,
 reached over SSH or Tailscale.
 
-Phases 0–5 are built (8); still to be checked by hand (9): Phases 3–5 through the window, over Tailscale SSH and on a real tailnet. Phase 6 (agents on the server, 4.9) is in progress: 6a–6c are built, so the server runs threads and the panel draws them; 6d (one process per agent) and 6e (`terminal/*`) are still to come. Sections refer to the main spec as "scry.md
+Phases 0–5 are built (8); still to be checked by hand (9): Phases 3–5 through the window, over Tailscale SSH and on a real tailnet. Phase 6 (agents on the server, 4.9) is in progress: 6a–6d are built, so the server runs threads, one process per agent, and the panel draws them; 6e (`terminal/*`) is still to come. Sections refer to the main spec as "scry.md
 N.M". When work starts, follow the main spec's rule: update this spec (and the affected scry.md
 sections) before the code.
 
@@ -227,7 +227,7 @@ launch today. The client keeps all of `app/lsp.rs` and builds its `Client` with 
 (`lsp/servers.rs`, scry.md 11.1) runs on the server, so it finds the servers installed on that
 machine.
 
-### 4.9 Agents — **Built** (Phase 6a–6c; one process per agent and `terminal/*` **Planned**)
+### 4.9 Agents — **Built** (Phase 6a–6d; `terminal/*` **Planned**)
 
 Agents belong to the server, like terminals (4.7). The server holds each ACP connection (the
 `agent-client-protocol` crate moves from `scry-app` to `scry-server`) and each thread's
@@ -235,11 +235,13 @@ transcript, so closing the window leaves an agent working, and a client that att
 thread as it is, mid-turn included. The client draws threads and sends what you do; it no longer
 speaks ACP.
 
-- **Processes.** **Planned** (6d); for now each thread runs its own process. One process per agent on the server, started when a thread first needs it, in
+- **Processes.** One process per agent on the server, started when a thread first needs it, in
   the folder of that thread; each thread is an ACP session on it (`session/new` with the thread's
   folder). A process that exits ends every thread on it (each offers Continue, scry.md 14.1); it
-  stops when its last thread closes or ends. The last lines of its stderr go to its threads, so
-  they can say why it failed
+  stops when its last thread closes or ends (Stop lets a thread's session go: a turn it runs is
+  cancelled and its waiting questions answered cancelled). An agent whose settings changed starts
+  a new process for new threads. The last lines of its stderr go to its threads, so they can say
+  why it failed
 - **Threads.** Per thread the server keeps: id, project root, agent name, folder, title, status
   (saved, starting, idle, working, ended with why), transcript, modes, `/` commands, session id
   and whether the agent can load it, the plan files it wrote (scry.md 14.3), and its unanswered
@@ -525,7 +527,7 @@ Each phase ships on its own with tests green.
 | 3 SSH remote ✅ | `--stdio`, host in project identity, binary upload, Linux build, version-mismatch error, Reveal in Finder disabled remotely, Finder drops uploaded. Checked with plain SSH and Tailscale SSH | ~1–1.5k lines |
 | 4 Tailscale listener ✅ | 6.4: `--listen tailscale`, the per-connection check, `install-service`, `tailscale://` in the client. Tested with a fake `tailscale` CLI | ~700 lines |
 | 5 Hardening ✅ | 6A: links, heartbeat, reconnect with backoff and a "Reconnecting…" status, terminal re-attach, flow control, base64 uploads | varies |
-| 6 Agents on the server | 4.9. Steps: 6a ✅ transcript model and `apply_update` to `scry-core`; 6b ✅ threads on the server (ACP moves there, files from dirty buffers, kept threads, protocol 7) with a fake agent for tests; 6c ✅ the panel draws server threads (attach, re-attach, import of old session threads), `acp_client.rs` goes; 6d one process per agent; 6e `terminal/*` | ~2.5–3.5k lines changed |
+| 6 Agents on the server | 4.9. Steps: 6a ✅ transcript model and `apply_update` to `scry-core`; 6b ✅ threads on the server (ACP moves there, files from dirty buffers, kept threads, protocol 7) with a fake agent for tests; 6c ✅ the panel draws server threads (attach, re-attach, import of old session threads), `acp_client.rs` goes; 6d ✅ one process per agent; 6e `terminal/*` | ~2.5–3.5k lines changed |
 
 **Agreed scope:** Phases 0–3 first, which give local detach/attach and remote over SSH, with
 Tailscale through Tailscale SSH. Phases 4–5 come later.
@@ -575,8 +577,9 @@ to keep context small, and check the real cost after Phase 1 against this estima
   thread comes back saved after a server restart, keeps its id, and starts again on the next
   prompt (in a new session, since the fake can't load one); Stop keeps a thread and Close
   forgets it; imported threads are saved; the server doesn't idle out while an agent works.
-  Still to come: two threads of one agent share a process and its exit ends both (6d);
-  `terminal/create` runs a command whose output, truncation and exit status come back, and
+  Two threads of one agent share a process, a stopped one joins it again on Continue, and its
+  exit ends both (6d); an agent that isn't one says why it ended, with its environment and folder.
+  Still to come: `terminal/create` runs a command whose output, truncation and exit status come back, and
   `release` keeps it ended (6e). Manual: give Claude a long task in the panel, close the window
   mid-turn, reopen; the thread shows what it did meanwhile and is still working (locally and over
   SSH). Ask an agent to run `cargo test` and open its terminal in a pane.

@@ -1259,7 +1259,7 @@ or hides it (5.2); ⌘L opens it with the prompt box focused.
   (detaching) leaves an agent working, a permission it asks for meanwhile waits for the next
   client, and reopening the project shows each thread as it is, mid-turn included. With no
   daemon the app runs the same server in-process, so its agents end when the app quits
-- One process per agent serves all its threads (**Planned**, Phase 6d; for now one per thread), each an ACP session in its thread's folder; when
+- One process per agent serves all its threads, each an ACP session in its thread's folder; when
   it exits, all of them end
 - A thread whose agent ended keeps its transcript and offers **Continue**, which starts the agent
   again in the same session (ACP `session/load`) when the agent can load sessions, else in a new

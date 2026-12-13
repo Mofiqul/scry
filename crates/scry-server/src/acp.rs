@@ -14,9 +14,10 @@ use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
-    CancelNotification, ClientCapabilities, ContentBlock, FileSystemCapabilities, InitializeRequest, LoadSessionRequest, NewSessionRequest, PromptRequest, ReadTextFileRequest,
-    ReadTextFileResponse, RequestPermissionRequest, RequestPermissionResponse, ResourceLink, SessionModeState, SessionNotification, SessionUpdate, SetSessionModeRequest,
-    StopReason, TextContent, WriteTextFileRequest, WriteTextFileResponse,
+    CancelNotification, ClientCapabilities, ContentBlock, CreateTerminalRequest, CreateTerminalResponse, FileSystemCapabilities, InitializeRequest, KillTerminalRequest,
+    KillTerminalResponse, LoadSessionRequest, NewSessionRequest, PromptRequest, ReadTextFileRequest, ReadTextFileResponse, ReleaseTerminalRequest, ReleaseTerminalResponse,
+    RequestPermissionRequest, RequestPermissionResponse, ResourceLink, SessionId, SessionModeState, SessionNotification, SessionUpdate, SetSessionModeRequest, StopReason,
+    TerminalOutputRequest, TerminalOutputResponse, TextContent, WaitForTerminalExitRequest, WaitForTerminalExitResponse, WriteTextFileRequest, WriteTextFileResponse,
 };
 use agent_client_protocol::v1::{ConnectionTo, Responder};
 use agent_client_protocol::{Agent, Client, Lines};
@@ -35,11 +36,21 @@ pub enum AgentEvent {
     Permission { request: RequestPermissionRequest, responder: Responder<RequestPermissionResponse> },
     ReadFile { request: ReadTextFileRequest, responder: Responder<ReadTextFileResponse> },
     WriteFile { request: WriteTextFileRequest, responder: Responder<WriteTextFileResponse> },
+    Terminal(TerminalCall),
     /// A prompt's turn ended: why, or the error.
     TurnEnded(Result<StopReason, String>),
     /// The session can't go on: the process exited or failed (with the last lines of its
     /// stderr), or the session couldn't be made.
     Ended(String),
+}
+
+/// The agent's `terminal/*` requests (4.9).
+pub enum TerminalCall {
+    Create(CreateTerminalRequest, Responder<CreateTerminalResponse>),
+    Output(TerminalOutputRequest, Responder<TerminalOutputResponse>),
+    WaitForExit(WaitForTerminalExitRequest, Responder<WaitForTerminalExitResponse>),
+    Kill(KillTerminalRequest, Responder<KillTerminalResponse>),
+    Release(ReleaseTerminalRequest, Responder<ReleaseTerminalResponse>),
 }
 
 /// What a thread asks of its session. Dropping the sender lets the session go (a turn still
@@ -96,8 +107,16 @@ struct Router {
 }
 
 impl Router {
-    fn sender(&self, session: &agent_client_protocol::v1::schema::SessionId) -> Option<&UnboundedSender<AgentEvent>> {
+    fn sender(&self, session: &SessionId) -> Option<&UnboundedSender<AgentEvent>> {
         self.by_session.get(session.0.as_ref())
+    }
+
+    /// Hands a request to its session's thread, or answers that there's no such session.
+    fn forward<R: agent_client_protocol::JsonRpcResponse>(&self, session: &SessionId, responder: Responder<R>, event: impl FnOnce(Responder<R>) -> AgentEvent) {
+        match self.sender(session) {
+            Some(sender) => drop(sender.unbounded_send(event(responder))),
+            None => drop(responder.respond_with_error(agent_client_protocol::Error::invalid_params().data("no such session"))),
+        }
     }
 
     fn forget(&mut self, events: &UnboundedSender<AgentEvent>) {
@@ -245,6 +264,7 @@ fn transport(
 
 async fn run(reader: Box<dyn std::io::Read + Send>, writer: Box<dyn std::io::Write + Send>, router: Arc<Mutex<Router>>, mut opens: UnboundedReceiver<Open>) -> Result<(), String> {
     let (updates, permissions, reads, writes) = (router.clone(), router.clone(), router.clone(), router.clone());
+    let (creates, outputs, waits, kills, releases) = (router.clone(), router.clone(), router.clone(), router.clone(), router.clone());
     let (closed_tx, closed) = oneshot::channel::<()>();
     let mut closed = closed.fuse();
     Client
@@ -264,39 +284,70 @@ async fn run(reader: Box<dyn std::io::Read + Send>, writer: Box<dyn std::io::Wri
         )
         .on_receive_request(
             async move |request: RequestPermissionRequest, responder: Responder<RequestPermissionResponse>, _cx| {
-                let router = permissions.lock().unwrap();
-                match router.sender(&request.session_id).cloned() {
-                    Some(session) => drop(session.unbounded_send(AgentEvent::Permission { request, responder })),
-                    None => drop(responder.respond_with_error(agent_client_protocol::Error::invalid_params().data("no such session"))),
-                }
+                let session = request.session_id.clone();
+                permissions.lock().unwrap().forward(&session, responder, |responder| AgentEvent::Permission { request, responder });
                 Ok(())
             },
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
             async move |request: ReadTextFileRequest, responder: Responder<ReadTextFileResponse>, _cx| {
-                let router = reads.lock().unwrap();
-                match router.sender(&request.session_id).cloned() {
-                    Some(session) => drop(session.unbounded_send(AgentEvent::ReadFile { request, responder })),
-                    None => drop(responder.respond_with_error(agent_client_protocol::Error::invalid_params().data("no such session"))),
-                }
+                let session = request.session_id.clone();
+                reads.lock().unwrap().forward(&session, responder, |responder| AgentEvent::ReadFile { request, responder });
                 Ok(())
             },
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
             async move |request: WriteTextFileRequest, responder: Responder<WriteTextFileResponse>, _cx| {
-                let router = writes.lock().unwrap();
-                match router.sender(&request.session_id).cloned() {
-                    Some(session) => drop(session.unbounded_send(AgentEvent::WriteFile { request, responder })),
-                    None => drop(responder.respond_with_error(agent_client_protocol::Error::invalid_params().data("no such session"))),
-                }
+                let session = request.session_id.clone();
+                writes.lock().unwrap().forward(&session, responder, |responder| AgentEvent::WriteFile { request, responder });
+                Ok(())
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |request: CreateTerminalRequest, responder: Responder<CreateTerminalResponse>, _cx| {
+                let session = request.session_id.clone();
+                creates.lock().unwrap().forward(&session, responder, |responder| AgentEvent::Terminal(TerminalCall::Create(request, responder)));
+                Ok(())
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |request: TerminalOutputRequest, responder: Responder<TerminalOutputResponse>, _cx| {
+                let session = request.session_id.clone();
+                outputs.lock().unwrap().forward(&session, responder, |responder| AgentEvent::Terminal(TerminalCall::Output(request, responder)));
+                Ok(())
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |request: WaitForTerminalExitRequest, responder: Responder<WaitForTerminalExitResponse>, _cx| {
+                let session = request.session_id.clone();
+                waits.lock().unwrap().forward(&session, responder, |responder| AgentEvent::Terminal(TerminalCall::WaitForExit(request, responder)));
+                Ok(())
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |request: KillTerminalRequest, responder: Responder<KillTerminalResponse>, _cx| {
+                let session = request.session_id.clone();
+                kills.lock().unwrap().forward(&session, responder, |responder| AgentEvent::Terminal(TerminalCall::Kill(request, responder)));
+                Ok(())
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |request: ReleaseTerminalRequest, responder: Responder<ReleaseTerminalResponse>, _cx| {
+                let session = request.session_id.clone();
+                releases.lock().unwrap().forward(&session, responder, |responder| AgentEvent::Terminal(TerminalCall::Release(request, responder)));
                 Ok(())
             },
             agent_client_protocol::on_receive_request!(),
         )
         .connect_with(transport(reader, writer, closed_tx), async move |connection: ConnectionTo<Agent>| {
-            let capabilities = ClientCapabilities::new().fs(FileSystemCapabilities::new().read_text_file(true).write_text_file(true));
+            let capabilities = ClientCapabilities::new().fs(FileSystemCapabilities::new().read_text_file(true).write_text_file(true)).terminal(true);
             let init = connection.send_request(InitializeRequest::new(ProtocolVersion::V1).client_capabilities(capabilities)).block_task().await?;
             let load_session = init.agent_capabilities.load_session;
             let agent = init.agent_info.as_ref().map(|info| info.title.clone().unwrap_or_else(|| info.name.clone()));

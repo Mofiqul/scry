@@ -1307,8 +1307,9 @@ or hides it (5.2); ⌘L opens it with the prompt box focused.
   client-server.md 4.6), so agents see unsaved edits, and `fs/write_text_file` by writing the
   file, which open tabs then reload
 - Scry offers ACP's `terminal/*`, so agents that use it run their commands in Scry terminals on
-  the project's server (client-server.md 4.9). **Planned** (Phase 6). The command's tool call
-  shows the terminal's last lines live (up to 10 rows, drawn as the terminal draws, 12.4) and
+  the project's server (client-server.md 4.9). The command's tool call shows the terminal's last
+  lines live (up to 10 rows with something on them, drawn as the terminal draws, 12.4, at the
+  terminal's own width, clipped by the panel) and
   **Open in Pane**, which shows it in a pane right of the focused one (9.8): watch it, scroll,
   type into it or stop it (⌃C); the agent still gets its output and exit status. Once the agent
   is done with it, it stays as it ended until the thread closes

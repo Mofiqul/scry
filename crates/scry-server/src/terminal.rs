@@ -5,10 +5,15 @@
 //! the PTY's output in, fans it out to the attached connections, polls the foreground process
 //! (the tab title), and takes the snapshot for an attach. Doing all of that on one thread keeps
 //! a snapshot and the live output that follows it in order.
+//!
+//! An agent's terminal (ACP `terminal/*`, 4.9) runs its command with no shell, belongs to a
+//! thread, and is kept after it exits, its mirror still answering for its output, until its
+//! thread lets it go.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -36,9 +41,27 @@ const SNAPSHOT_CHUNK: usize = 1024 * 1024;
 /// The mirror's cell size: only used for pixel-size reports, which the client answers anyway.
 const CELL: (u32, u32) = (8, 16);
 
+/// How a terminal's process ended: its exit code, or the signal that ended it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ExitStatus {
+    pub code: Option<u32>,
+    pub signal: Option<String>,
+}
+
+/// A terminal's text for an agent (`terminal/output`).
+pub struct Output {
+    pub text: String,
+    pub truncated: bool,
+    pub exit: Option<ExitStatus>,
+}
+
 enum Command {
     Output(Vec<u8>),
-    Exited,
+    Exited(ExitStatus),
+    /// The screen and scrollback as plain text, the last `limit` bytes of it.
+    Text { limit: Option<u64>, reply: mpsc::Sender<Output> },
+    /// Answered once the process has exited.
+    WaitExit(mpsc::Sender<ExitStatus>),
     Resize(u16, u16),
     /// Send the snapshot, then the response to `request`, then live output, to `outbox`.
     Attach { connection: u64, outbox: Outbox, request: u64 },
@@ -49,11 +72,34 @@ enum Command {
 pub struct TerminalHandle {
     pub id: u64,
     pub root: PathBuf,
+    /// The agent thread whose command it runs (4.9).
+    pub thread: Option<u64>,
+    /// The most output its agent wants back.
+    pub output_limit: Option<u64>,
     pty: Arc<Mutex<Pty>>,
     commands: mpsc::SyncSender<Command>,
+    running: Arc<AtomicBool>,
+}
+
+/// An agent's command to run in a terminal.
+pub struct AgentRun<'a> {
+    pub thread: u64,
+    pub program: &'a str,
+    pub args: &'a [String],
+    pub env: &'a [(String, String)],
+    pub output_limit: Option<u64>,
 }
 
 impl TerminalHandle {
+    /// Runs an agent's command in `cwd` (no shell), for the thread's project at `root`; kept,
+    /// ended, after it exits. `on_exit` runs once its process has exited.
+    pub fn run(id: u64, root: &Path, cwd: &Path, size: (u16, u16), command: AgentRun, on_exit: impl FnOnce() + Send + 'static) -> Result<TerminalHandle, String> {
+        let mut env = terminal_env();
+        env.extend(command.env.iter().cloned());
+        let (pty, output) = Pty::command(cwd, size, command.program, command.args, &env)?;
+        TerminalHandle::start(id, root, size, pty, output, Some(command.thread), command.output_limit, on_exit)
+    }
+
     /// Starts a login shell in `cwd` (running `agent` first), for the project at `root`. `on_exit` runs on the mirror's
     /// thread once the shell has exited.
     pub fn spawn(
@@ -64,20 +110,55 @@ impl TerminalHandle {
         agent: Option<&str>,
         on_exit: impl FnOnce() + Send + 'static,
     ) -> Result<TerminalHandle, String> {
-        let (pty, mut output) = Pty::spawn(cwd, (cols, rows), agent, &terminal_env())?;
+        let (pty, output) = Pty::spawn(cwd, (cols, rows), agent, &terminal_env())?;
+        TerminalHandle::start(id, root, (cols, rows), pty, output, None, None, on_exit)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start(
+        id: u64,
+        root: &Path,
+        (cols, rows): (u16, u16),
+        pty: Pty,
+        mut output: futures::channel::mpsc::UnboundedReceiver<Vec<u8>>,
+        thread: Option<u64>,
+        output_limit: Option<u64>,
+        on_exit: impl FnOnce() + Send + 'static,
+    ) -> Result<TerminalHandle, String> {
         let pty = Arc::new(Mutex::new(pty));
+        let running = Arc::new(AtomicBool::new(true));
         let (commands, inbox) = mpsc::sync_channel(QUEUED_CHUNKS);
 
-        let forward = commands.clone();
+        // A kept terminal is done with once its process exits; another, once its mirror ends.
+        let keep = thread.is_some();
+        let on_exit: Box<dyn FnOnce() + Send> = Box::new(on_exit);
+        let (on_process_exit, on_mirror_end) = if keep { (Some(on_exit), None) } else { (None, Some(on_exit)) };
+        let (forward, exited_pty, still_running) = (commands.clone(), pty.clone(), running.clone());
         std::thread::Builder::new()
             .name(format!("scry-terminal-{id}-output"))
             .spawn(move || {
                 while let Some(chunk) = futures::executor::block_on(output.next()) {
-                    let exited = chunk.is_empty();
-                    let sent = if exited { forward.send(Command::Exited) } else { forward.send(Command::Output(chunk)) };
-                    if exited || sent.is_err() {
+                    if chunk.is_empty() {
                         break;
                     }
+                    if forward.send(Command::Output(chunk)).is_err() {
+                        return;
+                    }
+                }
+                // The output ended: the process has exited, or is about to.
+                let mut status = None;
+                for _ in 0..250 {
+                    status = exited_pty.lock().unwrap().exit_status();
+                    if status.is_some() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                let (code, signal) = status.unwrap_or_default();
+                still_running.store(false, Ordering::SeqCst);
+                let _ = forward.send(Command::Exited(ExitStatus { code, signal }));
+                if let Some(on_exit) = on_process_exit {
+                    on_exit();
                 }
             })
             .map_err(|e| e.to_string())?;
@@ -87,14 +168,35 @@ impl TerminalHandle {
             .name(format!("scry-terminal-{id}"))
             .spawn(move || {
                 match Terminal::new(TerminalOptions { cols, rows, ..Default::default() }) {
-                    Ok(terminal) => Mirror { id, terminal, pty: mirror_pty, attached: HashMap::new(), process: (None, None) }.run(inbox),
+                    Ok(terminal) => Mirror { id, terminal, pty: mirror_pty, attached: HashMap::new(), process: (None, None), keep, exit: None, waiting: Vec::new() }.run(inbox),
                     Err(e) => eprintln!("scry-server: couldn't create terminal {id}'s mirror: {e:?}"),
                 }
-                on_exit();
+                if let Some(on_exit) = on_mirror_end {
+                    on_exit();
+                }
             })
             .map_err(|e| e.to_string())?;
 
-        Ok(TerminalHandle { id, root: root.to_path_buf(), pty, commands })
+        Ok(TerminalHandle { id, root: root.to_path_buf(), thread, output_limit, pty, commands, running })
+    }
+
+    /// Whether its process still runs.
+    pub fn running(&self) -> bool {
+        self.running.load(Ordering::SeqCst)
+    }
+
+    /// Its screen and scrollback as plain text: the last `output_limit` bytes.
+    pub fn output(&self) -> Result<Output, String> {
+        let (reply, answer) = mpsc::channel();
+        self.commands.send(Command::Text { limit: self.output_limit, reply }).map_err(|_| "the terminal is gone".to_string())?;
+        answer.recv().map_err(|_| "the terminal is gone".to_string())
+    }
+
+    /// Blocks until its process has exited.
+    pub fn wait_for_exit(&self) -> Result<ExitStatus, String> {
+        let (reply, answer) = mpsc::channel();
+        self.commands.send(Command::WaitExit(reply)).map_err(|_| "the terminal is gone".to_string())?;
+        answer.recv().map_err(|_| "the terminal is gone".to_string())
     }
 
     pub fn write(&self, bytes: &[u8]) {
@@ -143,6 +245,11 @@ struct Mirror {
     attached: HashMap<u64, Outbox>,
     /// The foreground process's name and working directory, as last polled.
     process: (Option<String>, Option<PathBuf>),
+    /// Kept after its process exits (an agent's terminal).
+    keep: bool,
+    exit: Option<ExitStatus>,
+    /// Waiting for it to exit.
+    waiting: Vec<mpsc::Sender<ExitStatus>>,
 }
 
 impl Mirror {
@@ -151,7 +258,24 @@ impl Mirror {
         loop {
             match inbox.recv_timeout(next_poll.saturating_duration_since(Instant::now())) {
                 Ok(Command::Output(bytes)) => self.output(bytes),
-                Ok(Command::Exited) | Err(RecvTimeoutError::Disconnected) => break,
+                Ok(Command::Exited(status)) => {
+                    for waiting in self.waiting.drain(..) {
+                        let _ = waiting.send(status.clone());
+                    }
+                    self.exit = Some(status);
+                    if !self.keep {
+                        break;
+                    }
+                    self.broadcast(Frame::message(&ServerMessage::Event(Event::TerminalExited { id: self.id })));
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+                Ok(Command::Text { limit, reply }) => {
+                    let _ = reply.send(self.text(limit));
+                }
+                Ok(Command::WaitExit(reply)) => match &self.exit {
+                    Some(status) => drop(reply.send(status.clone())),
+                    None => self.waiting.push(reply),
+                },
                 Ok(Command::Resize(cols, rows)) => {
                     let _ = self.terminal.resize(cols, rows, CELL.0, CELL.1);
                 }
@@ -161,12 +285,33 @@ impl Mirror {
                 }
                 Err(RecvTimeoutError::Timeout) => {}
             }
-            if Instant::now() >= next_poll {
+            if Instant::now() >= next_poll && self.exit.is_none() {
                 self.poll_process();
                 next_poll = Instant::now() + PROCESS_POLL;
             }
         }
-        self.broadcast(Frame::message(&ServerMessage::Event(Event::TerminalExited { id: self.id })));
+        if !self.keep || self.exit.is_none() {
+            self.broadcast(Frame::message(&ServerMessage::Event(Event::TerminalExited { id: self.id })));
+        }
+    }
+
+    /// The screen and scrollback as plain text, cut to its last `limit` bytes at a character
+    /// boundary.
+    fn text(&self, limit: Option<u64>) -> Output {
+        let options = FormatterOptions::new().with_format(Format::Plain).with_unwrap(true).with_trim(true);
+        let mut text = Formatter::new(&self.terminal, options)
+            .and_then(|mut formatter| formatter.format_alloc())
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .unwrap_or_default();
+        let mut truncated = false;
+        if let Some(limit) = limit.map(|l| l as usize)
+            && text.len() > limit
+        {
+            let cut = (text.len() - limit..=text.len()).find(|&i| text.is_char_boundary(i)).unwrap_or(text.len());
+            text.drain(..cut);
+            truncated = true;
+        }
+        Output { text, truncated, exit: self.exit.clone() }
     }
 
     fn output(&mut self, bytes: Vec<u8>) {

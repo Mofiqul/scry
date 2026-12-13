@@ -542,7 +542,9 @@ completion, hover and definition providers into GPUI Kit's editor.
 ACP to it, serves `fs/read_text_file` / `fs/write_text_file` from the unsaved buffers it holds,
 and keeps each thread in `threads/<id>.json`. Each change to a thread is a
 `scry-core/src/transcript.rs` `Change` that the server applies and sends to attached clients,
-which apply the same one. `agent_panel.rs` draws the threads, the prompt box with `@` and `/`
+which apply the same one. Commands an agent runs through ACP's `terminal/*` run in server
+terminals that belong to its thread; the panel shows their last lines live in the tool call (a
+read-only `TerminalView`), with Open in Pane for the whole terminal. `agent_panel.rs` draws the threads, the prompt box with `@` and `/`
 completion, and the plan approval flow; the layout keeps which threads a project shows. Without
 a daemon the app runs the same server in-process.
 

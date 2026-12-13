@@ -33,10 +33,6 @@ impl Pty {
         agent: Option<&str>,
         env: &[(String, String)],
     ) -> Result<(Pty, mpsc::UnboundedReceiver<Vec<u8>>), String> {
-        let pair = native_pty_system()
-            .openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
-            .map_err(|e| format!("couldn't open a pty: {e}"))?;
-
         let shell = login_shell();
         let mut command = CommandBuilder::new(&shell);
         command.arg("-l");
@@ -49,8 +45,33 @@ impl Pty {
         for (key, value) in env {
             command.env(key, value);
         }
+        Pty::start(command, (cols, rows))
+    }
 
-        let child = pair.slave.spawn_command(command).map_err(|e| format!("couldn't start {shell}: {e}"))?;
+    /// Opens a PTY and runs `program args` in it directly, with no shell (an agent's command,
+    /// spec 14.2), in `cwd` with `env` added.
+    pub fn command(
+        cwd: &Path,
+        (cols, rows): (u16, u16),
+        program: &str,
+        args: &[String],
+        env: &[(String, String)],
+    ) -> Result<(Pty, mpsc::UnboundedReceiver<Vec<u8>>), String> {
+        let mut command = CommandBuilder::new(program);
+        command.args(args);
+        command.cwd(cwd);
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        Pty::start(command, (cols, rows))
+    }
+
+    fn start(command: CommandBuilder, (cols, rows): (u16, u16)) -> Result<(Pty, mpsc::UnboundedReceiver<Vec<u8>>), String> {
+        let program = command.get_argv().first().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        let pair = native_pty_system()
+            .openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
+            .map_err(|e| format!("couldn't open a pty: {e}"))?;
+        let child = pair.slave.spawn_command(command).map_err(|e| format!("couldn't start {program}: {e}"))?;
         drop(pair.slave);
         let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
         let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
@@ -77,6 +98,15 @@ impl Pty {
             .map_err(|e| e.to_string())?;
 
         Ok((Pty { writer, master: pair.master, child }, rx))
+    }
+
+    /// How the process ended, once it has: its exit code, or the signal that ended it.
+    pub fn exit_status(&mut self) -> Option<(Option<u32>, Option<String>)> {
+        let status = self.child.try_wait().ok()??;
+        Some(match status.signal() {
+            Some(signal) => (None, Some(signal.to_string())),
+            None => (Some(status.exit_code()), None),
+        })
     }
 
     /// Kills the shell now (dropping it does too); its output stream then ends.

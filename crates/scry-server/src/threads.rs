@@ -14,7 +14,8 @@ use std::time::Duration;
 
 use agent_client_protocol::v1::Responder;
 use agent_client_protocol::v1::schema::{
-    ReadTextFileResponse, RequestPermissionOutcome, RequestPermissionResponse, SelectedPermissionOutcome, WriteTextFileResponse,
+    CreateTerminalResponse, KillTerminalResponse, ReadTextFileResponse, ReleaseTerminalResponse, RequestPermissionOutcome, RequestPermissionResponse,
+    SelectedPermissionOutcome, TerminalExitStatus, TerminalId, TerminalOutputResponse, WaitForTerminalExitResponse, WriteTextFileResponse,
 };
 use futures::StreamExt as _;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
@@ -25,11 +26,14 @@ use scry_core::transcript::{Change, ThreadStatus, Transcript, is_replayed, slice
 use scry_proto::{Event, Frame, ServerMessage, ThreadInfo, ThreadSnapshot};
 use serde::{Deserialize, Serialize};
 
-use crate::acp::{AgentCommand, AgentEvent, Process, Session};
+use crate::acp::{AgentCommand, AgentEvent, Process, Session, TerminalCall};
+use crate::terminal::{AgentRun, ExitStatus, TerminalHandle};
 use crate::{Outbox, Shared};
 
 /// How long after a change a thread is written.
 const SAVE_DELAY: Duration = Duration::from_millis(500);
+/// The size an agent's terminal starts at, until a client shows it and resizes it.
+const AGENT_TERMINAL_SIZE: (u16, u16) = (120, 30);
 
 pub(crate) struct Threads {
     /// Where threads are kept (none: in memory only, for tests).
@@ -73,6 +77,8 @@ struct State {
     follow_up: Option<(String, Vec<PathBuf>)>,
     /// Attached clients, by connection id.
     subscribers: HashMap<u64, Outbox>,
+    /// The terminals its agent made (`terminal/create`), kept until the thread closes.
+    terminals: Vec<u64>,
 }
 
 /// A thread as kept on disk.
@@ -131,8 +137,15 @@ impl Threads {
         });
     }
 
+    /// Keeps the agents a client found, by name: a newer one of a name replaces the older, and
+    /// agents another client found stay startable (clients' configs can differ).
     pub(crate) fn remember_agents(&self, agents: &[AgentSpec]) {
-        *self.agents.lock().unwrap() = Some(agents.to_vec());
+        let mut known = self.agents.lock().unwrap();
+        let known = known.get_or_insert_with(Vec::new);
+        for agent in agents {
+            known.retain(|a| a.name != agent.name);
+            known.push(agent.clone());
+        }
     }
 
     /// The agent named `name`, among those last found (looked for now if never).
@@ -259,6 +272,7 @@ impl State {
             next_request: 1,
             follow_up: None,
             subscribers: HashMap::new(),
+            terminals: Vec::new(),
         }
     }
 
@@ -410,6 +424,7 @@ pub(crate) fn stop(shared: &Shared, id: u64) -> Result<(), String> {
     let mut state = thread.state.lock().unwrap();
     state.stop_agent(id);
     state.set_status(id, ThreadStatus::Saved);
+    kill_terminals(shared, &state.terminals, false);
     drop(state);
     shared.threads.saved_later(id);
     shared.notify();
@@ -420,7 +435,10 @@ pub(crate) fn stop(shared: &Shared, id: u64) -> Result<(), String> {
 pub(crate) fn close(shared: &Shared, id: u64) -> Result<(), String> {
     let thread = shared.threads.get(id)?;
     shared.threads.forget(id);
-    thread.state.lock().unwrap().stop_agent(id);
+    let mut state = thread.state.lock().unwrap();
+    state.stop_agent(id);
+    kill_terminals(shared, &std::mem::take(&mut state.terminals), true);
+    drop(state);
     shared.broadcast(Event::ThreadClosed { id });
     shared.notify();
     Ok(())
@@ -505,6 +523,7 @@ fn on_event(shared: &Arc<Shared>, thread: &Thread, run: u64, event: AgentEvent) 
             };
             return;
         }
+        AgentEvent::Terminal(call) => return terminal_call(shared, thread, call),
         event => event,
     };
     let mut state = thread.state.lock().unwrap();
@@ -545,10 +564,11 @@ fn on_event(shared: &Arc<Shared>, thread: &Thread, run: u64, event: AgentEvent) 
             state.responders.clear();
             state.emit(id, Change::End);
             state.set_status(id, ThreadStatus::Ended(why));
+            kill_terminals(shared, &state.terminals, false);
             drop(state);
             shared.notify();
         }
-        AgentEvent::ReadFile { .. } | AgentEvent::WriteFile { .. } => unreachable!("answered above"),
+        AgentEvent::ReadFile { .. } | AgentEvent::WriteFile { .. } | AgentEvent::Terminal(_) => unreachable!("answered above"),
     }
 }
 
@@ -568,4 +588,97 @@ fn write_for_agent(shared: &Shared, path: &Path, text: &str) -> Result<(), Strin
     shared.notify();
     shared.broadcast(Event::FileWritten { path: path.to_path_buf() });
     Ok(())
+}
+
+// MARK: Terminals (`terminal/*`, 4.9)
+
+/// Answers an agent's terminal request. Waiting for an exit gets its own thread, so the agent's
+/// other events go on meanwhile.
+fn terminal_call(shared: &Arc<Shared>, thread: &Thread, call: TerminalCall) {
+    let error = |e: String| agent_client_protocol::Error::internal_error().data(e);
+    let _ = match call {
+        TerminalCall::Create(request, responder) => {
+            let env: Vec<(String, String)> = request.env.into_iter().map(|v| (v.name, v.value)).collect();
+            let cwd = request.cwd.unwrap_or_else(|| thread.cwd.clone());
+            let run = AgentRun { thread: thread.id, program: &request.command, args: &request.args, env: &env, output_limit: request.output_byte_limit };
+            match create_terminal(shared, thread, &cwd, run) {
+                Ok(id) => responder.respond(CreateTerminalResponse::new(TerminalId::new(id.to_string()))),
+                Err(e) => responder.respond_with_error(error(e)),
+            }
+        }
+        TerminalCall::Output(request, responder) => match terminal_of(shared, thread, &request.terminal_id).and_then(|t| t.output()) {
+            Ok(output) => responder.respond(TerminalOutputResponse::new(output.text, output.truncated).exit_status(output.exit.map(exit_status))),
+            Err(e) => responder.respond_with_error(error(e)),
+        },
+        TerminalCall::WaitForExit(request, responder) => match terminal_of(shared, thread, &request.terminal_id) {
+            Ok(terminal) => {
+                std::thread::spawn(move || {
+                    let _ = match terminal.wait_for_exit() {
+                        Ok(status) => responder.respond(WaitForTerminalExitResponse::new(exit_status(status))),
+                        Err(e) => responder.respond_with_error(error(e)),
+                    };
+                });
+                Ok(())
+            }
+            Err(e) => responder.respond_with_error(error(e)),
+        },
+        // Killed, it stays (ended) for the thread to show; released, too, until the thread closes.
+        TerminalCall::Kill(request, responder) => match terminal_of(shared, thread, &request.terminal_id) {
+            Ok(terminal) => {
+                terminal.kill();
+                responder.respond(KillTerminalResponse::new())
+            }
+            Err(e) => responder.respond_with_error(error(e)),
+        },
+        TerminalCall::Release(request, responder) => match terminal_of(shared, thread, &request.terminal_id) {
+            Ok(terminal) => {
+                terminal.kill();
+                responder.respond(ReleaseTerminalResponse::new())
+            }
+            Err(e) => responder.respond_with_error(error(e)),
+        },
+    };
+}
+
+/// Starts an agent's command in a server terminal under the thread's project (4.7), the thread's.
+fn create_terminal(shared: &Arc<Shared>, thread: &Thread, cwd: &Path, run: AgentRun) -> Result<u64, String> {
+    let id = shared.next_id();
+    let weak = Arc::downgrade(shared);
+    let on_exit = move || {
+        if let Some(shared) = weak.upgrade() {
+            shared.notify();
+        }
+    };
+    let terminal = TerminalHandle::run(id, &thread.root, cwd, AGENT_TERMINAL_SIZE, run, on_exit)?;
+    shared.terminals.lock().unwrap().insert(id, Arc::new(terminal));
+    thread.state.lock().unwrap().terminals.push(id);
+    shared.notify();
+    Ok(id)
+}
+
+/// The thread's terminal of that id (an agent only reaches its own thread's).
+fn terminal_of(shared: &Shared, thread: &Thread, id: &TerminalId) -> Result<Arc<TerminalHandle>, String> {
+    let missing = || format!("no terminal {}", id.0);
+    let id: u64 = id.0.parse().map_err(|_| missing())?;
+    if !thread.state.lock().unwrap().terminals.contains(&id) {
+        return Err(missing());
+    }
+    shared.terminals.lock().unwrap().get(&id).cloned().ok_or_else(missing)
+}
+
+/// Stops a thread's terminals that still run; `forget` lets go of them too (the thread closed).
+fn kill_terminals(shared: &Shared, ids: &[u64], forget: bool) {
+    let mut terminals = shared.terminals.lock().unwrap();
+    for id in ids {
+        let terminal = if forget { terminals.remove(id) } else { terminals.get(id).cloned() };
+        if let Some(terminal) = terminal.filter(|t| t.running()) {
+            terminal.kill();
+        }
+    }
+    drop(terminals);
+    shared.notify();
+}
+
+fn exit_status(status: ExitStatus) -> TerminalExitStatus {
+    TerminalExitStatus::new().exit_code(status.code).signal(status.signal)
 }

@@ -4,7 +4,7 @@
 //! do back as requests. It draws the transcript: replies as markdown, thinking, tool calls, plans,
 //! permission requests, and plans to approve or edit (14.3).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use agent_client_protocol::v1::schema::{PermissionOptionKind, PlanEntryStatus, ToolCallStatus, ToolKind};
@@ -30,6 +30,7 @@ use crate::connection::{ThreadNotice, ThreadUpdate};
 use crate::icons::{self, icon};
 use crate::project::Project;
 use crate::settings::Settings;
+use crate::terminal::TerminalView;
 use crate::theme::Theme;
 
 pub struct AgentPanel {
@@ -66,6 +67,8 @@ pub struct AgentPanel {
     cwd: PathBuf,
     /// Long code blocks in replies the user opened: (thread, entry, block).
     expanded_code: HashSet<(u64, usize, usize)>,
+    /// Previews of the terminals agents' commands run in (spec 14.2), by server terminal id.
+    terminals: HashMap<u64, Entity<TerminalView>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,6 +163,7 @@ impl AgentPanel {
             _files: None,
             cwd: backend.root().to_path_buf(),
             expanded_code: HashSet::new(),
+            terminals: HashMap::new(),
         };
         panel.resolve_agents(cx);
         panel.listen(window, cx);
@@ -465,6 +469,11 @@ impl AgentPanel {
 
     pub fn thread(&self) -> Option<&Thread> {
         self.threads.get(self.active?)
+    }
+
+    #[cfg(test)]
+    pub fn terminal_preview(&self, id: u64) -> Option<Entity<TerminalView>> {
+        self.terminals.get(&id).cloned()
     }
 
     fn thread_mut(&mut self) -> Option<&mut Thread> {
@@ -828,6 +837,7 @@ impl Focusable for AgentPanel {
 impl Render for AgentPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.global::<Theme>().clone();
+        self.make_previews(cx);
         div()
             .id("agent-panel")
             .key_context("AgentPanel")
@@ -1223,6 +1233,23 @@ impl AgentPanel {
     /// A tool call the way Claude Code prints one: `● Bash(git status)`, and under it `⎿` and the
     /// output, folded to a few lines until clicked. Edits show their diff the same way.
     #[allow(clippy::too_many_arguments)]
+    /// A preview for each terminal the shown thread's commands run in, made once (spec 14.2).
+    fn make_previews(&mut self, cx: &mut Context<Self>) {
+        let Some(thread) = self.active.and_then(|i| self.threads.get(i)) else { return };
+        let ids: Vec<u64> = thread
+            .transcript
+            .entries
+            .iter()
+            .filter_map(|e| if let Entry::Tool(tool) = e { Some(tool.terminals.iter().copied()) } else { None })
+            .flatten()
+            .filter(|id| !self.terminals.contains_key(id))
+            .collect();
+        for id in ids {
+            let backend = self.backend.clone();
+            self.terminals.insert(id, cx.new(|cx| TerminalView::agent(backend, id, true, cx)));
+        }
+    }
+
     fn render_tool(&self, thread: u64, i: usize, tool: &Tool, open: bool, cwd: &Path, code_font: &SharedString, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let dot: Hsla = match tool.status {
             ToolCallStatus::Completed => theme.git_added.into(),
@@ -1274,6 +1301,26 @@ impl AgentPanel {
                 budget = budget.saturating_sub(used);
             }
         }
+        // A command running in a terminal: its last lines, live, and Open in Pane (spec 14.2).
+        for (k, &id) in tool.terminals.iter().enumerate() {
+            let Some(preview) = self.terminals.get(&id) else { continue };
+            let open_pane = div()
+                .id(entry_id("tool-terminal", thread, i, k))
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_1()
+                .text_size(px(11.))
+                .text_color(theme.description)
+                .cursor_pointer()
+                .hover(|s| s.text_color(theme.foreground))
+                .child(icon(icons::TERMINAL, 12.))
+                .child("Open in Pane")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.project.update(cx, |project, cx| project.open_agent_terminal(id, window, cx)).ok();
+                }));
+            result = result.child(div().flex().flex_col().gap_1().min_w_0().child(preview.clone()).child(open_pane));
+        }
         if !tool.text.is_empty() {
             let text: String = if open {
                 tool.text.chars().take(TOOL_MAX_CHARS).collect()
@@ -1301,7 +1348,7 @@ impl AgentPanel {
                     .on_click(cx.listener(move |this, _, _, cx| toggle(this, cx))),
             );
         }
-        let has_result = !tool.text.is_empty() || !tool.diffs.is_empty();
+        let has_result = !tool.text.is_empty() || !tool.diffs.is_empty() || !tool.terminals.is_empty();
 
         div()
             .group(group)
@@ -1768,6 +1815,7 @@ mod tests {
             status: ToolCallStatus::Completed,
             text: String::new(),
             diffs: Vec::new(),
+            terminals: Vec::new(),
             raw_input: Some(raw),
         };
         let cwd = Path::new("/p");

@@ -585,6 +585,16 @@ impl Backend {
     /// screen and scrollback (4.7).
     pub fn attach_terminal(&self, id: u64) -> Result<(TerminalChannel, UnboundedReceiver<TerminalOutput>), String> {
         let connection = self.connection().ok_or("Only a server's terminals can be attached")?;
+        self.attach_terminal_on(connection, id)
+    }
+
+    /// Attaches to the terminal an agent's command runs in (spec 14.2), on the server its
+    /// threads run on (the app's in-process one with no daemon).
+    pub fn attach_agent_terminal(&self, id: u64) -> Result<(TerminalChannel, UnboundedReceiver<TerminalOutput>), String> {
+        self.attach_terminal_on(self.threads()?, id)
+    }
+
+    fn attach_terminal_on(&self, connection: Arc<Connection>, id: u64) -> Result<(TerminalChannel, UnboundedReceiver<TerminalOutput>), String> {
         let (updates_tx, mut updates) = unbounded();
         connection.route_terminal(id, updates_tx);
         if let Err(e) = self.blocking::<()>(&connection, Request::TerminalAttach { id }) {

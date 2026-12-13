@@ -179,6 +179,9 @@ pub struct Buffer {
 pub struct TerminalInfo {
     pub id: u64,
     pub root: PathBuf,
+    /// The agent thread whose command it runs (4.9): shown in that thread, not as a tab.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<u64>,
 }
 
 /// A file or folder dropped from Finder, read on the client (4.5): its entries as paths inside it
@@ -581,7 +584,7 @@ mod tests {
             server_version: VERSION.into(),
             layout: Some("active = 1\n".into()),
             buffers: vec![Buffer { path: root.join("a"), text: "x".into() }],
-            terminals: vec![TerminalInfo { id: 9, root: root.clone() }],
+            terminals: vec![TerminalInfo { id: 9, root: root.clone(), thread: None }, TerminalInfo { id: 10, root: root.clone(), thread: Some(3) }],
             threads: vec![ThreadInfo { id: 5, root: root.clone(), agent: "Claude".into(), title: "t".into(), status: ThreadStatus::Ended("gone".into()) }],
         }));
         let snapshot = ThreadSnapshot {

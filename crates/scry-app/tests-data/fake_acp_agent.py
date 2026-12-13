@@ -3,7 +3,9 @@
 On a prompt it reads a file through the client (fs/read_text_file), streams a markdown reply in
 two chunks and a plan, then asks to leave planning (an ExitPlanMode-like permission request)
 and ends the turn with what was chosen. A prompt `write <path>` writes the file through the
-client instead (fs/write_text_file) and ends the turn. `pid` replies with its process id, and
+client instead (fs/write_text_file) and ends the turn. `run <limit> <command>` runs the command
+in a client terminal (terminal/*, with GREETING=hi), shows it in a tool call, waits for it, and
+replies with its exit code and output (at most `limit` bytes). `pid` replies with its process id, and
 `exit` exits. Each session it makes has its own id and each prompt runs on its own thread, so
 threads can share it as they share a real agent.
 """
@@ -51,6 +53,18 @@ def turn(id, params):
         os._exit(0)
     if prompt == "pid":
         say(session, "pid %d" % os.getpid())
+    elif prompt.startswith("run "):
+        _, limit, command = prompt.split(" ", 2)
+        created = request("terminal/create", {"sessionId": session, "command": "/bin/sh", "args": ["-c", command],
+                                               "env": [{"name": "GREETING", "value": "hi"}], "outputByteLimit": int(limit)})
+        terminal = created["result"]["terminalId"]
+        update(session, {"sessionUpdate": "tool_call", "toolCallId": "run-" + terminal, "title": command, "kind": "execute",
+                         "status": "in_progress", "content": [{"type": "terminal", "terminalId": terminal}]})
+        exited = request("terminal/wait_for_exit", {"sessionId": session, "terminalId": terminal})["result"]
+        output = request("terminal/output", {"sessionId": session, "terminalId": terminal})["result"]
+        request("terminal/release", {"sessionId": session, "terminalId": terminal})
+        update(session, {"sessionUpdate": "tool_call_update", "toolCallId": "run-" + terminal, "status": "completed"})
+        say(session, "terminal %s exit %s%s: %s" % (terminal, exited.get("exitCode"), " truncated" if output["truncated"] else "", output["output"]))
     elif prompt.startswith("write "):
         request("fs/write_text_file", {"sessionId": session, "path": prompt[6:], "content": "written by the agent\n"})
         say(session, "wrote it")

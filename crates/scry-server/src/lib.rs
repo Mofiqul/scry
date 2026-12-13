@@ -117,7 +117,7 @@ impl Shared {
             .lock()
             .unwrap()
             .values()
-            .map(|t| TerminalInfo { id: t.id, root: t.root.clone() })
+            .map(|t| TerminalInfo { id: t.id, root: t.root.clone(), thread: t.thread })
             .collect();
         terminals.sort_by_key(|t| t.id);
         Welcome {
@@ -261,7 +261,8 @@ impl Server {
                 break;
             }
             let is_idle = lifecycle.connections == 0
-                && self.shared.terminals.lock().unwrap().is_empty()
+                // An agent's terminal that has ended is only kept for its thread to show.
+                && self.shared.terminals.lock().unwrap().values().all(|t| !t.running())
                 && self.shared.buffers.lock().unwrap().is_empty()
                 && !self.shared.threads.busy();
             let now = Instant::now();
@@ -576,7 +577,13 @@ impl Connection {
                 ok(())
             }
             Request::TerminalKill { id } => {
-                let terminal = self.shared.terminals.lock().unwrap().remove(&id);
+                // An agent's terminal stays, ended, for its thread to show (4.9).
+                let mut terminals = self.shared.terminals.lock().unwrap();
+                let terminal = match terminals.get(&id) {
+                    Some(t) if t.thread.is_some() => Some(t.clone()),
+                    _ => terminals.remove(&id),
+                };
+                drop(terminals);
                 if let Some(terminal) = terminal {
                     terminal.kill();
                 }

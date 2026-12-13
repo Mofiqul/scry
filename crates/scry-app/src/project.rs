@@ -2284,6 +2284,8 @@ impl Project {
             Layout::Group(id) => {
                 let saved = self.group_by(*id).and_then(|g| g.tabs.active_tab()).and_then(|tab| match &tab.item {
                     EditorItem::File(editor) if !tab.preview => Some(SavedTab::File { file: editor.read(cx).path.clone() }),
+                    // An agent's command's terminal belongs to its thread, not the layout (14.2).
+                    EditorItem::Terminal(terminal) if terminal.read(cx).is_agent_terminal() => None,
                     EditorItem::Terminal(terminal) => Some(SavedTab::Terminal { terminal: terminal.read(cx).running_server_id() }),
                     _ => None,
                 });
@@ -2707,6 +2709,25 @@ impl Project {
                 let _ = editor.update(cx, |e, cx| e.save(cx));
             }
         }
+    }
+
+    /// Open in Pane (spec 14.2): an agent's command's terminal in a pane right of the focused
+    /// one, to watch, scroll, type into or stop; its pane is focused if it's already open.
+    pub fn open_agent_terminal(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let key = format!("agent-terminal:{id}");
+        if let Some(pane) = self.pane_with(&key) {
+            self.activate_group(pane, cx);
+            self.focus_editor_area(window, cx);
+            return;
+        }
+        let terminal = cx.new(|cx| TerminalView::agent(self.backend.clone(), id, false, cx));
+        self.watch_terminal(terminal.clone(), cx);
+        let pane = self.split_empty(Axis::Row, window, cx);
+        if let Some(group) = self.group_by_mut(pane) {
+            group.tabs.open(key, false, || EditorItem::Terminal(terminal.clone()));
+        }
+        self.after_tab_change(cx);
+        terminal.update(cx, |t, cx| t.focus(window, cx));
     }
 
     /// An agent wrote `abs`: open editors showing it look at the disk again.
@@ -4084,6 +4105,70 @@ mod tests {
         vcx.simulate_keystrokes("cmd-c");
         let copied = vcx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()));
         assert_eq!(copied.as_deref(), Some("Hello selectable world"));
+        drop(vcx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn an_agents_command_shows_live_in_its_thread_and_opens_in_a_pane(cx: &mut TestAppContext) {
+        use crate::agent_panel::{Entry, Status};
+        let (project, mut vcx, dir) = project(cx, "agent-terminal");
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests-data/fake_acp_agent.py");
+        let panel = vcx.update(|_, cx| {
+            cx.global_mut::<crate::settings::Settings>().config.agents =
+                vec![scry_core::AgentConfig { name: "Fake".into(), command: "python3".into(), args: vec![script.into()], env: Default::default() }];
+            let panel = project.read(cx).agent_panel.clone();
+            panel.update(cx, |p, cx| p.resolve_agents(cx));
+            panel
+        });
+        let wait_for = |vcx: &mut VisualTestContext, what: &str, done: &dyn Fn(&mut VisualTestContext) -> bool| {
+            for _ in 0..200 {
+                vcx.update(|window, _| window.refresh());
+                vcx.run_until_parked();
+                if done(vcx) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            panic!("timed out waiting for {what}");
+        };
+        wait_for(&mut vcx, "agents", &|vcx| vcx.update(|_, cx| panel.read(cx).agents().is_some_and(|a| a.iter().any(|a| a.name == "Fake"))));
+        let fake = vcx.update(|_, cx| panel.read(cx).agents().unwrap().iter().find(|a| a.name == "Fake").cloned().unwrap());
+        vcx.update(|window, cx| panel.update(cx, |p, cx| p.new_thread(fake, window, cx)));
+        wait_for(&mut vcx, "the session", &|vcx| vcx.update(|_, cx| panel.read(cx).thread().is_some_and(|t| t.status == Status::Idle)));
+        vcx.update(|window, cx| project.update(cx, |p, cx| p.focus_agent(window, cx)));
+
+        // The agent runs a command in a terminal (spec 14.2): its tool call shows it live.
+        let command = "run 1000 printf 'line %s\\n' 1 2 3 4 5 6 7 8 9 10 11 12; sleep 3";
+        vcx.update(|window, cx| panel.update(cx, |p, cx| p.send_text(command, window, cx)));
+        let terminal = |vcx: &mut VisualTestContext| {
+            vcx.update(|_, cx| {
+                panel.read(cx).thread().and_then(|t| t.transcript.entries.iter().find_map(|e| if let Entry::Tool(tool) = e { tool.terminals.first().copied() } else { None }))
+            })
+        };
+        wait_for(&mut vcx, "the command's tool call", &|vcx| terminal(vcx).is_some());
+        let id = terminal(&mut vcx).unwrap();
+        wait_for(&mut vcx, "its lines in the preview", &|vcx| {
+            vcx.update(|_, cx| panel.read(cx).terminal_preview(id)).is_some_and(|preview| vcx.update(|_, cx| preview.update(cx, |t, _| t.screen_text().contains("line 12"))))
+        });
+
+        // Open in Pane: the whole terminal beside, once; it isn't kept in the layout.
+        vcx.update(|window, cx| project.update(cx, |p, cx| p.open_agent_terminal(id, window, cx)));
+        let panes = vcx.update(|_, cx| project.read(cx).space().layout.groups().len());
+        vcx.update(|window, cx| project.update(cx, |p, cx| p.open_agent_terminal(id, window, cx)));
+        vcx.update(|_, cx| {
+            let p = project.read(cx);
+            assert_eq!(p.space().layout.groups().len(), panes, "focused again, not opened twice");
+            assert!(matches!(p.active_item(), Some(EditorItem::Terminal(t)) if t.read(cx).is_agent_terminal()));
+            let saved = format!("{:?}", p.tab_state(cx));
+            assert_eq!(saved.matches("Terminal {").count(), p.terminals().len() - 1, "the agent's terminal isn't saved: {saved}");
+        });
+
+        // Closing its pane leaves the command to the agent: it runs to its end.
+        vcx.update(|window, cx| project.update(cx, |p, cx| p.close_active_editor(window, cx)));
+        wait_for(&mut vcx, "the command's end", &|vcx| {
+            vcx.update(|_, cx| panel.read(cx).thread().is_some_and(|t| t.transcript.entries.iter().any(|e| matches!(e, Entry::Agent(a) if a.contains("exit 0:") && a.contains("line 12")))))
+        });
         drop(vcx);
         let _ = std::fs::remove_dir_all(&dir);
     }

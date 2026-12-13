@@ -299,3 +299,37 @@ fn an_agents_threads_share_its_process_and_its_exit_ends_them_all() {
     a.until(&mut client, "a in a new process", |t| t.status == ThreadStatus::Idle);
     assert_ne!(pid(&mut client, &mut a), first);
 }
+
+#[test]
+fn an_agent_runs_commands_in_server_terminals_its_thread_keeps() {
+    let dir = TempDir::new();
+    let server = Server::new(None);
+    let mut client = connect(&server);
+    let id = new_thread(&mut client, &dir.0);
+    let mut thread = Followed::attach(&mut client, id);
+    thread.until(&mut client, "the agent", |t| t.status == ThreadStatus::Idle);
+
+    // `terminal/create` runs the command (no shell of ours) in the thread's folder with the
+    // agent's variables; the agent waits for it and reads its output and exit status.
+    prompt(&mut client, id, "run 1000 echo \"$GREETING from $(pwd)\"; exit 3", false).unwrap();
+    thread.until(&mut client, "the run", |t| t.status == ThreadStatus::Idle && t.replies().contains("terminal "));
+    let reply = thread.replies();
+    assert!(reply.contains(&format!("exit 3: hi from {}", dir.0.display())), "{reply}");
+    let terminal: u64 = reply.rsplit("terminal ").next().unwrap().split(' ').next().unwrap().parse().unwrap();
+    // The tool call shows the terminal.
+    assert!(thread.transcript.entries.iter().any(|e| matches!(e, Entry::Tool(tool) if tool.terminals == [terminal])));
+
+    // Released, it's kept, ended, for the thread: listed as the thread's (not a tab) and attachable.
+    let other = Client::connect(&server);
+    assert!(other.welcome.terminals.iter().any(|t| t.id == terminal && t.thread == Some(id)));
+    let () = client.call(Request::TerminalAttach { id: terminal }).unwrap();
+
+    // Output past the agent's limit is cut from the front, and says so.
+    prompt(&mut client, id, "run 4 printf 'abcdefgh'", false).unwrap();
+    thread.until(&mut client, "the second run", |t| t.status == ThreadStatus::Idle && t.replies().contains("truncated"));
+    assert!(thread.replies().ends_with("exit 0 truncated: efgh"), "{}", thread.replies());
+
+    // Closing the thread lets its terminals go.
+    let () = client.call(Request::ThreadClose { id }).unwrap();
+    assert!(Client::connect(&server).welcome.terminals.is_empty());
+}

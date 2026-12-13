@@ -47,6 +47,9 @@ pub struct Tool {
     pub text: String,
     /// Edits: path, old text (none for a new file), new text.
     pub diffs: Vec<(PathBuf, Option<String>, String)>,
+    /// The server terminals its command runs in (`terminal/*`, 14.2), by id.
+    #[serde(default)]
+    pub terminals: Vec<u64>,
     pub raw_input: Option<serde_json::Value>,
 }
 
@@ -178,6 +181,7 @@ impl Transcript {
                     status: call.status,
                     text: String::new(),
                     diffs: Vec::new(),
+                    terminals: Vec::new(),
                     raw_input: call.raw_input,
                 };
                 set_content(&mut tool, &call.content);
@@ -352,6 +356,7 @@ fn restored_entry(saved: &SavedEntry) -> Entry {
             status: serde_json::from_value(serde_json::Value::String(status.clone())).unwrap_or(ToolCallStatus::Completed),
             text: text.clone(),
             diffs: Vec::new(),
+            terminals: Vec::new(),
             raw_input: raw_input.as_deref().and_then(|raw| serde_json::from_str(raw).ok()),
         }),
         SavedEntry::Notice { text } => Entry::Notice(text.clone()),
@@ -398,6 +403,13 @@ fn set_content(tool: &mut Tool, content: &[ToolCallContent]) {
         .iter()
         .filter_map(|c| match c {
             ToolCallContent::Diff(diff) => Some((diff.path.clone(), diff.old_text.clone(), diff.new_text.clone())),
+            _ => None,
+        })
+        .collect();
+    tool.terminals = content
+        .iter()
+        .filter_map(|c| match c {
+            ToolCallContent::Terminal(terminal) => terminal.terminal_id.0.parse().ok(),
             _ => None,
         })
         .collect();
@@ -530,6 +542,7 @@ mod tests {
             status: ToolCallStatus::Failed,
             text: "out".into(),
             diffs: Vec::new(),
+            terminals: Vec::new(),
             raw_input: Some(serde_json::json!({"command": "ls"})),
         };
         let entries = vec![Entry::User("u".into()), Entry::Agent("a".into()), Entry::Thought("t".into()), Entry::Tool(tool), Entry::Plan(Vec::new()), Entry::Notice("n".into())];

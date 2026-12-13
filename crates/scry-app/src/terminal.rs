@@ -93,9 +93,44 @@ pub struct TerminalView {
     /// new one after it's lost (6A.3).
     session_generation: u64,
     _reconnect: Option<Task<()>>,
+    /// An agent's command (spec 14.2): never restarted as a shell, and closing its view leaves it
+    /// to the agent.
+    agent_terminal: bool,
+    /// Drawn in the agent panel: its last lines, read-only, at the server's size.
+    preview: bool,
 }
 
+/// The size an agent's terminal starts at on the server (`threads.rs`).
+pub const AGENT_TERMINAL_SIZE: (u16, u16) = (120, 30);
+/// Rows an agent terminal's preview shows at most (spec 14.2).
+pub const PREVIEW_ROWS: usize = 10;
+
 impl TerminalView {
+    /// An agent's command's terminal on the server (spec 14.2): a read-only `preview` of its last
+    /// lines for the panel, or the whole terminal for a pane (watch, scroll, type, ⌃C).
+    pub fn agent(backend: Backend, id: u64, preview: bool, cx: &mut Context<Self>) -> Self {
+        let mut view = Self::new_idle(backend, cx);
+        view.agent_terminal = true;
+        view.preview = preview;
+        view.default_title = "command".into();
+        view.size = AGENT_TERMINAL_SIZE;
+        match attach(&view.backend, view.size, id, view.agent_terminal) {
+            Ok((session, output)) => {
+                view.run(session, output, cx);
+                if !preview {
+                    view.await_size();
+                }
+            }
+            Err(_) => view.error = Some("The command's terminal is gone (the server restarted).".into()),
+        }
+        view
+    }
+
+    /// Whether it shows an agent's command (not kept in the layout, spec 14.2).
+    pub fn is_agent_terminal(&self) -> bool {
+        self.agent_terminal
+    }
+
     pub fn new(backend: Backend, agent_command: Option<String>, cwd: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
         let mut view = Self::new_idle(backend, cx);
         view.agent_command = agent_command;
@@ -119,7 +154,7 @@ impl TerminalView {
     pub fn attach(backend: Backend, id: u64, agent_command: Option<String>, cx: &mut Context<Self>) -> Self {
         let mut view = Self::new_idle(backend, cx);
         view.agent_command = agent_command;
-        match attach(&view.backend, view.size, id) {
+        match attach(&view.backend, view.size, id, view.agent_terminal) {
             Ok((session, output)) => {
                 view.run(session, output, cx);
                 view.await_size();
@@ -136,6 +171,9 @@ impl TerminalView {
 
     /// Ends the shell on purpose (its tab or project is closing). Detaching just drops the view.
     pub fn kill(&mut self) {
+        if self.agent_terminal {
+            return;
+        }
         if let Some(session) = &mut self.session {
             session.channel.kill();
         }
@@ -175,6 +213,8 @@ impl TerminalView {
             _reader: None,
             session_generation: 0,
             _reconnect: None,
+            agent_terminal: false,
+            preview: false,
         }
     }
 
@@ -323,15 +363,18 @@ impl TerminalView {
     /// snapshot, or the exited message if the server no longer has it.
     fn reattach(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.session.as_ref().and_then(|s| s.channel.server_id()) else { return };
-        match attach(&self.backend, self.size, id) {
+        match attach(&self.backend, self.size, id, self.agent_terminal) {
             Ok((session, output)) => {
                 self.run(session, output, cx);
                 self.await_size();
             }
             Err(_) => {
+                let agent_terminal = self.agent_terminal;
                 if let Some(session) = &mut self.session {
                     session.exited = true;
-                    session.terminal.vt_write(b"\r\n\x1b[2m[The terminal ended while disconnected. Press Enter for a new shell.]\x1b[0m\r\n");
+                    if !agent_terminal {
+                        session.terminal.vt_write(b"\r\n\x1b[2m[The terminal ended while disconnected. Press Enter for a new shell.]\x1b[0m\r\n");
+                    }
                 }
                 cx.notify();
             }
@@ -389,7 +432,9 @@ impl TerminalView {
         }
         if exited && !session.exited {
             session.exited = true;
-            session.terminal.vt_write(b"\r\n\x1b[2m[Process exited. Press Enter to restart.]\x1b[0m\r\n");
+            if !self.agent_terminal {
+                session.terminal.vt_write(b"\r\n\x1b[2m[Process exited. Press Enter to restart.]\x1b[0m\r\n");
+            }
         }
         cx.notify();
     }
@@ -430,6 +475,9 @@ impl TerminalView {
     fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         let mods = &keystroke.modifiers;
+        if self.preview || (self.agent_terminal && self.session.as_ref().is_some_and(|s| s.exited)) {
+            return;
+        }
         if self.session.as_ref().is_some_and(|s| s.exited) {
             if keystroke.key == "enter" {
                 self.restart(cx);
@@ -790,12 +838,13 @@ fn attach(
     backend: &Backend,
     (cols, rows): (u16, u16),
     id: u64,
+    agent_terminal: bool,
 ) -> Result<(Session, futures::channel::mpsc::UnboundedReceiver<TerminalOutput>), String> {
     // Not measured yet: a default grid until the first frame resizes it.
     let (cols, rows) = if cols == 0 || rows == 0 { (80, 24) } else { (cols, rows) };
     let terminal = Terminal::new(TerminalOptions { cols, rows, ..Default::default() })
         .map_err(|e| format!("couldn't create the terminal: {e:?}"))?;
-    let (channel, output) = backend.attach_terminal(id)?;
+    let (channel, output) = if agent_terminal { backend.attach_agent_terminal(id)? } else { backend.attach_terminal(id)? };
     Ok((Session { terminal, channel, exited: false }, output))
 }
 
@@ -916,7 +965,42 @@ impl Render for TerminalView {
             .cursor_text();
 
         if let Some(error) = &self.error {
-            return root.child(div().text_color(theme.git_deleted).child(format!("Terminal failed to start: {error}")));
+            let error = if self.agent_terminal { error.clone() } else { format!("Terminal failed to start: {error}") };
+            return root.child(div().text_color(theme.git_deleted).child(error));
+        }
+
+        // In the agent panel: the last lines with something on them, at the server's size, as
+        // tall as they are (spec 14.2).
+        if self.preview {
+            let mut rows = self.screen_rows(&theme, false);
+            while rows.last().is_some_and(|r| r.text.trim().is_empty()) {
+                rows.pop();
+            }
+            let rows: Vec<GridRow> = rows.split_off(rows.len().saturating_sub(PREVIEW_ROWS));
+            let height = rows.len().max(1) as f32 * line_height + 2.0 * PADDING;
+            let (code_font, font_size) = (fonts.terminal_font(), px(fonts.terminal_size));
+            let symbol_font = fonts.symbol_fallbacks.first().map(|name| font(name.clone()));
+            let grid = canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| paint_grid(&rows, bounds.origin, cell_width, line_height, &code_font, symbol_font.as_ref(), font_size, window),
+            )
+            .absolute()
+            .top(px(PADDING))
+            .left(px(PADDING))
+            .right(px(PADDING))
+            .bottom(px(PADDING));
+            return div()
+                .id("terminal-preview")
+                .relative()
+                .w_full()
+                .h(px(height))
+                .overflow_hidden()
+                .rounded(px(6.))
+                .bg(theme.editor)
+                .font(fonts.terminal_font())
+                .text_size(px(fonts.terminal_size))
+                .line_height(px(line_height))
+                .child(grid);
         }
 
         // Fit the PTY to the panel: measure the available area each frame.
@@ -1373,7 +1457,7 @@ fn paint_cell_graphic(ch: char, cell: gpui::Bounds<Pixels>, color: Hsla, window:
 #[cfg(test)]
 impl TerminalView {
     /// The visible screen as plain text, one line per row.
-    fn screen_text(&mut self) -> String {
+    pub(crate) fn screen_text(&mut self) -> String {
         let Some(session) = &self.session else { return String::new() };
         let Ok(snapshot) = self.render_state.update(&session.terminal) else { return String::new() };
         let mut out = String::new();

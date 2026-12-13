@@ -322,7 +322,7 @@ fn an_agent_runs_commands_in_server_terminals_its_thread_keeps() {
     // Released, it's kept, ended, for the thread: listed as the thread's (not a tab) and attachable.
     let other = Client::connect(&server);
     assert!(other.welcome.terminals.iter().any(|t| t.id == terminal && t.thread == Some(id)));
-    let () = client.call(Request::TerminalAttach { id: terminal }).unwrap();
+    let _size: Option<(u16, u16)> = client.call(Request::TerminalAttach { id: terminal }).unwrap();
 
     // Output past the agent's limit is cut from the front, and says so.
     prompt(&mut client, id, "run 4 printf 'abcdefgh'", false).unwrap();

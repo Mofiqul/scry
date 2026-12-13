@@ -79,7 +79,7 @@ impl Connection {
     /// answers (5.1).
     pub fn connect_or_start(socket: &Path) -> Result<Arc<Connection>, String> {
         let stream = scry_server::connect_or_start(socket, || {
-            let exe = std::env::current_exe()?;
+            let exe = scry_server::daemon_executable()?;
             scry_server::start_detached(&exe, &["--server-daemon".as_ref(), socket.as_os_str()])
         })?;
         Self::handshake(stream)

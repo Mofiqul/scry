@@ -105,7 +105,7 @@ fn a_terminal_keeps_running_and_its_screen_comes_back_on_attach() {
     let id: u64 = client
         .call(Request::TerminalSpawn { root: dir.0.clone(), cwd: None, size: (80, 24), agent: Some("echo before_$((40+2)); sleep 30".into()) })
         .unwrap();
-    let () = client.call(Request::TerminalAttach { id }).unwrap();
+    let _size: Option<(u16, u16)> = client.call(Request::TerminalAttach { id }).unwrap();
     client.terminal_output_until(id, "before_42");
     let name = client.event(|e| matches!(e, Event::TerminalProcess { id: got, name: Some(_), .. } if *got == id));
     assert!(matches!(name, Event::TerminalProcess { .. }));
@@ -115,14 +115,14 @@ fn a_terminal_keeps_running_and_its_screen_comes_back_on_attach() {
     let mut client = Client::connect(&server);
     assert_eq!(client.welcome.terminals.iter().map(|t| t.id).collect::<Vec<_>>(), [id]);
     assert_eq!(client.welcome.terminals[0].root, dir.0);
-    let () = client.call(Request::TerminalAttach { id }).unwrap();
+    let _size: Option<(u16, u16)> = client.call(Request::TerminalAttach { id }).unwrap();
     let snapshot = client.terminal_output_until(id, "before_42");
     assert!(snapshot.contains("before_42"), "{snapshot}");
 
     let () = client.call(Request::TerminalResize { id, size: (100, 30) }).unwrap();
     let () = client.call(Request::TerminalKill { id }).unwrap();
     client.event(|e| matches!(e, Event::TerminalExited { id: got } if *got == id));
-    assert!(client.call::<()>(Request::TerminalAttach { id }).is_err());
+    assert!(client.call::<Option<(u16, u16)>>(Request::TerminalAttach { id }).is_err());
     assert!(Client::connect(&server).welcome.terminals.is_empty());
 }
 
@@ -132,7 +132,7 @@ fn terminal_input_reaches_the_shell() {
     let server = Server::new(None);
     let mut client = Client::connect(&server);
     let id: u64 = client.call(Request::TerminalSpawn { root: dir.0.clone(), cwd: None, size: (80, 24), agent: Some("cat".into()) }).unwrap();
-    let () = client.call(Request::TerminalAttach { id }).unwrap();
+    let _size: Option<(u16, u16)> = client.call(Request::TerminalAttach { id }).unwrap();
     Frame::Terminal { id, data: b"typed_input\r".to_vec() }.write_to(&mut client.writer).unwrap();
     client.terminal_output_until(id, "typed_input");
     let () = client.call(Request::TerminalKill { id }).unwrap();

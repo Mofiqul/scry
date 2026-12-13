@@ -57,6 +57,7 @@ impl Client {
         let mut child = Command::new(command)
             .args(args)
             .current_dir(root)
+            .env("PATH", super::Locator::system().server_path(command))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -125,11 +126,12 @@ impl Client {
     }
 
     /// The handshake: `initialize` (with what Scry supports), then `initialized`. Returns the
-    /// server's name if it gave one.
-    pub async fn initialize(&self, root: &Path) -> Result<Option<String>, LspError> {
+    /// server's name if it gave one. `watches_files`: Scry will report every file change under
+    /// `root` with [`Client::did_change_watched_files`], so the server needn't watch itself.
+    pub async fn initialize(&self, root: &Path, watches_files: bool) -> Result<Option<String>, LspError> {
         let root_uri = super::file_uri(root);
         let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let params = json!({
+        let mut params = json!({
             "processId": std::process::id(),
             "clientInfo": { "name": "Scry" },
             "rootUri": root_uri,
@@ -165,6 +167,10 @@ impl Client {
                     "workspaceEdit": { "documentChanges": true } }
             }
         });
+        if watches_files {
+            // Dynamic: servers register their globs (answered, then ignored: every change is sent).
+            params["capabilities"]["workspace"]["didChangeWatchedFiles"] = json!({ "dynamicRegistration": true });
+        }
         let result = self.request("initialize", params).await.map_err(|_| LspError("the server closed the connection".into()))??;
         let capabilities = result.get("capabilities").cloned().unwrap_or(Value::Null);
         *self.encoding.lock().unwrap() = Encoding::from_name(capabilities.get("positionEncoding").and_then(Value::as_str));
@@ -217,6 +223,17 @@ impl Client {
         self.notify("textDocument/didClose", json!({ "textDocument": { "uri": uri } }));
     }
 
+    /// Files changed on disk (`workspace/didChangeWatchedFiles`), as file URIs. All are sent as
+    /// changed (type 2): the watcher doesn't say how, and servers re-read each file, noticing a
+    /// creation or deletion themselves.
+    pub fn did_change_watched_files(&self, uris: &[String]) {
+        if uris.is_empty() {
+            return;
+        }
+        let changes: Vec<Value> = uris.iter().map(|uri| json!({ "uri": uri, "type": 2 })).collect();
+        self.notify("workspace/didChangeWatchedFiles", json!({ "changes": changes }));
+    }
+
     /// Polite shutdown; the process is killed when the client is dropped anyway.
     pub fn shutdown(&self) {
         let _ = self.request("shutdown", Value::Null);
@@ -228,6 +245,7 @@ impl Drop for Client {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.lock().unwrap().take() {
             self.notify("exit", Value::Null);
+            crate::process_tree::kill_tree(child.id() as libc::pid_t);
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -346,7 +364,7 @@ mod tests {
         let server = fake_server(theirs);
         let (client, mut events) = Client::connect(ours.try_clone().unwrap(), ours);
         futures::executor::block_on(async {
-            let name = client.initialize(Path::new("/tmp/repo")).await.unwrap();
+            let name = client.initialize(Path::new("/tmp/repo"), false).await.unwrap();
             assert_eq!(name.as_deref(), Some("fake-ls"));
             assert_eq!(client.encoding(), Encoding::Utf32);
             assert_eq!(client.completion_triggers(), [".", ":"]);
@@ -401,5 +419,86 @@ mod tests {
         let reply = client.request("textDocument/hover", Value::Null);
         drop(theirs);
         assert_eq!(futures::executor::block_on(reply).unwrap(), Err(LspError("the server exited".into())));
+    }
+
+    /// The real gopls (skipped where it isn't installed) in a new module: a new empty file,
+    /// opened and typed into, gets completions. Needs `go` on the server's PATH even when the
+    /// app's own PATH is Finder's minimal one; otherwise every file is "No active builds contain…".
+    #[test]
+    fn gopls_completes_in_a_new_file() {
+        use super::super::servers::{Locator, Resolution, resolve};
+        let Resolution::Found(server) = resolve("go", &HashMap::new(), &Locator::system()) else {
+            eprintln!("gopls not found: skipping");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("scry-gopls-new-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("cmd/wallet")).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        std::fs::write(dir.join("go.mod"), "module demo\n\ngo 1.21\n").unwrap();
+        let (client, _events) = Client::spawn(&server.command, &server.args, &dir).unwrap();
+        futures::executor::block_on(client.initialize(&dir, false)).unwrap();
+
+        let main = dir.join("cmd/wallet/main.go");
+        std::fs::write(&main, "").unwrap();
+        let uri = super::super::file_uri(&main);
+        client.did_open(&uri, "go", 1, "");
+        client.did_change(&uri, 2, "package main\n\nimport \"os\"\n\nfunc main() {\n\t_ = os.\n}\n");
+        let params = json!({ "textDocument": { "uri": uri }, "position": { "line": 5, "character": 8 } });
+        let result = futures::executor::block_on(client.request("textDocument/completion", params)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let labels: Vec<String> = result.unwrap().get("items").and_then(Value::as_array).into_iter().flatten()
+            .filter_map(|i| i.get("label").and_then(Value::as_str).map(str::to_string)).collect();
+        assert!(labels.iter().any(|l| l == "Stdout"), "{labels:?}");
+    }
+
+    /// The real gopls (skipped where it isn't installed) sees a package written outside the
+    /// editor (by a tool, a checkout) once it's told: the import error clears.
+    #[test]
+    fn gopls_sees_files_changed_on_disk() {
+        use super::super::servers::{Locator, Resolution, resolve};
+        use std::time::{Duration, Instant};
+        let Resolution::Found(server) = resolve("go", &HashMap::new(), &Locator::system()) else {
+            eprintln!("gopls not found: skipping");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("scry-gopls-watch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        std::fs::write(dir.join("go.mod"), "module demo\n\ngo 1.21\n").unwrap();
+        let text = "package main\n\nimport \"demo/util\"\n\nfunc main() { util.Helper() }\n";
+        std::fs::write(dir.join("main.go"), text).unwrap();
+        let (client, mut events) = Client::spawn(&server.command, &server.args, &dir).unwrap();
+        futures::executor::block_on(client.initialize(&dir, true)).unwrap();
+        let uri = super::super::file_uri(&dir.join("main.go"));
+        client.did_open(&uri, "go", 1, text);
+
+        // The latest diagnostics count for main.go, waiting up to `seconds` for `done`.
+        let mut count = None;
+        let mut wait = |done: &dyn Fn(usize) -> bool, seconds: u64| {
+            let deadline = Instant::now() + Duration::from_secs(seconds);
+            while Instant::now() < deadline && !count.is_some_and(done) {
+                match events.try_next() {
+                    Ok(Some(ServerEvent::Notification { method, params }))
+                        if method == "textDocument/publishDiagnostics" && params["uri"] == uri.as_str() =>
+                    {
+                        count = params["diagnostics"].as_array().map(Vec::len);
+                    }
+                    Ok(Some(_)) => {}
+                    _ => std::thread::sleep(Duration::from_millis(50)),
+                }
+            }
+            count
+        };
+        assert!(wait(&|n| n > 0, 30).is_some_and(|n| n > 0), "the missing package is an error");
+
+        std::fs::create_dir_all(dir.join("util")).unwrap();
+        let util = dir.join("util/util.go");
+        std::fs::write(&util, "package util\n\nfunc Helper() {}\n").unwrap();
+        client.did_change_watched_files(&[super::super::file_uri(&util)]);
+        let after = wait(&|n| n == 0, 30);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(after, Some(0), "the error cleared once gopls heard of util.go");
     }
 }

@@ -43,3 +43,9 @@ debug = false
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# Release with symbols, for `sample` / Instruments (e.g. idle-energy hunts).
+[profile.profiling]
+inherits = "release"
+strip = false
+debug = "line-tables-only"

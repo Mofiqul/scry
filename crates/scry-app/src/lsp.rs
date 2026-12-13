@@ -1,9 +1,9 @@
-//! Language servers in file tabs (spec Article 11): one server per project and command,
-//! started lazily; documents kept in sync (full text); diagnostics collected per file; and the
+//! Language servers in file tabs (spec Article 11): one server per command and root folder
+//! (the file's own project, 11.2), started lazily; documents kept in sync (full text); diagnostics collected per file; and the
 //! providers GPUI Kit's editor calls for completion, hover and go to definition.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -39,6 +39,8 @@ pub enum ServerState {
 
 struct Server {
     spec: ServerSpec,
+    /// The folder it runs in (11.2).
+    root: PathBuf,
     client: Option<Arc<Client>>,
     state: ServerState,
     /// `$/progress` operations still running (indexing…).
@@ -51,7 +53,7 @@ struct Server {
 #[derive(Clone, Debug)]
 enum LanguageServer {
     Resolving,
-    Server(String),
+    Found(ServerSpec),
     Disabled,
     Missing(Option<String>),
 }
@@ -63,6 +65,8 @@ struct Document {
     /// The latest text (sent on open once the server is ready).
     text: String,
     opened: bool,
+    /// Its server's folder (11.2), once found.
+    root: Option<PathBuf>,
 }
 
 pub struct LspManager {
@@ -71,13 +75,42 @@ pub struct LspManager {
     languages: HashMap<String, LanguageServer>,
     documents: HashMap<String, Document>,
     diagnostics: HashMap<String, Vec<lsp_types::Diagnostic>>,
+    /// Whether the project's watcher sees every change under the root (recursively): only then
+    /// do servers rely on Scry for file changes; otherwise they watch for themselves.
+    watches_files: bool,
 }
 
 impl EventEmitter<LspEvent> for LspManager {}
 
 impl LspManager {
-    pub fn new(backend: Backend) -> Self {
-        Self { backend, servers: HashMap::new(), languages: HashMap::new(), documents: HashMap::new(), diagnostics: HashMap::new() }
+    pub fn new(backend: Backend, watches_files: bool) -> Self {
+        Self { backend, servers: HashMap::new(), languages: HashMap::new(), documents: HashMap::new(), diagnostics: HashMap::new(), watches_files }
+    }
+
+    /// The project's watcher started or stopped covering the root. Servers learn it in
+    /// `initialize`, so running ones start again.
+    pub fn set_watches_files(&mut self, watches_files: bool, cx: &mut Context<Self>) {
+        if self.watches_files == watches_files {
+            return;
+        }
+        self.watches_files = watches_files;
+        if !self.servers.is_empty() {
+            self.restart_all(cx);
+        }
+    }
+
+    /// Files changed on disk (absolute paths, from the project's watcher): every running server
+    /// hears about them, so a new file, `go mod tidy` or a checkout is picked up.
+    pub fn files_changed(&self, paths: &[std::path::PathBuf]) {
+        if !self.watches_files {
+            return;
+        }
+        for server in self.servers.values().filter(|s| s.state == ServerState::Ready) {
+            if let Some(client) = &server.client {
+                let uris: Vec<String> = paths.iter().filter(|p| p.starts_with(&server.root)).map(|p| file_uri(p)).collect();
+                client.did_change_watched_files(&uris);
+            }
+        }
     }
 
     // MARK: Documents
@@ -86,9 +119,21 @@ impl LspManager {
     pub fn open(&mut self, path: &Path, language: &str, text: String, cx: &mut Context<Self>) {
         let uri = file_uri(path);
         let language_id = servers::language_id(language, &path.to_string_lossy());
-        self.documents.insert(uri.clone(), Document { language: language.to_string(), language_id, version: 1, text, opened: false });
+        self.documents.insert(uri.clone(), Document { language: language.to_string(), language_id, version: 1, text, opened: false, root: None });
         self.ensure_language(language, cx);
-        self.flush_opens(cx);
+        // Its server's folder, found alongside the server.
+        let root = self.backend.language_root(language.to_string(), path.to_path_buf());
+        cx.spawn(async move |this, cx| {
+            let root = root.await;
+            this.update(cx, |this, cx| {
+                if let Some(document) = this.documents.get_mut(&uri) {
+                    document.root = Some(root);
+                    this.flush_opens(cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// The text changed (full sync).
@@ -123,7 +168,7 @@ impl LspManager {
         let uri = file_uri(path);
         if let Some(document) = self.documents.remove(&uri)
             && document.opened
-            && let Some(client) = self.client_for_language(&document.language)
+            && let Some(client) = self.client_for(&document)
         {
             client.did_close(&uri);
         }
@@ -156,14 +201,17 @@ impl LspManager {
         })
     }
 
-    /// The status bar text for a language's server, if it has (or wanted) one.
-    pub fn status(&self, language: &str) -> Option<String> {
-        match self.languages.get(language)? {
+    /// The status bar text for a file's server, if it has (or wanted) one.
+    pub fn status(&self, uri: &str) -> Option<String> {
+        let document = self.documents.get(uri)?;
+        match self.languages.get(&document.language)? {
             LanguageServer::Resolving => Some("Finding language server…".into()),
             LanguageServer::Disabled | LanguageServer::Missing(None) => None,
             LanguageServer::Missing(Some(reason)) => Some(reason.clone()),
-            LanguageServer::Server(key) => {
-                let server = self.servers.get(key)?;
+            LanguageServer::Found(_) => {
+                let Some(server) = self.server_key(document).and_then(|key| self.servers.get(&key)) else {
+                    return Some("Finding language server…".into());
+                };
                 Some(match &server.state {
                     ServerState::Starting => format!("{} starting…", server.spec.name),
                     ServerState::Ready if server.busy > 0 => format!("{} indexing…", server.spec.name),
@@ -176,13 +224,23 @@ impl LspManager {
 
     /// The running server for a file, with the position encoding it uses.
     pub fn client_for_uri(&self, uri: &str) -> Option<Arc<Client>> {
-        self.client_for_language(&self.documents.get(uri)?.language)
+        self.client_for(self.documents.get(uri)?)
     }
 
-    fn client_for_language(&self, language: &str) -> Option<Arc<Client>> {
-        let LanguageServer::Server(key) = self.languages.get(language)? else { return None };
-        let server = self.servers.get(key)?;
+    fn client_for(&self, document: &Document) -> Option<Arc<Client>> {
+        let server = self.servers.get(&self.server_key(document)?)?;
         (server.state == ServerState::Ready).then(|| server.client.clone()).flatten()
+    }
+
+    /// The document's server and its folder, once both are known.
+    fn server_for(&self, document: &Document) -> Option<(ServerSpec, PathBuf)> {
+        let LanguageServer::Found(spec) = self.languages.get(&document.language)? else { return None };
+        Some((spec.clone(), document.root.clone()?))
+    }
+
+    /// One server per command and folder (11.2).
+    fn server_key(&self, document: &Document) -> Option<String> {
+        self.server_for(document).map(|(spec, root)| key_for(&spec, &root))
     }
 
     /// Answers a server's `workspace/applyEdit`.
@@ -222,13 +280,7 @@ impl LspManager {
             let resolution = resolve.await;
             this.update(cx, |this, cx| {
                 let state = match resolution {
-                    Resolution::Found(spec) => {
-                        let key = spec.key();
-                        if !this.servers.contains_key(&key) {
-                            this.start(key.clone(), spec, cx);
-                        }
-                        LanguageServer::Server(key)
-                    }
+                    Resolution::Found(spec) => LanguageServer::Found(spec),
                     Resolution::Disabled => LanguageServer::Disabled,
                     Resolution::NotFound(reason) => LanguageServer::Missing(reason),
                 };
@@ -241,22 +293,23 @@ impl LspManager {
         .detach();
     }
 
-    fn start(&mut self, key: String, spec: ServerSpec, cx: &mut Context<Self>) {
+    fn start(&mut self, key: String, spec: ServerSpec, root: PathBuf, cx: &mut Context<Self>) {
         let restarts = self.servers.get(&key).map_or(0, |s| s.restarts);
-        let (client, events) = match self.backend.start_language_server(&spec) {
+        let (client, events) = match self.backend.start_language_server(&spec, &root) {
             Ok(pair) => pair,
             Err(error) => {
                 let state = ServerState::Failed(format!("couldn't start: {error}"));
-                self.servers.insert(key, Server { spec, client: None, state, busy: 0, restarts, _task: None });
+                self.servers.insert(key, Server { spec, root, client: None, state, busy: 0, restarts, _task: None });
                 return;
             }
         };
         let client = Arc::new(client);
-        let root = self.backend.root().to_path_buf();
+        let task_root = root.clone();
+        let watches_files = self.watches_files;
         let task_key = key.clone();
         let task_client = client.clone();
         let task = cx.spawn(async move |this, cx| {
-            let initialized = task_client.initialize(&root).await;
+            let initialized = task_client.initialize(&task_root, watches_files).await;
             this.update(cx, |this, cx| {
                 if let Some(server) = this.servers.get_mut(&task_key) {
                     server.state = match &initialized {
@@ -276,7 +329,7 @@ impl LspManager {
                 }
             }
         });
-        self.servers.insert(key, Server { spec, client: Some(client), state: ServerState::Starting, busy: 0, restarts, _task: Some(task) });
+        self.servers.insert(key, Server { spec, root, client: Some(client), state: ServerState::Starting, busy: 0, restarts, _task: Some(task) });
     }
 
     fn on_event(&mut self, key: &str, event: ServerEvent, cx: &mut Context<Self>) {
@@ -329,16 +382,18 @@ impl LspManager {
                 let Some(server) = self.servers.get_mut(key) else { return };
                 server.client = None;
                 server.busy = 0;
-                for document in self.documents.values_mut() {
-                    if matches!(self.languages.get(&document.language), Some(LanguageServer::Server(k)) if k == key) {
+                let served: Vec<String> =
+                    self.documents.iter().filter(|(_, d)| self.server_key(d).as_deref() == Some(key)).map(|(uri, _)| uri.clone()).collect();
+                for uri in served {
+                    if let Some(document) = self.documents.get_mut(&uri) {
                         document.opened = false;
                     }
                 }
                 let server = self.servers.get_mut(key).unwrap();
                 if server.restarts == 0 {
                     server.restarts = 1;
-                    let spec = server.spec.clone();
-                    self.start(key.to_string(), spec, cx);
+                    let (spec, root) = (server.spec.clone(), server.root.clone());
+                    self.start(key.to_string(), spec, root, cx);
                 } else {
                     server.state = ServerState::Failed("crashed".into());
                 }
@@ -347,13 +402,22 @@ impl LspManager {
         }
     }
 
-    /// Sends `didOpen` for documents whose server is now ready.
-    fn flush_opens(&mut self, _cx: &mut Context<Self>) {
+    /// Starts the servers documents now need, and sends `didOpen` for documents whose server
+    /// is ready.
+    fn flush_opens(&mut self, cx: &mut Context<Self>) {
+        let needed: Vec<(ServerSpec, PathBuf)> = self.documents.values().filter(|d| !d.opened).filter_map(|d| self.server_for(d)).collect();
+        for (spec, root) in needed {
+            let key = key_for(&spec, &root);
+            if !self.servers.contains_key(&key) {
+                self.start(key, spec, root, cx);
+                cx.emit(LspEvent::StateChanged);
+            }
+        }
         let ready: Vec<(String, Arc<Client>)> = self
             .documents
             .iter()
             .filter(|(_, d)| !d.opened)
-            .filter_map(|(uri, d)| self.client_for_language(&d.language).map(|c| (uri.clone(), c)))
+            .filter_map(|(uri, d)| self.client_for(d).map(|c| (uri.clone(), c)))
             .collect();
         for (uri, client) in ready {
             if let Some(document) = self.documents.get_mut(&uri) {
@@ -362,6 +426,11 @@ impl LspManager {
             }
         }
     }
+}
+
+/// A server's key: its command and folder (11.2).
+fn key_for(spec: &ServerSpec, root: &Path) -> String {
+    format!("{} @ {}", spec.key(), root.display())
 }
 
 // MARK: Editor providers
@@ -1095,7 +1164,7 @@ mod tests {
                 items.into_iter().map(|i| i.label).collect::<Vec<_>>()
             })
         };
-        futures::executor::block_on(client.initialize(&dir)).unwrap();
+        futures::executor::block_on(client.initialize(&dir, false)).unwrap();
         client.did_open(&file_uri(&dir.join("src/main.rs")), "rust", 1, saved);
         // Wait for indexing: retry until the corrected request answers.
         let deadline = Instant::now() + Duration::from_secs(120);
@@ -1125,7 +1194,7 @@ mod tests {
         let text = "struct Thing;\nfn make(v: Vec<Thing>) -> Option<Thing> { None }\nfn main() {\n    make(Vec::new());\n}\n";
         std::fs::write(dir.join("src/main.rs"), text).unwrap();
         let (client, _events) = Client::spawn(&server.command, &server.args, &dir).unwrap();
-        futures::executor::block_on(client.initialize(&dir)).unwrap();
+        futures::executor::block_on(client.initialize(&dir, false)).unwrap();
         let uri = file_uri(&dir.join("src/main.rs"));
         client.did_open(&uri, "rust", 1, text);
         let deadline = Instant::now() + Duration::from_secs(120);
@@ -1163,7 +1232,7 @@ mod tests {
             cx.set_global(crate::settings::Settings::defaults());
             crate::theme::Theme::dark_2026().install(cx);
         });
-        let manager = cx.new(|cx| LspManager::new(crate::backend::test_backend(dir.clone(), cx)));
+        let manager = cx.new(|cx| LspManager::new(crate::backend::test_backend(dir.clone(), cx), false));
         let weak = manager.downgrade();
         let root = dir.clone();
         let window = cx.add_window(move |window, cx| FileEditor::new(crate::backend::test_backend(&root, cx), "main.go".into(), Some(weak), window, cx));
@@ -1233,7 +1302,7 @@ mod tests {
             cx.set_global(crate::settings::Settings::defaults());
             crate::theme::Theme::dark_2026().install(cx);
         });
-        let manager = cx.new(|cx| LspManager::new(crate::backend::test_backend(dir.clone(), cx)));
+        let manager = cx.new(|cx| LspManager::new(crate::backend::test_backend(dir.clone(), cx), false));
         let weak = manager.downgrade();
         let root = dir.clone();
         let window = cx.add_window(move |window, cx| FileEditor::new(crate::backend::test_backend(&root, cx), "src/main.rs".into(), Some(weak), window, cx));
@@ -1267,6 +1336,65 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A tab opened above a Cargo workspace (at `~`, say): rust-analyzer runs at the workspace,
+    /// once for both crates, and answers. Before 11.2's root folders it ran at the tab's folder,
+    /// found no `Cargo.toml` and answered nothing.
+    #[gpui::test]
+    fn rust_analyzer_runs_at_the_files_workspace(cx: &mut TestAppContext) {
+        if !matches!(servers::resolve("rust", &HashMap::new(), &Locator::system()), Resolution::Found(_)) {
+            eprintln!("rust-analyzer not found: skipping");
+            return;
+        }
+        cx.executor().allow_parking();
+        let tab = std::env::temp_dir().join(format!("scry-ra-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tab);
+        let ws = tab.join("code/ws");
+        for member in ["a", "b"] {
+            std::fs::create_dir_all(ws.join(member).join("src")).unwrap();
+            std::fs::write(ws.join(member).join("Cargo.toml"), format!("[package]\nname = \"{member}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")).unwrap();
+        }
+        std::fs::write(ws.join("Cargo.toml"), "[workspace]\nmembers = [\"a\", \"b\"]\nresolver = \"2\"\n").unwrap();
+        std::process::Command::new("git").args(["init", "--quiet"]).current_dir(&ws).status().unwrap();
+        let tab = tab.canonicalize().unwrap();
+        let ws = ws.canonicalize().unwrap();
+        let a_text = "pub fn answer() -> u32 {\n    42\n}\n";
+        let b_text = "pub fn twice(v: Vec<u8>) -> usize {\n    v.len() * 2\n}\n";
+        std::fs::write(ws.join("a/src/lib.rs"), a_text).unwrap();
+        std::fs::write(ws.join("b/src/lib.rs"), b_text).unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(crate::settings::Settings::defaults());
+            crate::theme::Theme::dark_2026().install(cx);
+        });
+        let manager = cx.new(|cx| LspManager::new(crate::backend::test_backend(tab.clone(), cx), false));
+        let vcx = cx.add_empty_window();
+        vcx.update(|_, cx| {
+            manager.update(cx, |m, cx| {
+                m.open(&ws.join("a/src/lib.rs"), "rust", a_text.into(), cx);
+                m.open(&ws.join("b/src/lib.rs"), "rust", b_text.into(), cx);
+            })
+        });
+        let (a, b) = (file_uri(&ws.join("a/src/lib.rs")), file_uri(&ws.join("b/src/lib.rs")));
+        let ready = |vcx: &mut VisualTestContext| vcx.update(|_, cx| [&a, &b].iter().all(|uri| manager.read(cx).client_for_uri(uri).is_some()));
+        assert!(wait_for(vcx, 60, ready), "rust-analyzer started for both files");
+        let roots: Vec<PathBuf> = vcx.update(|_, cx| manager.read(cx).servers.values().map(|s| s.root.clone()).collect());
+        assert_eq!(roots, [ws.clone()], "one server, at the workspace");
+
+        // Hover on `len` in b answers once indexed.
+        let client = vcx.update(|_, cx| manager.read(cx).client_for_uri(&b).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let mut hover = Value::Null;
+        while Instant::now() < deadline && hover.is_null() {
+            let params = json!({ "textDocument": { "uri": b }, "position": { "line": 1, "character": 7 } });
+            hover = futures::executor::block_on(client.request("textDocument/hover", params)).ok().and_then(Result::ok).unwrap_or(Value::Null);
+            if hover.is_null() {
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tab);
+        assert!(hover.to_string().contains("len"), "hover answered: {hover}");
+    }
+
     /// End to end with the real gopls (skipped where it isn't installed): diagnostics reach the
     /// editor, and go to definition into another file asks to open it at the right line.
     #[gpui::test]
@@ -1290,7 +1418,7 @@ mod tests {
             crate::theme::Theme::dark_2026().install(cx);
             crate::actions::bind_keys(cx);
         });
-        let manager = cx.new(|cx| LspManager::new(crate::backend::test_backend(dir.clone(), cx)));
+        let manager = cx.new(|cx| LspManager::new(crate::backend::test_backend(dir.clone(), cx), false));
         let weak = manager.downgrade();
         let root = dir.clone();
         let window = cx.add_window(move |window, cx| FileEditor::new(crate::backend::test_backend(&root, cx), "main.go".into(), Some(weak), window, cx));
@@ -1328,7 +1456,7 @@ mod tests {
         let (line, character, message) = diagnostic(&mut vcx).unwrap();
         assert!(message.contains("nope"), "{message}");
         assert_eq!((line, character), (4, 11), "in characters: tab, `_ = \"é\" + ` is 11 of them");
-        let status = vcx.update(|_, cx| manager.read(cx).status("go"));
+        let status = vcx.update(|_, cx| manager.read(cx).status(&scry_core::lsp::file_uri(&dir.join("main.go"))));
         assert!(status.as_deref().is_some_and(|s| s.starts_with("gopls")), "{status:?}");
 
         // Cursor on `helper` (line 3, character 6), then F12's action.

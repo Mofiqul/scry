@@ -612,6 +612,30 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The local daemon is from an older build of Scry, with work running on it (an idle one
+    /// was replaced at startup): offers to restart it so this build's server code runs. On
+    /// Restart, the link starts a new daemon and the projects reconnect to it.
+    pub fn offer_server_restart(&mut self, outdated: &crate::hosts::OutdatedServer, window: &mut Window, cx: &mut Context<Self>) {
+        let detail = format!(
+            "It keeps running when Scry quits, so it still has the old build's code (fixes to terminals, language servers and agents aren't in it). Restarting it: {}",
+            outdated.consequences()
+        );
+        let answer = window.prompt(PromptLevel::Warning, "The Scry server is from an older build", Some(&detail), &["Restart Server", "Not Now"], cx);
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await.ok() != Some(0) {
+                return;
+            }
+            this.update(cx, |this, cx| {
+                let Some(link) = cx.try_global::<Hosts>().and_then(|h| h.local.clone()) else { return };
+                // The layout goes to disk with the old daemon, and the new one reads it.
+                this.save_now(cx);
+                link.connection().notify(scry_proto::Request::Shutdown);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// Quit Server (client-server.md 5.2): stops the daemon, and with it every terminal and the
     /// unsaved buffers it kept, then quits. Asks first.
     fn quit_server(&mut self, _: &QuitServer, window: &mut Window, cx: &mut Context<Self>) {
@@ -844,6 +868,7 @@ impl Focusable for Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::frame_counter::rendered("Workspace");
         let theme = Theme::get(cx).clone();
         // The side pane tabs' raised background slides to the shown view, and the title bar
         // follows a side pane growing or shrinking (spec 4.9).

@@ -109,8 +109,12 @@ impl Pty {
         })
     }
 
-    /// Kills the shell now (dropping it does too); its output stream then ends.
+    /// Kills the shell and everything it started (its jobs, also ones in process groups of
+    /// their own); its output stream then ends. Dropping it kills only the shell.
     pub fn kill(&mut self) {
+        if let Some(pid) = self.child.process_id() {
+            crate::process_tree::kill_tree(pid as libc::pid_t);
+        }
         let _ = self.child.kill();
     }
 

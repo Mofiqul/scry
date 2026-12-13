@@ -259,6 +259,14 @@ impl FileEditor {
                 cx.observe(&state, |this, _, cx| this.sync_preview(cx)).detach();
                 // Mouse selections enter Visual mode.
                 cx.observe(&state, |this, state, cx| this.follow_mouse_selection(&state, cx)).detach();
+                // The kit's own popup over a squiggle repeats what the hover card already says
+                // (spec 11.3): close it before it's drawn.
+                cx.observe(&state, |_, state, cx| {
+                    if state.read(cx).diagnostic_popover().is_some() {
+                        state.update(cx, |s, cx| s.clear_diagnostic_popover(cx));
+                    }
+                })
+                .detach();
                 this.state = Some(state);
                 this.connect_lsp(cx);
                 this.refresh_git_base(cx);
@@ -1888,6 +1896,7 @@ impl FileEditor {
 
 impl Render for FileEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::frame_counter::rendered("FileEditor");
         let theme = Theme::get(cx).clone();
         // `size_full`: this view is cached, so it's laid out as its own root.
         let root = div()
@@ -2188,6 +2197,35 @@ mod tests {
         let _ = editor;
     }
 
+    /// The kit's popup over a squiggle never stays open: the hover card shows the message (11.3).
+    #[gpui::test]
+    fn no_diagnostic_popup_over_a_squiggle(cx: &mut gpui::TestAppContext) {
+        use scry_core::lsp::lsp_types::{Diagnostic, Position, Range};
+        let (editor, mut vcx) = vim_editor(cx, "let unused = 1;");
+        let diagnostic = Diagnostic { range: Range::new(Position::new(0, 4), Position::new(0, 10)), message: "unused".into(), ..Default::default() };
+        vcx.update(|_, cx| editor.update(cx, |e, cx| e.set_diagnostics(&[diagnostic], cx)));
+        let state = vcx.update(|_, cx| editor.read(cx).state.clone().unwrap());
+        let popover = |vcx: &mut gpui::VisualTestContext| vcx.update(|_, cx| state.read(cx).diagnostic_popover().is_some());
+
+        // The pointer resting on the squiggle.
+        vcx.update(|_, cx| state.update(cx, |s, cx| s.set_selected_range_with_direction(5..6, false, cx)));
+        vcx.run_until_parked();
+        let caret = vcx.update(|_, cx| state.read(cx).prepaint_caret_geometry().unwrap().cursor_bounds());
+        vcx.simulate_mouse_move(caret.center(), None, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert!(!popover(&mut vcx), "pointer over the squiggle");
+
+        // Asked for directly.
+        vcx.update(|_, cx| {
+            state.update(cx, |s, cx| {
+                let entry = s.diagnostics().and_then(|set| set.for_offset(5)).cloned().expect("a diagnostic under the cursor");
+                s.present_diagnostic(entry, cx);
+            })
+        });
+        vcx.run_until_parked();
+        assert!(!popover(&mut vcx), "presented directly");
+    }
+
     #[gpui::test]
     fn symbol_preview_and_restore(cx: &mut gpui::TestAppContext) {
         let text = (0..200).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
@@ -2346,7 +2384,7 @@ mod tests {
             crate::theme::Theme::dark_2026().install(cx);
             crate::actions::bind_keys(cx);
         });
-        let manager = cx.new(|cx| crate::lsp::LspManager::new(crate::backend::test_backend(dir.clone(), cx)));
+        let manager = cx.new(|cx| crate::lsp::LspManager::new(crate::backend::test_backend(dir.clone(), cx), false));
         let weak = manager.downgrade();
         let root = dir.clone();
         let window = cx.add_window(move |window, cx| FileEditor::new(crate::backend::test_backend(&root, cx), "notes.txt".into(), Some(weak), window, cx));

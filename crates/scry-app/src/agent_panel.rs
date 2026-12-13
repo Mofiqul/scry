@@ -901,6 +901,7 @@ impl Focusable for AgentPanel {
 
 impl Render for AgentPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::frame_counter::rendered("AgentPanel");
         let theme = cx.global::<Theme>().clone();
         self.make_previews(cx);
         self.locate_edits(cx);

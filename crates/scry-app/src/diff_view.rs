@@ -647,6 +647,7 @@ pub(crate) fn decode(keystroke: &Keystroke) -> Option<Key> {
 
 impl Render for DiffView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::frame_counter::rendered("DiffView");
         let theme = Theme::get(cx).clone();
         let vim_on = self.vim_enabled(cx);
         let root = div()

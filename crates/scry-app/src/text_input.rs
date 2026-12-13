@@ -580,6 +580,7 @@ impl Element for TextElement {
 
 impl Render for TextInput {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::frame_counter::rendered("TextInput");
         div()
             .flex()
             .flex_1()

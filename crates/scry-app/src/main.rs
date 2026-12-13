@@ -16,6 +16,8 @@ mod link;
 mod hover;
 mod markdown_highlight;
 mod markdown_preview;
+mod menu_bar;
+mod frame_counter;
 mod lsp;
 mod explorer;
 mod file_list;
@@ -60,6 +62,8 @@ fn main() {
     // from the installed app anyway (their own socket and session file).
     // `--server-daemon [socket]` runs the local daemon instead (client-server.md 5.1), and
     // `--kill-server` stops it (5.2).
+    // This build, before the executable can be replaced: a daemon from an older one is noticed.
+    scry_server::build_id();
     let mut new_instance = false;
     let mut paths: Vec<PathBuf> = Vec::new();
     let mut args = std::env::args_os().skip(1);
@@ -67,7 +71,7 @@ fn main() {
         if arg == "--server-daemon" {
             let socket = args.next().map(PathBuf::from).or_else(scry_server::socket_path);
             let Some(socket) = socket else { std::process::exit(1) };
-            std::process::exit(if scry_server::run_daemon(&socket).is_ok() { 0 } else { 1 });
+            std::process::exit(run_daemon(socket));
         } else if arg == "--kill-server" {
             std::process::exit(kill_server());
         } else if arg == "--new-instance" {
@@ -93,10 +97,10 @@ fn main() {
 
     // The server that owns the projects (client-server.md 5.1). If it can't be started, the app
     // works in-process as before, without detach.
-    let (server, server_error) = match scry_server::socket_path().map(hosts::connect_local) {
-        Some(Ok(link)) => (Some(link), None),
-        Some(Err(error)) => (None, Some(error)),
-        None => (None, None),
+    let (server, outdated_server, server_error) = match scry_server::socket_path().map(hosts::connect_local) {
+        Some(Ok((link, outdated))) => (Some(link), outdated, None),
+        Some(Err(error)) => (None, None, Some(error)),
+        None => (None, None, None),
     };
     // The layout lives on the server (5.4); the first time, it comes from the old session file.
     let layout = server.as_ref().and_then(|link| link.connection().welcome.layout.clone()).filter(|_| !new_instance);
@@ -175,6 +179,9 @@ fn main() {
                     && let Some(folder) = launch_folder()
                 {
                     workspace.open_path(&folder, window, cx);
+                }
+                if let Some(outdated) = outdated_server {
+                    workspace.offer_server_restart(&outdated, window, cx);
                 }
                 if let Some(error) = server_error {
                     let detail = format!("{error}\n\nScry will run without it: closing the window stops terminals and language servers.");
@@ -266,6 +273,24 @@ fn main() {
 }
 
 /// The saved window position, if it's still on a connected display; else centred.
+/// `scry --server-daemon`: the local daemon (client-server.md 5.1). On macOS its main thread
+/// shows the menu bar item while the server runs on others; the process ends with the server.
+fn run_daemon(socket: PathBuf) -> i32 {
+    let Ok(server) = scry_server::start_daemon(&socket) else { return 1 };
+    let waiting = server.clone();
+    let _ = std::thread::Builder::new().name("scry-daemon-wait".into()).spawn(move || {
+        waiting.wait(scry_server::IDLE_EXIT);
+        let _ = std::fs::remove_file(&socket);
+        std::process::exit(0);
+    });
+    #[cfg(target_os = "macos")]
+    menu_bar::run(server);
+    // Without a menu bar (or if AppKit couldn't run), the waiting thread ends the process.
+    loop {
+        std::thread::park();
+    }
+}
+
 /// `scry --kill-server`: asks a running daemon to stop (client-server.md 5.2).
 fn kill_server() -> i32 {
     let Some(socket) = scry_server::socket_path() else { return 1 };

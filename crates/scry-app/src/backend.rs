@@ -36,7 +36,13 @@ use crate::link::Link;
 /// kill. A local one dies when dropped; a server's keeps running until killed (4.7).
 pub enum TerminalChannel {
     Local(Pty),
-    Remote { connection: Arc<Connection>, id: u64, process: Arc<Mutex<(Option<String>, Option<PathBuf>)>> },
+    Remote {
+        connection: Arc<Connection>,
+        id: u64,
+        process: Arc<Mutex<(Option<String>, Option<PathBuf>)>>,
+        /// The grid (columns, rows) the server's snapshot is laid out for (older servers don't say).
+        snapshot_size: Option<(u16, u16)>,
+    },
 }
 
 impl TerminalChannel {
@@ -44,6 +50,14 @@ impl TerminalChannel {
         match self {
             TerminalChannel::Local(pty) => pty.write(bytes),
             TerminalChannel::Remote { connection, id, .. } => connection.send(scry_proto::Frame::Terminal { id: *id, data: bytes.to_vec() }),
+        }
+    }
+
+    /// The grid the attach snapshot is laid out for: replay it into an engine of this size.
+    pub fn snapshot_size(&self) -> Option<(u16, u16)> {
+        match self {
+            TerminalChannel::Local(_) => None,
+            TerminalChannel::Remote { snapshot_size, .. } => *snapshot_size,
         }
     }
 
@@ -609,10 +623,13 @@ impl Backend {
     fn attach_terminal_on(&self, connection: Arc<Connection>, id: u64) -> Result<(TerminalChannel, UnboundedReceiver<TerminalOutput>), String> {
         let (updates_tx, mut updates) = unbounded();
         connection.route_terminal(id, updates_tx);
-        if let Err(e) = self.blocking::<()>(&connection, Request::TerminalAttach { id }) {
-            connection.unroute_terminal(id);
-            return Err(e);
-        }
+        let snapshot_size = match self.blocking::<Option<(u16, u16)>>(&connection, Request::TerminalAttach { id }) {
+            Ok(size) => size.filter(|(cols, rows)| *cols > 0 && *rows > 0),
+            Err(e) => {
+                connection.unroute_terminal(id);
+                return Err(e);
+            }
+        };
         let process = Arc::new(Mutex::new((None, None)));
         let (output_tx, output) = unbounded();
         let process_name = process.clone();
@@ -638,7 +655,7 @@ impl Backend {
                 let _ = output_tx.unbounded_send(TerminalOutput::Lost);
             })
             .detach();
-        Ok((TerminalChannel::Remote { connection, id, process }, output))
+        Ok((TerminalChannel::Remote { connection, id, process, snapshot_size }, output))
     }
 
     /// Whether closing the project can leave its terminals and unsaved edits on a server (5.2).
@@ -675,13 +692,24 @@ impl Backend {
         )
     }
 
-    /// Starts a language server in the project root: a child process, or one on the server
-    /// reached through the tunnel (4.8).
-    pub fn start_language_server(&self, spec: &ServerSpec) -> Result<(Client, UnboundedReceiver<ServerEvent>), String> {
+    /// The folder a language server for `file` (absolute) runs in: its project, found from
+    /// marker files no higher than this folder (spec 11.2).
+    pub fn language_root(&self, language: String, file: PathBuf) -> Task<PathBuf> {
+        let backend = self.clone();
+        let repo = self.discover(file.parent().map(Path::to_path_buf).unwrap_or_else(|| file.clone()));
+        self.inner.executor.spawn(async move {
+            let repo = repo.await;
+            servers::server_root(&language, &file, backend.root(), repo.as_deref(), |marker| backend.is_file(marker))
+        })
+    }
+
+    /// Starts a language server in `root` (from [`Backend::language_root`]): a child process, or
+    /// one on the server reached through the tunnel (4.8).
+    pub fn start_language_server(&self, spec: &ServerSpec, root: &Path) -> Result<(Client, UnboundedReceiver<ServerEvent>), String> {
         match self.connection() {
-            None => Client::spawn(&spec.command, &spec.args, self.root()).map_err(|e| e.to_string()),
+            None => Client::spawn(&spec.command, &spec.args, root).map_err(|e| e.to_string()),
             Some(connection) => {
-                let id: u64 = self.blocking(&connection, Request::LspStart { root: self.inner.root.clone(), spec: spec.clone() })?;
+                let id: u64 = self.blocking(&connection, Request::LspStart { root: root.to_path_buf(), spec: spec.clone() })?;
                 let (tx, rx) = std::sync::mpsc::channel();
                 connection.route_lsp(id, tx);
                 let (client, events) = Client::connect(LspReader::new(rx), LspWriter { connection: connection.clone(), id });

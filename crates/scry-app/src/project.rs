@@ -297,7 +297,10 @@ impl Project {
             last_terminal: None,
             focus_seen: None,
             _cwd_task: None,
-            lsp: cx.new(|_| LspManager::new(backend.clone())),
+            lsp: {
+                let watched = backend.git_root().is_some_and(|repo| backend.root().starts_with(repo));
+                cx.new(|_| LspManager::new(backend.clone(), watched))
+            },
             window: window.window_handle(),
             refreshing: false,
             refresh_again: false,
@@ -343,7 +346,7 @@ impl Project {
                 if change.status == FileStatus::Deleted {
                     this.show_message(format!("{} was deleted; nothing to open", change.path), true, cx);
                 } else if let Some(path) = this.repo_file(&change.path) {
-                    this.open_file_tab(path, false, None, true, window, cx);
+                    this.open_sidebar_file(path, false, true, window, cx);
                 }
             }
             FileListEvent::Stage(changes) => {
@@ -380,11 +383,11 @@ impl Project {
         cx.subscribe_in(&project.explorer, window, |this, _, event, window, cx| match event {
             ExplorerEvent::Selected(path) => {
                 let path = this.explorer_path(path, cx);
-                this.open_file_tab(path, true, None, false, window, cx)
+                this.open_sidebar_file(path, true, false, window, cx)
             }
             ExplorerEvent::Open(path) => {
                 let path = this.explorer_path(path, cx);
-                this.open_file_tab(path, false, None, true, window, cx)
+                this.open_sidebar_file(path, false, true, window, cx)
             }
             // A new pane to the right of the focused one (spec 7.2, 9.8), unless it's open.
             ExplorerEvent::OpenToSide(path) => {
@@ -416,7 +419,7 @@ impl Project {
                                     this.explorer.update(cx, |explorer, cx| explorer.reveal(&path, cx));
                                 } else {
                                     let file = this.explorer_path(&path, cx);
-                                    this.open_file_tab(file, false, None, true, window, cx);
+                                    this.open_sidebar_file(file, false, true, window, cx);
                                 }
                                 this.show_message(format!("Created {path}"), false, cx);
                             }
@@ -580,6 +583,7 @@ impl Project {
                 return;
             }
         };
+        let watch_root = backend.root().to_path_buf();
         self._watch_task = Some(cx.spawn(async move |this, cx| {
             while let Some(mut event) = rx.next().await {
                 // Collapse a backlog into one refresh (merging changed paths), keeping an error if any.
@@ -595,6 +599,8 @@ impl Project {
                 let alive = this
                     .update(cx, |this, cx| match event {
                         WatchEvent::Changed(paths) => {
+                            let changed: Vec<PathBuf> = paths.iter().map(|p| watch_root.join(p)).collect();
+                            this.lsp.read(cx).files_changed(&changed);
                             this.pending_flash.extend(paths);
                             this.refresh(cx)
                         }
@@ -1190,6 +1196,46 @@ impl Project {
         self.split_empty(Axis::Row, window, cx)
     }
 
+    /// Where a file or diff from the sidebar (Explorer, Source Control) opens: the pane already
+    /// showing it (in any tab); else the focused pane if it's a copy of another pane in its tab
+    /// (the split button's), as nothing is lost; else the tab holding just a preview (browsing
+    /// reuses one tab), or the project's empty tab; else a new tab. No other split pane is taken
+    /// over: only Open to Side splits.
+    fn sidebar_pane(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> GroupId {
+        if let Some(id) = self.pane_with(key) {
+            self.set_active_pane(id);
+            return id;
+        }
+        let active = self.active_group();
+        let panes = self.space().panes();
+        let key_of = |id: GroupId| self.group_by(id).and_then(|g| g.tabs.active_tab()).map(|t| t.key.clone());
+        let duplicate = key_of(active).is_some_and(|k| panes.iter().any(|id| *id != active && key_of(*id).as_ref() == Some(&k)));
+        if duplicate && self.replaceable(active, cx) {
+            self.set_active_pane(active);
+            return active;
+        }
+        // A tab with one pane showing a preview (or nothing): the current tab first.
+        let lone_preview = |space: &Space| {
+            let panes = space.panes();
+            let group = (panes.len() == 1).then(|| self.group_by(panes[0])).flatten();
+            group.is_some_and(|g| g.tabs.active_tab().is_none_or(|t| t.preview && !matches!(t.item, EditorItem::Terminal(_))))
+                && self.replaceable(panes[0], cx)
+        };
+        let order = std::iter::once(self.active_space).chain((0..self.spaces.len()).filter(|i| *i != self.active_space));
+        if let Some(index) = order.into_iter().find(|i| lone_preview(&self.spaces[*i])) {
+            let id = self.spaces[index].panes()[0];
+            self.set_active_pane(id);
+            return id;
+        }
+        self.new_space(window, cx)
+    }
+
+    /// Opens a file from the sidebar (Explorer, Source Control) where [`Self::sidebar_pane`] says.
+    fn open_sidebar_file(&mut self, path: String, preview: bool, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let pane = self.sidebar_pane(&format!("file:{path}"), window, cx);
+        self.open_file_in(pane, path, preview, None, focus, window, cx);
+    }
+
     /// Empties pane `id` for `key`, unless it already shows it.
     fn clear_pane_for(&mut self, id: GroupId, key: &str, cx: &mut Context<Self>) {
         let Some(group) = self.group_by_mut(id) else { return };
@@ -1220,7 +1266,8 @@ impl Project {
                     .filter_map(|id| self.group_by(id).and_then(Group::item).map(|item| (id, self.item_icon(item, cx))))
                     .take(4)
                     .unzip();
-                crate::tab_strip::TabInfo { id: space.id, title, glyph, subtitle, dirty, icons, icon_ids }
+                let preview = self.group_by(space.active).and_then(|g| g.tabs.active_tab()).is_some_and(|t| t.preview);
+                crate::tab_strip::TabInfo { id: space.id, title, glyph, subtitle, dirty, preview, icons, icon_ids }
             })
             .collect();
         (infos, self.active_space)
@@ -1272,7 +1319,7 @@ impl Project {
     /// A file's change in a commit, as a preview.
     fn open_commit_tab(&mut self, commit: String, change: Change, window: &mut Window, cx: &mut Context<Self>) {
         let key = format!("commit:{commit}:{}", change.path);
-        let pane = self.editor_pane(&key, window, cx);
+        let pane = self.sidebar_pane(&key, window, cx);
         self.clear_pane_for(pane, &key, cx);
         if let Some(group) = self.group_by_mut(pane) {
             group.tabs.open(key, true, || EditorItem::Commit { commit, change });
@@ -1318,10 +1365,10 @@ impl Project {
         .detach();
     }
 
-    /// Opens a change's diff (a preview unless `preview` is false) where spec 9.1 says.
+    /// Opens a change's diff (a preview unless `preview` is false) where [`Self::sidebar_pane`] says.
     fn open_diff_tab(&mut self, change: Change, preview: bool, window: &mut Window, cx: &mut Context<Self>) {
         let key = format!("diff:{:?}:{}", change.group, change.path);
-        let pane = self.editor_pane(&key, window, cx);
+        let pane = self.sidebar_pane(&key, window, cx);
         self.clear_pane_for(pane, &key, cx);
         let item = change.clone();
         let Some(group) = self.group_by_mut(pane) else { return };
@@ -2170,6 +2217,9 @@ impl Project {
             }
             self.file_list.update(cx, |list, cx| list.set_graph(Vec::new(), cx));
         }
+        // Servers rely on the watcher only while it covers their root recursively (in git).
+        let watched = self.repo.as_ref().is_some_and(|repo| self.backend.root().starts_with(repo.root()));
+        self.lsp.update(cx, |m, cx| m.set_watches_files(watched, cx));
         // Outside git the watcher watches the Explorer's own folder, so it follows that too.
         if !same || self.repo.is_none() {
             self.start_watching(cx);
@@ -2909,6 +2959,7 @@ impl Project {
 
 impl Render for Project {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::frame_counter::rendered("Project");
         let theme = Theme::get(cx).clone();
         // Panes settling after a change: draw again next frame until they're done (spec 4.9).
         if self.pane_motion.as_ref().is_some_and(|m| m.motion.done()) {
@@ -3636,7 +3687,7 @@ impl Project {
                     let editor = editor.read(cx);
                     let cursor = editor.cursor(cx).map(|(line, column)| format!("Ln {line}, Col {column}")).unwrap_or_default();
                     let lsp = self.lsp.read(cx);
-                    let server = editor.language.and_then(|language| lsp.status(language));
+                    let server = lsp.status(&scry_core::lsp::file_uri(editor.abs_path()));
                     let (errors, warnings) = lsp.counts();
                     d.when(errors + warnings > 0, |d| {
                         d.child(
@@ -3945,6 +3996,75 @@ mod tests {
         // The next file fills the focused (new) pane: a.rs | b.rs.
         vcx.update(|window, cx| project.update(cx, |p, cx| p.open_file_tab("b.rs".into(), false, None, true, window, cx)));
         assert_eq!(pane_keys(&project, &mut vcx)[0][1..], ["file:a.rs", "file:b.rs"]);
+        drop(vcx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn sidebar_files_open_in_new_tabs(cx: &mut TestAppContext) {
+        let (project, mut vcx, dir) = project(cx, "sidebar-placement");
+        for name in ["a.rs", "b.rs", "c.rs", "d.rs", "e.rs", "f.rs", "g.rs"] {
+            std::fs::write(dir.join(name), "fn main() {}\n").unwrap();
+        }
+        let open = |vcx: &mut VisualTestContext, path: &str, preview: bool| {
+            vcx.update(|window, cx| project.update(cx, |p, cx| p.open_sidebar_file(path.into(), preview, false, window, cx)))
+        };
+        let active = |vcx: &mut VisualTestContext| vcx.update(|_, cx| project.read(cx).active_space);
+
+        // From the terminal's tab: a new tab, its terminal left alone.
+        open(&mut vcx, "a.rs", true);
+        assert_eq!(pane_keys(&project, &mut vcx)[1..], [vec!["file:a.rs".to_string()]]);
+        assert!(pane_keys(&project, &mut vcx)[0][0].starts_with("terminal:"));
+        assert_eq!(active(&mut vcx), 1);
+        // Browsing reuses the preview's tab; keeping it (Enter, double-click) ends that.
+        open(&mut vcx, "b.rs", true);
+        assert_eq!(pane_keys(&project, &mut vcx).len(), 2);
+        assert_eq!(pane_keys(&project, &mut vcx)[1], ["file:b.rs"]);
+        open(&mut vcx, "b.rs", false);
+        // A lone kept file isn't replaced: the next file gets a tab of its own.
+        open(&mut vcx, "c.rs", true);
+        assert_eq!(pane_keys(&project, &mut vcx)[1..], [vec!["file:b.rs".to_string()], vec!["file:c.rs".to_string()]]);
+
+        // The split button's copy takes the next file; a split of different files doesn't.
+        vcx.update(|window, cx| project.update(cx, |p, cx| p.activate_space(1, window, cx)));
+        vcx.update(|window, cx| project.update(cx, |p, cx| p.split(Axis::Row, window, cx)));
+        assert_eq!(pane_keys(&project, &mut vcx)[1], ["file:b.rs", "file:b.rs"]);
+        open(&mut vcx, "d.rs", false);
+        assert_eq!(pane_keys(&project, &mut vcx)[1], ["file:b.rs", "file:d.rs"]);
+        assert_eq!(pane_keys(&project, &mut vcx).len(), 3);
+        open(&mut vcx, "e.rs", false);
+        assert_eq!(pane_keys(&project, &mut vcx)[1], ["file:b.rs", "file:d.rs"], "the split was left alone");
+        assert_eq!(pane_keys(&project, &mut vcx)[2], ["file:e.rs"], "the preview's tab took it");
+
+        // Terminal | file: its file pane is left alone; with no preview tab left, a new tab.
+        vcx.update(|window, cx| project.update(cx, |p, cx| p.activate_space(0, window, cx)));
+        vcx.update(|window, cx| project.update(cx, |p, cx| p.open_file_tab("f.rs".into(), false, None, false, window, cx)));
+        assert_eq!(pane_keys(&project, &mut vcx)[0][1], "file:f.rs");
+        open(&mut vcx, "a.rs", false);
+        let keys = pane_keys(&project, &mut vcx);
+        assert_eq!(keys.len(), 4, "{keys:?}");
+        assert_eq!(keys[3], ["file:a.rs"]);
+        assert_eq!(keys[0][1], "file:f.rs", "the terminal's split kept its file");
+        assert_eq!(active(&mut vcx), 3);
+
+        // A copy with unsaved changes isn't replaced.
+        vcx.update(|window, cx| project.update(cx, |p, cx| p.split(Axis::Row, window, cx)));
+        let copy = vcx.update(|_, cx| match project.read(cx).active_item() {
+            Some(EditorItem::File(editor)) => editor.clone(),
+            _ => panic!("the copy is focused"),
+        });
+        vcx.update(|_, cx| copy.update(cx, |e, _| e.set_dirty_for_test(true)));
+        open(&mut vcx, "g.rs", false);
+        let keys = pane_keys(&project, &mut vcx);
+        assert_eq!(keys[3], ["file:a.rs", "file:a.rs"], "{keys:?}");
+        assert_eq!(keys[4], ["file:g.rs"]);
+        vcx.update(|_, cx| copy.update(cx, |e, _| e.set_dirty_for_test(false)));
+
+        // A file already open is focused where it is.
+        open(&mut vcx, "d.rs", true);
+        assert_eq!(active(&mut vcx), 1);
+        assert_eq!(pane_keys(&project, &mut vcx).len(), 5);
+        vcx.run_until_parked();
         drop(vcx);
         let _ = std::fs::remove_dir_all(&dir);
     }

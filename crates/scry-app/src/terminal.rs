@@ -1018,11 +1018,17 @@ fn attach(
     id: u64,
     agent_terminal: bool,
 ) -> Result<(Session, futures::channel::mpsc::UnboundedReceiver<TerminalOutput>), String> {
-    // Not measured yet: a default grid until the first frame resizes it.
-    let (cols, rows) = if cols == 0 || rows == 0 { (80, 24) } else { (cols, rows) };
+    let (channel, output) = if agent_terminal { backend.attach_agent_terminal(id)? } else { backend.attach_terminal(id)? };
+    // The snapshot's own grid: replayed into any other, its lines wrap at the wrong column and
+    // the program's redraws land on the wrong rows. The pane's size follows as a resize, which
+    // reflows. Else the pane's size, or a default until the first frame measures it.
+    let (cols, rows) = match channel.snapshot_size() {
+        Some(size) => size,
+        None if cols == 0 || rows == 0 => (80, 24),
+        None => (cols, rows),
+    };
     let terminal = Terminal::new(TerminalOptions { cols, rows, ..Default::default() })
         .map_err(|e| format!("couldn't create the terminal: {e:?}"))?;
-    let (channel, output) = if agent_terminal { backend.attach_agent_terminal(id)? } else { backend.attach_terminal(id)? };
     Ok((Session { terminal, channel, exited: false }, output))
 }
 
@@ -1084,6 +1090,7 @@ fn hsla(c: RgbColor) -> Hsla {
 
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::frame_counter::rendered("TerminalView");
         let theme = Theme::get(cx).clone();
         self.apply_palette(&theme);
         if std::mem::take(&mut self.focus_on_start) {
@@ -1808,6 +1815,41 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "the killed terminal is still listed");
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
+    }
+
+    /// A restarted app attaches before its panes are measured: the snapshot replays into the
+    /// server's grid, so a line as wide as the server's screen isn't wrapped at a default width
+    /// (which scrambled full-screen programs' redraws).
+    #[gpui::test]
+    fn an_attached_screen_keeps_the_servers_width(cx: &mut TestAppContext) {
+        setup(cx);
+        let root = std::env::temp_dir();
+        let server = scry_server::Server::new(None);
+        let backend = cx.update(|cx| crate::backend::test_remote_backend(crate::backend::test_link(&server), root.clone(), cx));
+        let line = "0".repeat(130);
+        let (channel, _output) = backend.spawn_terminal(None, (150, 30), Some("printf '%0130d\\n' 0"), Vec::new()).unwrap();
+        let id = channel.server_id().unwrap();
+
+        // A second client (the restarted app), its view not drawn yet.
+        let other = cx.update(|cx| crate::backend::test_remote_backend(crate::backend::test_link(&server), root, cx));
+        let mut screen = String::new();
+        for _ in 0..100 {
+            let view = cx.new(|cx| TerminalView::attach(other.clone(), id, None, cx));
+            cx.run_until_parked();
+            screen = view.update(cx, |v, _| v.screen_text());
+            if screen.contains(&line) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(screen.lines().any(|l| l == line), "the 130 zeros on one row:\n{screen}");
+        let size = attach_snapshot_size(&other, id);
+        assert_eq!(size, Some((150, 30)));
+        drop(channel);
+    }
+
+    fn attach_snapshot_size(backend: &crate::backend::Backend, id: u64) -> Option<(u16, u16)> {
+        backend.attach_terminal(id).ok().and_then(|(channel, _)| channel.snapshot_size())
     }
 
     /// The connection drops under a running terminal (6A.3): it says so, keeps its screen, and

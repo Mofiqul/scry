@@ -323,7 +323,11 @@ it starts the daemon detached (its own process group, no terminal) and connects,
 few seconds. Locally the daemon is the app's own binary run as `scry --server-daemon`: the
 `scry-server` library is linked into the app, so the bundle needs no second binary for local use
 and the daemon is always the client's own build. The standalone `scry-server` binary is for remote
-hosts (6.2). The single-instance hand-off in `ipc.rs`
+hosts (6.2). In the macOS bundle the daemon runs from a copy of that binary in a helper bundle,
+`Scry.app/Contents/Helpers/Scry Server.app` (its own bundle ID, `LSUIElement`): its menu bar item
+makes it an AppKit app, and run from the main bundle macOS would take it for Scry itself, so opening
+Scry would only activate the daemon and never show a window. Its build is the main executable's, so
+the copy doesn't count as another build. The single-instance hand-off in `ipc.rs`
 (scry.md 3.2) stays as it is, for windows.
 
 ### 5.2 Detach and quit

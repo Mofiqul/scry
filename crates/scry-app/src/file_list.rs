@@ -834,6 +834,7 @@ impl FileList {
 
 impl Render for FileList {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::frame_counter::rendered("FileList");
         let theme = Theme::get(cx).clone();
         let list_focused = self.list_focus.is_focused(window);
         let filter_focused = self.filter_input.read(cx).is_focused(window);

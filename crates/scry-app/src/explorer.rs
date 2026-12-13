@@ -1265,6 +1265,7 @@ impl Explorer {
 
 impl Render for Explorer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::frame_counter::rendered("Explorer");
         let theme = Theme::get(cx).clone();
         let focused = self.focus.is_focused(window);
         let vim = cx.global::<crate::settings::Settings>().config.vim_mode;

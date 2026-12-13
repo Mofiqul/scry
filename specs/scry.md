@@ -267,7 +267,8 @@ its first terminal starts; git features follow the repository the Explorer is in
 - `scry --new-instance` skips the hand-off and keeps no session: a throwaway window that never
   reads or writes the saved tabs
 - The window talks to a background daemon on `~/.config/scry/server.sock` (`server-dev.sock` in
-  debug builds): the app's own binary run as `scry --server-daemon`, started on demand. Closing the
+  debug builds): the app's own binary run as `scry --server-daemon` (on macOS from a helper bundle inside
+  `Scry.app`, so it isn't taken for the app), started on demand. Closing the
   window detaches; **Quit Server** (app menu) or `scry --kill-server` stops it; with no clients,
   terminals or unsaved edits it exits after ten minutes. If it can't be started, the app says so
   and runs in-process. The hand-off above stays as it is, for windows
@@ -1062,7 +1063,7 @@ COMMAND, colored per mode, with the pending command; hidden when `vim_mode = fal
 
 ## Article 11 — Language servers
 
-Started per project and language when a file of that language opens; used by file tabs.
+Started per language and root folder (11.2) when a file of that language opens; used by file tabs.
 
 ### 11.1 Finding servers
 
@@ -1084,7 +1085,18 @@ reported in the status bar.
 
 ### 11.2 Protocol
 
-- One server per project and language, started lazily
+- One server per command and root folder, started lazily. The root is the file's own project,
+  not necessarily the tab's folder (a tab opened at `~` still gets rust-analyzer at the repo):
+  walking up from the file's folder, no higher than the tab's folder, the root is
+  - Rust: the outermost folder with a `Cargo.toml` (the workspace), not past a folder holding `.git`
+  - Go: the nearest `go.work`, else the nearest `go.mod`
+  - TypeScript / JavaScript: the nearest `tsconfig.json`, `jsconfig.json` or `package.json`
+  - Python: the nearest `pyproject.toml`, `setup.py`, `setup.cfg` or `pyrightconfig.json`
+  - C: the nearest `compile_commands.json`, `.clangd` or `compile_flags.txt`
+  - otherwise (or with no marker): the nearest folder holding `.git`, else the tab's folder
+
+  Files in one Cargo workspace share one rust-analyzer; files in two projects under one tab get
+  one each. Changed-file notices go to the servers whose root holds the file
 - Full-text document sync (debounced ~150 ms while typing, and sent right away before any
   request, so completion after `.` sees the `.`), `didSave`, `didClose`
 - Positions negotiated as UTF-32 (characters) when the server allows, else UTF-8 / UTF-16,
@@ -1095,7 +1107,8 @@ reported in the status bar.
 ### 11.3 Diagnostics
 
 Squiggles, overview-ruler marks, the message in the hover card (11.5); error / warning counts in
-the status bar.
+the status bar. The hover card is the only place the message shows: no separate popup over a
+squiggle.
 
 ### 11.4 Completion
 

@@ -34,6 +34,61 @@ use crate::threads::Threads;
 /// (5.2).
 pub const IDLE_EXIT: Duration = Duration::from_secs(10 * 60);
 
+/// This process's build: the size and modification time of its executable when first asked.
+/// Any rebuild changes it, so an app can tell a daemon started from an older build of its own
+/// executable. Call it at startup, before the file on disk can be replaced.
+pub fn build_id() -> &'static str {
+    static BUILD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    BUILD.get_or_init(installed_build_id)
+}
+
+/// The build of the executable on disk now: differs from [`build_id`] once it's been replaced
+/// by a newer build (this process then runs the old one).
+pub fn installed_build_id() -> String {
+    let meta = app_executable().and_then(std::fs::metadata);
+    let modified = meta.as_ref().ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+    match (meta, modified) {
+        (Ok(meta), Some(modified)) => format!("{VERSION}-{:x}-{:x}", meta.len(), modified.as_nanos()),
+        _ => VERSION.to_string(),
+    }
+}
+
+/// The app's main executable. The daemon runs from a copy in a helper bundle inside the app's
+/// (`Scry.app/Contents/Helpers/Scry Server.app`, client-server.md 5.1); its build is the main
+/// executable's, so an app and the daemon it started agree.
+pub fn app_executable() -> std::io::Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    let main = outermost_bundle(&exe).map(|app| app.join("Contents/MacOS").join(exe.file_name().unwrap_or_default()));
+    Ok(main.filter(|main| *main != exe && main.is_file()).unwrap_or(exe))
+}
+
+/// The executable to run as the local daemon: the helper bundle's copy if there is one (else
+/// macOS takes the daemon, an AppKit app for its menu bar item, for Scry itself), else this one.
+pub fn daemon_executable() -> std::io::Result<PathBuf> {
+    let exe = app_executable()?;
+    let helper = outermost_bundle(&exe).map(|app| app.join(DAEMON_HELPER).join(exe.file_name().unwrap_or_default()));
+    Ok(helper.filter(|helper| helper.is_file()).unwrap_or(exe))
+}
+
+/// Where the daemon's helper bundle keeps its executable, inside the app bundle.
+const DAEMON_HELPER: &str = "Contents/Helpers/Scry Server.app/Contents/MacOS";
+
+/// The outermost `.app` bundle `path` is in.
+pub fn outermost_bundle(path: &Path) -> Option<PathBuf> {
+    path.ancestors().filter(|p| p.extension().is_some_and(|e| e == "app")).last().map(Path::to_path_buf)
+}
+
+/// What a server is doing, for the menu bar (and what stopping it would end).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Summary {
+    /// Shells running (agents' commands aren't counted: they belong to their threads).
+    pub terminals: usize,
+    /// Agents in the middle of a turn.
+    pub working: usize,
+    /// Apps connected (windows of Scry on this machine or others).
+    pub clients: usize,
+}
+
 /// The daemon's socket: `server.sock` next to `config.toml` (`server-dev.sock` in debug builds).
 /// A config path too long for a socket falls back to a short name in the temp folder.
 pub fn socket_path() -> Option<PathBuf> {
@@ -122,6 +177,7 @@ impl Shared {
         terminals.sort_by_key(|t| t.id);
         Welcome {
             server_version: VERSION.into(),
+            server_build: Some(build_id().to_string()),
             layout: self.layout.lock().unwrap().clone(),
             buffers: self.buffers.lock().unwrap().iter().map(|(path, text)| Buffer { path: path.clone(), text: text.clone() }).collect(),
             terminals,
@@ -137,6 +193,21 @@ pub struct Server {
 }
 
 impl Server {
+    /// What it's doing now.
+    pub fn summary(&self) -> Summary {
+        let terminals = self.shared.terminals.lock().unwrap().values().filter(|t| t.thread.is_none() && t.running()).count();
+        let working = self.shared.threads.list().iter().filter(|t| t.status.is_busy()).count();
+        let clients = self.shared.lifecycle.lock().unwrap().connections;
+        Summary { terminals, working, clients }
+    }
+
+    /// Asks it to stop, as a client's Shutdown does: [`Server::wait`] returns, and its
+    /// terminals and agents end.
+    pub fn request_shutdown(&self) {
+        self.shared.lifecycle.lock().unwrap().shutdown = true;
+        self.shared.notify();
+    }
+
     /// A server keeping its layout in `layout_path`, with agent threads in memory only (none:
     /// the layout too; for tests).
     pub fn new(layout_path: Option<PathBuf>) -> Server {
@@ -284,6 +355,17 @@ impl Server {
 /// Runs the daemon on `socket` until it's told to stop or idles out (5.1, 5.2). Returns an error
 /// if another daemon already answers there.
 pub fn run_daemon(socket: &Path) -> std::io::Result<()> {
+    let server = start_daemon(socket)?;
+    server.wait(IDLE_EXIT);
+    let _ = std::fs::remove_file(socket);
+    Ok(())
+}
+
+/// Starts the daemon at `socket` and returns at once: connections are served on threads of
+/// their own. The caller waits ([`Server::wait`] with [`IDLE_EXIT`]) and removes the socket
+/// after, as [`run_daemon`] does, while its own thread does something else (the menu bar).
+pub fn start_daemon(socket: &Path) -> std::io::Result<Server> {
+    build_id(); // this build, before the executable can be replaced
     let listener = bind(socket)?;
     let server = Server::keeping(layout_path(), threads_path());
     let accepting = server.clone();
@@ -298,9 +380,7 @@ pub fn run_daemon(socket: &Path) -> std::io::Result<()> {
             });
         }
     })?;
-    server.wait(IDLE_EXIT);
-    let _ = std::fs::remove_file(socket);
-    Ok(())
+    Ok(server)
 }
 
 /// Connects to the daemon at `socket`, running `start` to launch it if nothing answers, then
@@ -409,6 +489,8 @@ struct LspProcess {
 
 impl Drop for LspProcess {
     fn drop(&mut self) {
+        // With the tools it started (gopls's telemetry, `go list`, a build).
+        scry_core::process_tree::kill_tree(self.child.id() as libc::pid_t);
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -625,6 +707,7 @@ impl Connection {
         let mut child = Command::new(command)
             .args(args)
             .current_dir(root)
+            .env("PATH", scry_core::lsp::Locator::system().server_path(command))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

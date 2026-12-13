@@ -341,7 +341,13 @@ impl Mirror {
         for chunk in snapshot.chunks(SNAPSHOT_CHUNK) {
             outbox.send(Frame::Terminal { id: self.id, data: chunk.to_vec() });
         }
-        outbox.send(Frame::message(&ServerMessage::Response { id: request, result: Ok(serde_json::Value::Null) }));
+        // The grid the snapshot was laid out for: the client's engine starts at it, so lines
+        // aren't wrapped twice; its own size follows as a resize.
+        let size = match (self.terminal.cols(), self.terminal.rows()) {
+            (Ok(cols), Ok(rows)) => serde_json::json!([cols, rows]),
+            _ => serde_json::Value::Null,
+        };
+        outbox.send(Frame::message(&ServerMessage::Response { id: request, result: Ok(size) }));
         if self.process != (None, None) {
             outbox.send(Frame::message(&ServerMessage::Event(self.process_event())));
         }

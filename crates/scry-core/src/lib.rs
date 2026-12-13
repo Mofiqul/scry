@@ -24,6 +24,7 @@ pub mod status;
 pub mod theme;
 pub mod transcript;
 pub mod vim;
+pub mod process_tree;
 pub mod watcher;
 
 pub use config::{AgentConfig, Config, ConfigWatcher, LspServerConfig};

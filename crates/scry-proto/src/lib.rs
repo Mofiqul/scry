@@ -135,6 +135,10 @@ pub enum ServerMessage {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Welcome {
     pub server_version: String,
+    /// Which build of the executable the server runs (see `scry_server::build_id`). Builds of
+    /// one version share `server_version`; servers older than this field don't send it.
+    #[serde(default)]
+    pub server_build: Option<String>,
     /// The layout snapshot (4.3), if a client ever set one.
     pub layout: Option<String>,
     pub buffers: Vec<Buffer>,
@@ -397,7 +401,8 @@ pub enum Request {
         size: (u16, u16),
         agent: Option<String>,
     },
-    /// → `Vec<u8>`: the screen and scrollback as VT sequences; live output follows
+    /// → `Option<(u16, u16)>`: the grid (columns, rows) the snapshot is laid out for; the
+    /// screen and scrollback as VT sequences come first, then live output follows
     TerminalAttach { id: u64 },
     TerminalResize { id: u64, size: (u16, u16) },
     TerminalKill { id: u64 },
@@ -585,6 +590,7 @@ mod tests {
         message_round_trip(ClientMessage::Hello { protocol_version: PROTOCOL_VERSION, client_version: VERSION.into() });
         message_round_trip(ServerMessage::Welcome(Welcome {
             server_version: VERSION.into(),
+            server_build: Some("1a2b-3c4d".into()),
             layout: Some("active = 1\n".into()),
             buffers: vec![Buffer { path: root.join("a"), text: "x".into() }],
             terminals: vec![TerminalInfo { id: 9, root: root.clone(), thread: None }, TerminalInfo { id: 10, root: root.clone(), thread: Some(3) }],

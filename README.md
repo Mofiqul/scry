@@ -223,7 +223,9 @@ Scry stands on these open-source projects:
 - **Single instance**: `scry <path>` hands the path to the running app over a Unix socket
 - **Session restore**: projects, tabs, splits, open files and the window position come back on
   relaunch
-- Light / dark themes from VS Code's "2026" themes, following the OS appearance
+- **Colour themes**: Scry Dark and Scry Light (VS Code's "2026" themes) follow the OS
+  appearance. Add your own as TOML, or drop VS Code colour themes (`.json`) into
+  `~/.config/scry/themes/`; pick one with ⌘K ⌘T (live preview, saved to `config.toml`)
 
 ---
 

@@ -48,6 +48,7 @@ actions!(
         FocusGroupRight,
         FocusGroupUp,
         FocusGroupDown,
+        SelectColorTheme,
     ]
 );
 
@@ -180,6 +181,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-k cmd-right", FocusGroupRight, None),
         KeyBinding::new("cmd-k cmd-up", FocusGroupUp, None),
         KeyBinding::new("cmd-k cmd-down", FocusGroupDown, None),
+        // The colour theme picker, as in VS Code (spec 4.2).
+        KeyBinding::new("cmd-k cmd-t", SelectColorTheme, None),
         KeyBinding::new("cmd-p", GoToFile, None),
         KeyBinding::new("down", SelectNextResult, Some("QuickOpen")),
         KeyBinding::new("ctrl-n", SelectNextResult, Some("QuickOpen")),

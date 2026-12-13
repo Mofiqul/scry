@@ -326,6 +326,7 @@ Unknown keys, wrong types and out-of-range sizes are reported at startup and the
 | `symbol_font` | the font for icon glyphs the code font lacks (Nerd Font icons in prompts and status lines, 4.2) | Symbols Nerd Font (bundled) |
 | `code_font_size`, `terminal_font_size` | 8–32; diff rows and terminal lines scale with them | 12 |
 | `terminal_line_spacing` | 1–2; the terminal's row height as a multiple of the font's (Ghostty's `adjust-cell-height = 24%` is 1.24) | 1 |
+| `theme` | the colour theme (4.2): a name (`theme = "Scry Dark"`), or `[theme]` with `dark` and `light` to follow the OS appearance | `dark = "Scry Dark"`, `light = "Scry Light"` |
 | `animations` | panes and tabs move rather than jump (4.9); off, every change is instant | `true` |
 | `font_thicken` | let macOS thicken text strokes (font smoothing), as native apps do; off, text is drawn as Ghostty and iTerm2 draw it. Applies after a restart | `false` |
 | `[lsp.<language>]` | `command`, `args`, `enabled` (11.1) | discovered |
@@ -364,10 +365,45 @@ the right card is the ACP agent panel (Article 14), hidden until opened.
 
 ### 4.2 Theme, fonts, icons
 
-- VS Code's "2026 Dark" and "2026 Light" themes (`theme-defaults/themes/2026-*.json`), following
-  the OS appearance; the middle card uses the editor colour, darker than the side cards. Dark tab
-  bars are VS Code's `#202122` (sampled), so an active tab in the editor colour `#121314` stands
-  out
+- Built-in themes **Scry Dark** and **Scry Light**: VS Code's "2026 Dark" and "2026 Light"
+  (`theme-defaults/themes/2026-*.json`); the middle card uses the editor colour, darker than the
+  side cards. Dark tab bars are VS Code's `#202122` (sampled), so an active tab in the editor
+  colour `#121314` stands out
+- **Themes are data.** A theme is a TOML file of named colours (tokens); nothing Scry draws takes
+  a colour from anywhere else (brand logos in process icons keep their own). The format lives in
+  `scry-core` with no UI code, so other clients (the planned phone apps) can read the same files.
+  A theme file has `name`, `appearance` (`"dark"` or `"light"`), an optional `extends`, and
+  tables of `"#rrggbb"` / `"#rrggbbaa"` colours:
+  - `[ui]`: surfaces, text, borders, tabs, lists, inputs, buttons, badges, status bar, links,
+    match highlights, completion kinds
+  - `[syntax]`: one per token kind (keyword, string, comment, function, type, number, constant,
+    …), for the editor, diff view and markdown
+  - `[terminal]`: the 16 ANSI colours (`black` … `bright_white`), background, foreground, cursor,
+    selection
+  - `[diff]`, `[git]` (decorations), `[vim]` (mode colours, cursor, selection)
+  - A key a theme leaves out comes from `extends` (another theme by name), else from the built-in
+    theme of its appearance, so a theme can be a few lines. Unknown keys and colours that don't
+    parse are reported in the status bar and skipped; the rest of the theme applies
+- **Where themes come from:** the built-ins, then `~/.config/scry/themes/` (`*.toml`, and VS
+  Code colour themes as `*.json`, below); a later one of the same name wins. Extensions will add
+  their own folders to this list. Saving a theme file applies it at once, like `config.toml`
+- **Choosing:** `theme` in `config.toml` (3.5): one theme always, or a dark and a light one that
+  follow the OS appearance (the default, Scry Dark / Scry Light). **Color Theme…** (Scry ▸
+  Settings, ⌘K ⌘T as in VS Code) lists every theme; moving through the list shows each live,
+  Esc goes back, Enter keeps it and writes it to `config.toml` (keeping its comments). While
+  themes follow the OS, a theme of the OS's appearance becomes that appearance's (`theme.dark`
+  or `theme.light`); any other pick, or a fixed `theme`, becomes `theme = "Name"`, so the theme
+  picked is the one shown
+- **VS Code themes:** a VS Code colour theme (`.json`, as in an extension's `themes/` folder)
+  works as it is: its `colors` map onto Scry's tokens (`editor.background`, `sideBar.background`,
+  `tab.*`, `list.*`, `diffEditor.*`, `gitDecoration.*`, `terminal.ansi*`, `focusBorder`,
+  `button.*`, `statusBar.*` and the rest of one table), its `tokenColors` scopes onto the syntax
+  kinds (the most specific selector wins; selectors by context, `meta.tag string`, are left
+  out), and its `type` picks the built-in that fills what it doesn't say. A theme without a
+  `name` takes its file's. VS Code's `include` isn't followed (reported); a TOML theme can
+  `extends` a VS Code one
+- Spacing, corner radii and text sizes aren't theme keys yet (the theme's tables leave room for
+  `[ui.radius]` and the like)
 - UI font: the system font (SF Pro on macOS); code font: monospace (SF Mono / Menlo by default,
   configurable, 3.5). Glyphs the code font lacks (the Nerd Font icons in shell prompts and nvim
   status lines) fall back to Symbols Nerd Font, bundled with Scry (Nerd Fonts 3.5.1, MIT; its

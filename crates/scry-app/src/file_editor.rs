@@ -1753,12 +1753,8 @@ impl FileEditor {
         if changes.is_empty() && self.gutter.is_none() {
             return;
         }
-        let dark = cx.global::<Theme>().is_dark;
-        let (added, modified, deleted): (gpui::Hsla, gpui::Hsla, gpui::Hsla) = (
-            gpui::rgb(0x2ea043).into(),
-            gpui::rgb(if dark { 0x0078d4 } else { 0x005fb8 }).into(),
-            gpui::rgb(0xf85149).into(),
-        );
+        let theme = cx.global::<Theme>();
+        let (added, modified, deleted): (gpui::Hsla, gpui::Hsla, gpui::Hsla) = (theme.gutter_added.into(), theme.gutter_modified.into(), theme.gutter_deleted.into());
         let starts = gutter_line_starts(&text);
         let at = |line: usize| starts.get(line).copied().unwrap_or(text.len());
         let mut marks = Vec::new();

@@ -506,11 +506,11 @@ impl QuickOpen {
 
 /// The highlight color of matched letters (VS Code's `list.highlightForeground`).
 fn highlight_color(theme: &Theme) -> Hsla {
-    if theme.is_dark { gpui::rgb(0x2aaaff).into() } else { gpui::rgb(0x0066bf).into() }
+    theme.match_highlight.into()
 }
 
 /// `text` with the characters at `positions` bold in the highlight color.
-fn highlighted(text: &str, positions: &[usize], color: Hsla) -> StyledText {
+pub(crate) fn highlighted(text: &str, positions: &[usize], color: Hsla) -> StyledText {
     let highlights: Vec<(Range<usize>, HighlightStyle)> = positions
         .iter()
         .filter_map(|&p| text.get(p..).and_then(|rest| rest.chars().next()).map(|c| p..p + c.len_utf8()))
@@ -521,11 +521,7 @@ fn highlighted(text: &str, positions: &[usize], color: Hsla) -> StyledText {
 
 /// A symbol kind's Codicon and color (as in the completion list).
 fn symbol_icon(kind: SymbolKind, theme: &Theme) -> (&'static str, Hsla) {
-    let (purple, blue, orange) = if theme.is_dark {
-        (gpui::rgb(0xb180d7), gpui::rgb(0x75beff), gpui::rgb(0xee9d28))
-    } else {
-        (gpui::rgb(0x652d90), gpui::rgb(0x007acc), gpui::rgb(0xd67e00))
-    };
+    let (purple, blue, orange) = (theme.symbol_method, theme.symbol_variable, theme.symbol_class);
     let plain = theme.foreground;
     let (glyph, color) = match kind {
         SymbolKind::FILE => (icons::SYMBOL_FILE, plain),

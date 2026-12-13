@@ -201,7 +201,7 @@ fn path_for(language: &str) -> &'static str {
 /// Inline runs as one styled text: code tinted, links in the link color, bold, italic. Returns
 /// the text, its highlights and the links' ranges and URLs.
 fn styled(inlines: &[Inline], theme: &Theme) -> (String, Vec<(Range<usize>, HighlightStyle)>, Vec<(Range<usize>, String)>) {
-    let link: Hsla = if theme.is_dark { gpui::rgb(0x3794ff).into() } else { gpui::rgb(0x006ab1).into() };
+    let link: Hsla = theme.link.into();
     let mut text = String::new();
     let mut highlights = Vec::new();
     let mut links = Vec::new();
@@ -282,7 +282,7 @@ pub fn render(blocks: &[Block], theme: &Theme, cx: &App, on_action: impl Fn(usiz
             }
             Block::Rule => div().h(px(1.)).mx_1().bg(theme.border).into_any_element(),
             Block::Actions(titles) => {
-                let link: Hsla = if theme.is_dark { gpui::rgb(0x3794ff).into() } else { gpui::rgb(0x006ab1).into() };
+                let link: Hsla = theme.link.into();
                 let mut text = String::from("Go to ");
                 let mut highlights = Vec::new();
                 let mut ranges = Vec::new();

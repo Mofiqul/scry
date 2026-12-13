@@ -34,6 +34,10 @@ light mode → commit. Sizes: S ≈ half a day, M ≈ 1–2 days, L ≈ 3+ days.
 
 ## Phases
 
+Theming (spec 4.2) is built first, so every colour this plan adds is a theme token that user
+themes can override. Spacing, radius and text sizes (Phase 1) stay code constants for now, kept
+in one place so themes could take them later.
+
 ### Phase 0: Reference screenshots (S)
 
 - `scripts/screenshots.sh` launches Scry in a fixed set of states and captures each in dark and
@@ -124,6 +128,8 @@ different: if the screenshots match, the refactor is correct.
 
 ### Phase 9: Light theme and contrast checks (S)
 
+- Comes after theming (spec 4.2, themes as data): the light theme is then a TOML file, and
+  every new colour from this plan is a theme token, not a literal.
 - Adjust the light theme separately.
 - Check every text level / surface pair against WCAG AA contrast.
 - Re-take the screenshot set and update the README images.

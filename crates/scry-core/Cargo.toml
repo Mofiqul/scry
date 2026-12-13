@@ -20,6 +20,8 @@ serde_json = "1"
 shlex = "2.0.1"
 similar = "3.2.1"
 toml = "1.2.3"
+# Writing the picked theme into config.toml keeps the user's comments and layout.
+toml_edit = "0.25"
 # Discarded untracked files and Explorer deletes go to the Trash, not straight to deletion.
 trash = "5"
 # 0.26 to match GPUI Kit: tree-sitter links a native library, so only one version can be in the app.

@@ -20,6 +20,7 @@ use crate::tab_strip::{TabInfo, TabStrip};
 use crate::icons::{self, icon};
 use crate::settings::Fonts;
 use crate::theme::Theme;
+use crate::theme_picker::{ThemePicker, ThemePickerEvent};
 
 /// Height of the title bar (it holds the tabs), 40 px; the traffic lights are centred
 /// in it.
@@ -45,6 +46,8 @@ pub struct Workspace {
     server_picker: Option<Entity<ServerPicker>>,
     /// The project switcher's list (spec 4.5), while it's showing.
     project_switcher: Option<Entity<ProjectSwitcher>>,
+    /// The colour theme picker (spec 4.2), while open.
+    theme_picker: Option<Entity<ThemePicker>>,
     /// The left pane tabs' raised background: the pill it's at, and its slide there (spec 4.9).
     left_tab_at: Option<usize>,
     left_tab_glide: Option<(f32, crate::motion::Motion)>,
@@ -58,7 +61,7 @@ impl Workspace {
     pub fn new(keep_session: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         // Follow the OS light/dark appearance.
         cx.observe_window_appearance(window, |_, window, cx| {
-            Theme::for_appearance(window.appearance()).install(cx);
+            crate::theme::install_chosen(window.appearance(), cx);
             cx.notify();
         })
         .detach();
@@ -102,6 +105,7 @@ impl Workspace {
             connecting: Default::default(),
             server_picker: None,
             project_switcher: None,
+            theme_picker: None,
             left_tab_at: None,
             left_tab_glide: None,
             agent_tabs_scroll: gpui::ScrollHandle::new(),
@@ -176,14 +180,15 @@ impl Workspace {
 
     /// Settings were reloaded from config.toml: redraw with them and say so in the status bar.
     pub fn config_reloaded(&mut self, error: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        // Fonts may have changed: GPUI Kit's editor reads them from its theme.
-        Theme::get(cx).clone().install(cx);
+        // The theme may have changed, and fonts: GPUI Kit's editor reads them from its theme.
+        crate::theme::install_chosen(window.appearance(), cx);
         window.refresh();
         // Panes are cached views: make each one redraw with the new fonts and settings.
         for project in self.projects.clone() {
             project.update(cx, |p, cx| p.settings_changed(window, cx));
         }
         let warning = cx.global::<crate::settings::Settings>().font_warning.clone();
+        let warning = warning.or_else(|| crate::theme::Themes::summary(cx));
         let (text, is_error) = match (error, warning) {
             (Some(error), _) => (format!("config.toml not applied: {error}"), true),
             (None, Some(warning)) => (format!("Reloaded config.toml, but {warning}"), true),
@@ -266,6 +271,64 @@ impl Workspace {
         if let Some(project) = self.active_project().cloned() {
             project.update(cx, |p, cx| p.close_space(index, window, cx));
         }
+    }
+
+    // MARK: Theme picker (spec 4.2)
+
+    fn open_theme_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.theme_picker.is_some() {
+            return;
+        }
+        let themes = match cx.try_global::<crate::theme::Themes>() {
+            Some(themes) => themes.set.names(),
+            None => scry_core::theme::ThemeSet::builtin().names(),
+        };
+        let current = Theme::get(cx).name.clone();
+        let picker = cx.new(|cx| ThemePicker::new(themes, current, cx));
+        cx.subscribe_in(&picker, window, Self::on_theme_picker_event).detach();
+        picker.update(cx, |p, cx| p.focus(window, cx));
+        self.theme_picker = Some(picker);
+        cx.notify();
+    }
+
+    fn on_theme_picker_event(&mut self, _: &Entity<ThemePicker>, event: &ThemePickerEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            ThemePickerEvent::Preview(name) => {
+                if crate::theme::install_named(name, cx) {
+                    self.redraw_in_new_theme(window, cx);
+                }
+            }
+            ThemePickerEvent::Confirm { name, dark } => {
+                crate::theme::install_named(name, cx);
+                self.redraw_in_new_theme(window, cx);
+                // The config watcher then reloads it, which installs the same theme.
+                let os_dark = matches!(window.appearance(), gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark);
+                if let Err(error) = scry_core::config::Config::save_theme(name, *dark, os_dark) {
+                    self.show_message(format!("Couldn't save the theme to config.toml: {error}"), true, cx);
+                }
+                self.close_theme_picker(window, cx);
+            }
+            ThemePickerEvent::Dismiss => {
+                crate::theme::install_chosen(window.appearance(), cx);
+                self.redraw_in_new_theme(window, cx);
+                self.close_theme_picker(window, cx);
+            }
+        }
+    }
+
+    fn close_theme_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.theme_picker = None;
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    /// Every view redraws in the theme just installed.
+    fn redraw_in_new_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.refresh();
+        for project in self.projects.clone() {
+            project.update(cx, |p, cx| p.theme_changed(cx));
+        }
+        cx.notify();
     }
 
     // MARK: Project switcher (spec 4.5)
@@ -831,6 +894,7 @@ impl Render for Workspace {
                 this.activate_space(last, window, cx)
             }))
             .on_action(cx.listener(|this, _: &NewTab, window, cx| this.new_tab(window, cx)))
+            .on_action(cx.listener(|this, _: &SelectColorTheme, window, cx| this.open_theme_picker(window, cx)))
             .on_action(cx.listener(Self::on_next_project))
             .on_action(cx.listener(Self::on_previous_project))
             .on_action(cx.listener(Self::on_toggle_files))
@@ -911,6 +975,13 @@ impl Render for Workspace {
             // Under its button (spec 4.5).
             .when_some(self.project_switcher.clone(), |d, switcher| {
                 d.child(gpui::deferred(div().absolute().top(px(TITLE_BAR_HEIGHT + 2.)).left(px(TRAFFIC_LIGHT_SPACE)).child(switcher)).with_priority(2))
+            })
+            // Where Quick Open shows.
+            .when_some(self.theme_picker.clone(), |d, picker| {
+                d.child(
+                    gpui::deferred(div().absolute().top(px(TITLE_BAR_HEIGHT + 4.)).left_0().right_0().flex().justify_center().child(picker))
+                        .with_priority(2),
+                )
             })
     }
 }
@@ -1010,7 +1081,7 @@ impl Workspace {
                         .px_1p5()
                         .rounded_full()
                         .bg(theme.mode_visual)
-                        .text_color(gpui::white())
+                        .text_color(theme.on_accent)
                         .text_size(px(10.))
                         .font_weight(gpui::FontWeight::BOLD)
                         .child("DEV"),
@@ -1220,7 +1291,7 @@ impl Workspace {
                     .py_1()
                     .rounded_md()
                     .bg(theme.focus_border)
-                    .text_color(gpui::white())
+                    .text_color(theme.on_accent)
                     .cursor_pointer()
                     .child("Open Folder…  ⌘O")
                     .on_click(cx.listener(|this, _, window, cx| this.prompt_open(window, cx))),

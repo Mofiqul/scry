@@ -2222,6 +2222,15 @@ impl Project {
         for editor in self.file_editors().cloned().collect::<Vec<_>>() {
             editor.update(cx, |e, cx| e.settings_changed(window, cx));
         }
+        self.theme_changed(cx);
+    }
+
+    /// Panes are cached views: make each one redraw in the theme just installed.
+    pub fn theme_changed(&mut self, cx: &mut Context<Self>) {
+        for editor in self.file_editors().cloned().collect::<Vec<_>>() {
+            editor.update(cx, |_, cx| cx.notify());
+        }
+        self.agent_panel.update(cx, |_, cx| cx.notify());
         self.file_list.update(cx, |_, cx| cx.notify());
         for group in &self.groups {
             group.diff_view.update(cx, |_, cx| cx.notify());
@@ -3494,7 +3503,7 @@ impl Project {
                         .px_2()
                         .rounded_full()
                         .bg(color)
-                        .text_color(gpui::white())
+                        .text_color(theme.on_accent)
                         .font_weight(FontWeight::BOLD)
                         .text_size(px(11.))
                         .child(label),

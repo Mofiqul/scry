@@ -36,6 +36,7 @@ mod tab_strip;
 mod terminal;
 mod text_input;
 mod theme;
+mod theme_picker;
 mod workspace;
 
 use std::path::PathBuf;
@@ -148,7 +149,7 @@ fn main() {
                     ..Default::default()
                 },
                 |window, cx| {
-                    Theme::for_appearance(window.appearance()).install(cx);
+                    theme::install_chosen(window.appearance(), cx);
                     cx.new(|cx| Workspace::new(!new_instance, window, cx))
                 },
             )
@@ -183,6 +184,9 @@ fn main() {
                 }
                 if let Some(warning) = cx.global::<Settings>().font_warning.clone() {
                     workspace.show_message(format!("config.toml: {warning}"), true, cx);
+                }
+                if let Some(problem) = theme::Themes::summary(cx) {
+                    workspace.show_message(problem, true, cx);
                 }
                 // Folders opened from Finder or the Dock arrive just after launch; give them a moment
                 // before asking for a folder.
@@ -239,6 +243,8 @@ fn main() {
                     if error.is_none() {
                         cx.set_global(settings);
                     }
+                    // A theme file may have changed too (spec 4.2).
+                    cx.set_global(theme::Themes::load());
                     motion::sync_reduce_motion(cx);
                     workspace.config_reloaded(error, window, cx);
                 });
@@ -298,6 +304,8 @@ fn set_menus(cx: &mut App) {
             name: "Scry".into(),
             disabled: false,
             items: vec![
+                MenuItem::submenu(Menu { name: "Settings".into(), disabled: false, items: vec![MenuItem::action("Color Theme…", SelectColorTheme)] }),
+                MenuItem::separator(),
                 MenuItem::os_submenu("Services", SystemMenuType::Services),
                 MenuItem::separator(),
                 MenuItem::action("Quit Server", QuitServer),

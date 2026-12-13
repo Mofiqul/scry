@@ -164,11 +164,7 @@ pub fn details_markdown(item: &CompletionItem, language: &str) -> Option<String>
 
 /// VS Code's icon and symbol color for an item kind.
 fn kind_icon(kind: Option<CompletionItemKind>, theme: &Theme) -> (&'static str, Hsla) {
-    let (purple, blue, orange) = if theme.is_dark {
-        (gpui::rgb(0xb180d7), gpui::rgb(0x75beff), gpui::rgb(0xee9d28))
-    } else {
-        (gpui::rgb(0x652d90), gpui::rgb(0x007acc), gpui::rgb(0xd67e00))
-    };
+    let (purple, blue, orange) = (theme.symbol_method, theme.symbol_variable, theme.symbol_class);
     let plain = theme.foreground;
     let (glyph, color) = match kind {
         Some(CompletionItemKind::METHOD) => (icons::SYMBOL_METHOD, purple),

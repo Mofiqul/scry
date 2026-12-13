@@ -86,7 +86,7 @@ pub struct TerminalView {
     /// The font the cell width was measured for, and the line height (from the settings).
     metrics_for: Option<Fonts>,
     line_height: f32,
-    palette_dark: Option<bool>,
+    palette_for: Option<scry_core::theme::TerminalColors>,
     scroll_remainder: f32,
     _reader: Option<Task<()>>,
     /// The connection the shell's session came over (its link's generation), and the wait for a
@@ -208,7 +208,7 @@ impl TerminalView {
             cell_width: None,
             metrics_for: None,
             line_height: Fonts::default().terminal_line_height(),
-            palette_dark: None,
+            palette_for: None,
             scroll_remainder: 0.0,
             _reader: None,
             session_generation: 0,
@@ -297,7 +297,7 @@ impl TerminalView {
     fn run(&mut self, session: Session, mut output: futures::channel::mpsc::UnboundedReceiver<TerminalOutput>, cx: &mut Context<Self>) {
         self.title = None;
         self.process = None;
-        self.palette_dark = None;
+        self.palette_for = None;
         self.session = Some(session);
         self.session_generation = self.backend.link_generation();
         self._reconnect = None;
@@ -750,11 +750,11 @@ impl TerminalView {
 
     /// VS Code's terminal colors for the current theme.
     fn apply_palette(&mut self, theme: &Theme) {
-        if self.palette_dark == Some(theme.is_dark) {
+        if self.palette_for.as_ref() == Some(&theme.terminal) {
             return;
         }
         let Some(session) = &mut self.session else { return };
-        self.palette_dark = Some(theme.is_dark);
+        self.palette_for = Some(theme.terminal.clone());
         let to_rgb = |c: gpui::Rgba| RgbColor {
             r: (c.r * 255.0).round() as u8,
             g: (c.g * 255.0).round() as u8,
@@ -766,9 +766,10 @@ impl TerminalView {
             }
             let _ = session.terminal.set_default_color_palette(Some(Palette(palette.0)));
         }
-        let _ = session.terminal.set_default_bg_color(Some(to_rgb(theme.editor)));
-        let _ = session.terminal.set_default_fg_color(Some(to_rgb(theme.foreground)));
-        let _ = session.terminal.set_default_cursor_color(Some(to_rgb(theme.cursor)));
+        let colors = &theme.terminal;
+        let _ = session.terminal.set_default_bg_color(Some(to_rgb(crate::theme::rgba(colors.background))));
+        let _ = session.terminal.set_default_fg_color(Some(to_rgb(crate::theme::rgba(colors.foreground))));
+        let _ = session.terminal.set_default_cursor_color(Some(to_rgb(crate::theme::rgba(colors.cursor))));
     }
 }
 

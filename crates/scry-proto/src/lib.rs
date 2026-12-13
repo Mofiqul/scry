@@ -14,7 +14,7 @@ use scry_core::{Change, CommitOptions, LspServerConfig, WatchEvent};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// Bumped whenever a message changes shape; client and server must agree (4.2).
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;
 
 /// The build's version, sent in the handshake and shown when versions don't match.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -360,6 +360,9 @@ pub enum Request {
     ReadDisk { path: PathBuf },
     /// → `bool`
     IsFile { path: PathBuf },
+    /// → `Option<(PathBuf, u64)>`: the newest file in `dir` (`~` allowed) with extension `ext`
+    /// changed at or after `since_ms`, and when (an agent's plan file, scry.md 12.7; protocol 8)
+    NewestFile { dir: PathBuf, ext: String, since_ms: u64 },
     /// → `String`
     Create { root: PathBuf, parent: String, name: String, folder: bool },
     /// → `String`

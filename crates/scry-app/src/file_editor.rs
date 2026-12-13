@@ -10,7 +10,7 @@ use gpui::{
 use gpui_kit::component::input::{Editor, EditorState, GoToDefinition, InputEvent, Position, Redo, Undo};
 use scry_core::vim::{self, Command, Cursor, Effect, Key, Mode, Vim};
 
-use crate::actions::{CancelRename, ConfirmRename, CopyLocation, FocusOtherPane, RenameSymbol, TriggerSuggest};
+use crate::actions::{AddToAgent, CancelRename, ConfirmRename, CopyLocation, FocusOtherPane, RenameSymbol, TriggerSuggest};
 use crate::completion::CompletionMenu;
 use crate::text_input::TextInput;
 use crate::lsp::LspManager;
@@ -39,6 +39,9 @@ pub enum FileEditorEvent {
     PreviewChanged,
     /// The file changed on disk while the tab has unsaved edits: the project asks what to do.
     DiskConflict,
+    /// Add to Agent (spec 12.7): mention the file, and these lines (1-based, first and last),
+    /// to the agent running in a terminal.
+    AddToAgent { abs: PathBuf, lines: Option<(usize, usize)> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -483,17 +486,32 @@ impl FileEditor {
     /// ⌥⌘C: copies `name.rs:10`, or `name.rs:10-14` for the selected lines (vim's Visual
     /// selection when there is one).
     fn on_copy_location(&mut self, _: &CopyLocation, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(state) = self.state.clone() else { return };
-        let rows = if cx.global::<Settings>().config.vim_mode && matches!(self.vim.mode, Mode::Visual(_)) {
-            let (a, b) = (self.vim.anchor.row, self.vim.cursor.row);
-            (a.min(b), a.max(b))
-        } else {
-            let text = state.read(cx).value().to_string();
-            selection_rows(&text, state.read(cx).selected_range())
-        };
+        let Some((rows, _)) = self.selected_rows(cx) else { return };
         let label = location_label(self.name(), rows);
         cx.write_to_clipboard(ClipboardItem::new_string(label.clone()));
         cx.emit(FileEditorEvent::Message(format!("Copied {label}"), false));
+    }
+
+    /// ⌥⌘K: mention the file, with the selected lines when there's a selection, to the agent
+    /// running in a terminal (spec 12.7).
+    fn on_add_to_agent(&mut self, _: &AddToAgent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some((rows, selected)) = self.selected_rows(cx) else { return };
+        let lines = selected.then_some((rows.0 + 1, rows.1 + 1));
+        cx.emit(FileEditorEvent::AddToAgent { abs: self.abs.clone(), lines });
+    }
+
+    /// The selected lines (0-based, first and last; vim's Visual selection when there is one) and
+    /// whether anything is selected (else it's the caret's line). A selection ending at the start
+    /// of a line leaves that line out.
+    fn selected_rows(&self, cx: &gpui::App) -> Option<((usize, usize), bool)> {
+        let state = self.state.as_ref()?.read(cx);
+        if cx.global::<Settings>().config.vim_mode && matches!(self.vim.mode, Mode::Visual(_)) {
+            let (a, b) = (self.vim.anchor.row, self.vim.cursor.row);
+            return Some(((a.min(b), a.max(b)), true));
+        }
+        let range = state.selected_range();
+        let text = state.value().to_string();
+        Some((selection_rows(&text, range.clone()), !range.is_empty()))
     }
 
     /// The file's symbols from its language server (Quick Open's `@`).
@@ -1283,6 +1301,7 @@ impl FileEditor {
             Some(("Paste", Box::new(Paste), !editable)),
             None,
             Some(("Copy File Name and Line", Box::new(CopyLocation), false)),
+            Some(("Add to Agent", Box::new(AddToAgent), false)),
             Some(("Select All", Box::new(SelectAll), false)),
         ];
         Some((entries, state.read(cx).focus_handle(cx)))
@@ -1884,6 +1903,7 @@ impl Render for FileEditor {
             .on_action(cx.listener(Self::on_rename_symbol))
             .on_action(cx.listener(Self::on_trigger_suggest))
             .on_action(cx.listener(Self::on_copy_location))
+            .on_action(cx.listener(Self::on_add_to_agent))
             .on_mouse_move(cx.listener(Self::on_editor_mouse_move))
             .capture_any_mouse_down(cx.listener(|this, event: &gpui::MouseDownEvent, _, _| {
                 this.click_count = event.click_count;
@@ -2115,6 +2135,7 @@ mod tests {
                 "Paste ⌘V [off]",
                 "---",
                 "Copy File Name and Line ⌥⌘C",
+                "Add to Agent ⌥⌘K",
                 "Select All ⌘A",
             ],
             "no language server here; vim Normal mode is read-only (no Cut / Paste)"

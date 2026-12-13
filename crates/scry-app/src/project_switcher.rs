@@ -240,10 +240,10 @@ impl Render for ProjectSwitcher {
                         .into_any_element()
                 }
                 Entry::OpenFolder => {
-                    let action = self.render_action(row, icons::FILES, "Open Folder…", "⌘O", &theme, cx);
+                    let action = self.render_action(row, icons::ADD, "New Session", "⌘O", &theme, cx);
                     div().flex().flex_col().gap(px(4.)).child(div().h(px(1.)).mx_1().my_1().bg(theme.card_border)).child(action).into_any_element()
                 }
-                Entry::OpenRemote => self.render_action(row, icons::CLOUD, "Open Remote…", "⇧⌘O", &theme, cx).into_any_element(),
+                Entry::OpenRemote => self.render_action(row, icons::SERVER, "Add Remote Host", "⇧⌘O", &theme, cx).into_any_element(),
             };
             list = list.child(element);
         }

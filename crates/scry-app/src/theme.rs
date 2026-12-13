@@ -84,8 +84,6 @@ pub struct Theme {
     pub tab_track_bg: Rgba,
     /// The active pill tab.
     pub tab_pill_bg: Rgba,
-    /// Headers of panes that aren't focused (spec 9.8).
-    pub pane_header_muted_bg: Rgba,
 
     pub side_bar: Rgba,
     pub side_bar_title: Rgba,
@@ -219,7 +217,6 @@ impl Theme {
             tab_bar_bg: rgba(ui.tab_bar_bg),
             tab_track_bg: rgba(ui.tab_track_bg),
             tab_pill_bg: rgba(ui.tab_pill_bg),
-            pane_header_muted_bg: rgba(ui.pane_header_muted_bg),
             side_bar: rgba(ui.side_bar),
             side_bar_title: rgba(ui.side_bar_title),
             editor: rgba(ui.editor),
@@ -317,7 +314,6 @@ mod before_themes_were_data {
             tab_bar_bg: rgb(0x202122),
             tab_track_bg: rgb(0x18191a),
             tab_pill_bg: rgb(0x313233),
-            pane_header_muted_bg: rgb(0x1a1b1c),
 
             side_bar: rgb(0x191a1b),
             side_bar_title: rgb(0xbfbfbf),
@@ -397,7 +393,6 @@ mod before_themes_were_data {
             tab_bar_bg: rgb(0xf0f0f3),
             tab_track_bg: rgb(0xe4e4e8),
             tab_pill_bg: rgb(0xffffff),
-            pane_header_muted_bg: rgb(0xf5f5f7),
 
             side_bar: rgb(0xfafafd),
             side_bar_title: rgb(0x202020),

@@ -35,6 +35,7 @@ mod process_icons_table;
 mod project_switcher;
 mod tab_strip;
 mod terminal;
+mod terminal_agent;
 mod text_input;
 mod theme;
 mod theme_picker;
@@ -331,8 +332,6 @@ fn set_menus(cx: &mut App) {
             disabled: false,
             items: vec![
                 MenuItem::action("Toggle File List", ToggleFileList),
-                MenuItem::action("Toggle Agent Panel", ToggleAgentPanel),
-                MenuItem::action("Ask Agent", FocusAgentPrompt),
                 MenuItem::action("Focus Agent Terminal", FocusTerminal),
                 MenuItem::action("Clear Terminal", ClearTerminal),
                 MenuItem::action("Toggle Full Pane", ToggleZoomPane),

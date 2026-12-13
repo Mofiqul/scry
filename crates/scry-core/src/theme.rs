@@ -96,7 +96,7 @@ tokens!(
     Ui {
         foreground, description, disabled, border, focus_border,
         title_bar, tab_active_bg, tab_inactive_bg, tab_active_fg, tab_inactive_fg, tab_active_border_top,
-        tab_hover_bg, tab_bar_bg, tab_track_bg, tab_pill_bg, tab_separator, pane_header_muted_bg,
+        tab_hover_bg, tab_bar_bg, tab_track_bg, tab_pill_bg, tab_separator,
         side_bar, side_bar_title, editor, panel, window_bg, card_bg, card_border,
         input_bg, input_border, input_placeholder,
         badge_bg, badge_fg, button_bg, button_hover, button_fg, button_hover_bg,

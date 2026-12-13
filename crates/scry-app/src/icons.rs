@@ -94,8 +94,6 @@ icons! {
     GIT_BRANCH => "git-branch",
     GO_TO_FILE => "go-to-file",
     GIT_COMMIT => "git-commit",
-    LAYOUT_SIDEBAR_LEFT => "layout-sidebar-left",
-    LAYOUT_SIDEBAR_LEFT_OFF => "layout-sidebar-left-off",
     LAYOUT_SIDEBAR_RIGHT => "layout-sidebar-right",
     LAYOUT_SIDEBAR_RIGHT_OFF => "layout-sidebar-right-off",
     REFRESH => "refresh",

@@ -16,7 +16,7 @@ use ghostty_vt::style::{Palette, RgbColor, Underline};
 use ghostty_vt::terminal::{Event, Mode, Point, PointCoordinate, ScrollViewport};
 use ghostty_vt::{Terminal, TerminalOptions};
 use gpui::{
-    Context, EventEmitter, FocusHandle, FontStyle, FontWeight, HighlightStyle, Hsla, IntoElement, KeyDownEvent,
+    Context, Entity, EventEmitter, FocusHandle, FontStyle, FontWeight, HighlightStyle, Hsla, IntoElement, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render, ScrollEvent, SharedString, StrikethroughStyle, Task, UnderlineStyle, Window,
     canvas, div, font, prelude::*, px,
 };
@@ -43,6 +43,30 @@ pub enum TerminalEvent {
     TitleChanged,
     /// The working directory changed (spec 12.6): the Explorer follows the focused terminal.
     CwdChanged,
+    /// The agent it runs wrote a plan file it hasn't had opened (spec 12.7). Said again on each
+    /// check until [`TerminalView::plan_opened`].
+    PlanWritten(PathBuf),
+    /// Right-clicked here (window coordinates): the project says what its pane can do and calls
+    /// [`TerminalView::open_context_menu`].
+    ContextMenu(gpui::Point<Pixels>),
+}
+
+/// The terminal's pane, for its context menu's Float / Full items.
+#[derive(Clone, Copy, Default)]
+pub struct PaneState {
+    pub floating: bool,
+    pub zoomed: bool,
+}
+
+/// The coding agent a terminal runs (spec 12.7).
+struct AgentRun {
+    agent: crate::terminal_agent::Agent,
+    /// When it became the foreground process (Unix ms): older plan files aren't its.
+    since_ms: u64,
+    /// Plan files opened for it, which don't open by themselves again.
+    opened: std::collections::HashSet<PathBuf>,
+    /// A look for its plan file is under way.
+    checking: bool,
 }
 
 impl EventEmitter<TerminalEvent> for TerminalView {}
@@ -73,6 +97,9 @@ pub struct TerminalView {
     cwd: Option<PathBuf>,
     osc7_seen: bool,
     _process_poll: Option<Task<()>>,
+    /// The coding agent in the foreground, if it is one (spec 12.7).
+    agent: Option<AgentRun>,
+    _plan_check: Option<Task<()>>,
     focus: FocusHandle,
     render_state: RenderState,
     rows: RowIterator,
@@ -98,6 +125,8 @@ pub struct TerminalView {
     agent_terminal: bool,
     /// Drawn in the agent panel: its last lines, read-only, at the server's size.
     preview: bool,
+    /// The drawn right-click menu (GPUI Kit's, off macOS) and where it opens.
+    context_menu: Option<(Entity<gpui_kit::component::menu::PopupMenu>, gpui::Point<Pixels>, gpui::Subscription)>,
 }
 
 /// The size an agent's terminal starts at on the server (`threads.rs`).
@@ -197,6 +226,8 @@ impl TerminalView {
             cwd: None,
             osc7_seen: false,
             _process_poll: None,
+            agent: None,
+            _plan_check: None,
             focus: cx.focus_handle(),
             render_state: RenderState::new().expect("libghostty render state"),
             rows: RowIterator::new().expect("libghostty row iterator"),
@@ -215,6 +246,7 @@ impl TerminalView {
             _reconnect: None,
             agent_terminal: false,
             preview: false,
+            context_menu: None,
         }
     }
 
@@ -253,6 +285,8 @@ impl TerminalView {
     /// Explorer (unless the shell reports its folder itself with OSC 7).
     fn check_process(&mut self, cx: &mut Context<Self>) {
         let Some(session) = self.session.as_ref().filter(|s| !s.exited) else {
+            self.agent = None;
+            self._plan_check = None;
             if self.process.take().is_some() {
                 cx.emit(TerminalEvent::TitleChanged);
                 cx.notify();
@@ -267,6 +301,46 @@ impl TerminalView {
         }
         if !self.osc7_seen {
             self.set_cwd(cwd, cx);
+        }
+        self.check_agent(cx);
+    }
+
+    /// Whether the foreground process is a coding agent (spec 12.7).
+    pub fn runs_agent(&self) -> bool {
+        self.agent.is_some()
+    }
+
+    /// Notes the agent in the foreground (or that there's none now), then looks for a plan file
+    /// it wrote since it started (spec 12.7).
+    fn check_agent(&mut self, cx: &mut Context<Self>) {
+        let agent = self.process.as_deref().and_then(crate::terminal_agent::agent_of);
+        if agent != self.agent.as_ref().map(|run| run.agent) {
+            self.agent = agent.map(|agent| AgentRun { agent, since_ms: scry_core::transcript::now_ms(), opened: Default::default(), checking: false });
+            self._plan_check = None;
+        }
+        let Some(run) = self.agent.as_mut().filter(|run| !run.checking) else { return };
+        let Some(dir) = run.agent.plan_dir() else { return };
+        run.checking = true;
+        let since = run.since_ms;
+        let found = self.backend.newest_file(PathBuf::from(dir), "md".into(), since);
+        self._plan_check = Some(cx.spawn(async move |this, cx| {
+            let found = found.await;
+            this.update(cx, |this, cx| {
+                // Still the same agent run.
+                let Some(run) = this.agent.as_mut().filter(|run| run.since_ms == since) else { return };
+                run.checking = false;
+                if let Some((path, _)) = found.filter(|(path, _)| !run.opened.contains(path)) {
+                    cx.emit(TerminalEvent::PlanWritten(path));
+                }
+            })
+            .ok();
+        }));
+    }
+
+    /// The plan file was opened for its agent: it doesn't open by itself again (spec 12.7).
+    pub fn plan_opened(&mut self, path: PathBuf) {
+        if let Some(run) = &mut self.agent {
+            run.opened.insert(path);
         }
     }
 
@@ -563,6 +637,11 @@ impl TerminalView {
         cx.stop_propagation();
     }
 
+    /// Types text into the program as a paste (Add to Agent, spec 12.7).
+    pub fn type_text(&mut self, text: &str) {
+        self.paste(text);
+    }
+
     /// Pastes text, bracketed when the program asked for it (so agents see it as one paste).
     fn paste(&mut self, text: &str) {
         let Some(session) = &self.session else { return };
@@ -735,6 +814,104 @@ impl TerminalView {
             self.send_mouse(mouse::Action::Release, Some(mouse::Button::Left), event.position, &event.modifiers);
         }
         self.select_anchor = None;
+    }
+
+    /// A right-click: focus, keep the selection (for Copy) and ask the project for the menu.
+    fn on_right_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        if self.preview {
+            return;
+        }
+        cx.stop_propagation();
+        cx.emit(TerminalEvent::ContextMenu(event.position));
+    }
+
+    /// Whether keys and pastes reach a program (not a preview, not an agent's finished command).
+    fn accepts_input(&self) -> bool {
+        !self.preview && self.session.as_ref().is_some_and(|s| !s.exited)
+    }
+
+    fn on_copy(&mut self, _: &crate::actions::TerminalCopy, _: &mut Window, cx: &mut Context<Self>) {
+        match self.selected_text() {
+            Some(text) => cx.write_to_clipboard(gpui::ClipboardItem::new_string(text)),
+            // Nothing selected: ⌘C goes on to the key handler (and the app), as before.
+            None => cx.propagate(),
+        }
+    }
+
+    fn on_paste(&mut self, _: &crate::actions::TerminalPaste, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.accepts_input() {
+            return;
+        }
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            self.paste(&text);
+        }
+    }
+
+    fn on_select_all(&mut self, _: &crate::actions::TerminalSelectAll, _: &mut Window, cx: &mut Context<Self>) {
+        if self.preview {
+            return;
+        }
+        if let Some(session) = &self.session
+            && let Ok(Some(all)) = session.terminal.select_all()
+        {
+            let _ = session.terminal.set_selection(Some(&all));
+        }
+        cx.notify();
+    }
+
+    /// The right-click menu (spec 12.1): copy and paste, then the pane's split, float, full and
+    /// close, as in its header. Native on macOS; GPUI Kit's drawn menu elsewhere.
+    pub fn open_context_menu(&mut self, at: gpui::Point<Pixels>, pane: PaneState, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::actions::{ClearTerminal, CloseTab, SplitDown, SplitRight, TerminalCopy, TerminalPaste, TerminalSelectAll, ToggleFloatPane, ToggleZoomPane};
+        use crate::native_menu::MenuEntry;
+        let mut entries: Vec<MenuEntry> = vec![
+            Some(("Copy", Box::new(TerminalCopy), self.selected_text().is_none())),
+            Some(("Paste", Box::new(TerminalPaste), !self.accepts_input() || cx.read_from_clipboard().and_then(|i| i.text()).is_none())),
+            Some(("Select All", Box::new(TerminalSelectAll), self.session.is_none())),
+            None,
+            Some(("Split Right", Box::new(SplitRight), false)),
+            Some(("Split Down", Box::new(SplitDown), false)),
+            Some((if pane.floating { "Dock Pane" } else { "Float Pane" }, Box::new(ToggleFloatPane), false)),
+        ];
+        if !pane.floating {
+            entries.push(Some((if pane.zoomed { "Exit Full Pane" } else { "Full Pane" }, Box::new(ToggleZoomPane), false)));
+        }
+        entries.extend([
+            None,
+            Some(("Clear Terminal", Box::new(ClearTerminal) as Box<dyn gpui::Action>, self.session.is_none())),
+            None,
+            Some(("Close Terminal", Box::new(CloseTab), false)),
+        ]);
+        let focus = self.focus.clone();
+
+        #[cfg(target_os = "macos")]
+        {
+            let items = crate::native_menu::menu_items(entries, &focus, window);
+            crate::native_menu::show(items, focus, at, window, cx);
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            use gpui_kit::component::menu::PopupMenu;
+            let menu = PopupMenu::build(window, cx, move |mut menu, _, _| {
+                menu = menu.action_context(focus).min_w(px(200.));
+                for entry in entries {
+                    menu = match entry {
+                        None => menu.separator(),
+                        Some((label, action, disabled)) => menu.menu_with_disabled(label, action, disabled),
+                    };
+                }
+                menu
+            });
+            let dismissed = cx.subscribe(&menu, |this, _, _: &gpui::DismissEvent, cx| {
+                this.context_menu = None;
+                cx.notify();
+            });
+            menu.read(cx).focus_handle(cx).focus(window, cx);
+            self.context_menu = Some((menu, at, dismissed));
+        }
+        cx.notify();
     }
 
     /// The selected text, with soft-wrapped lines joined and trailing blanks trimmed.
@@ -950,6 +1127,10 @@ impl Render for TerminalView {
             .on_key_down(cx.listener(Self::on_key_down))
             .on_scroll(cx.listener(Self::on_scroll))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
+            .on_action(cx.listener(Self::on_copy))
+            .on_action(cx.listener(Self::on_paste))
+            .on_action(cx.listener(Self::on_select_all))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .relative()
@@ -964,6 +1145,12 @@ impl Render for TerminalView {
             .text_size(px(fonts.terminal_size))
             .line_height(px(line_height))
             .cursor_text();
+
+        // The drawn context menu (off macOS), above everything, where the right-click was.
+        let context_menu = self.context_menu.as_ref().map(|(menu, at, _)| {
+            gpui::deferred(gpui::anchored().position(*at).snap_to_window_with_margin(px(8.)).child(menu.clone())).with_priority(2)
+        });
+        let root = root.children(context_menu);
 
         if let Some(error) = &self.error {
             let error = if self.agent_terminal { error.clone() } else { format!("Terminal failed to start: {error}") };

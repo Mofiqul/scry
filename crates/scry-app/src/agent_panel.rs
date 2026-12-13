@@ -35,6 +35,10 @@ use crate::settings::Settings;
 use crate::terminal::TerminalView;
 use crate::theme::Theme;
 
+/// Whether the panel can be opened. It's set aside (spec Article 14) while agents run in terminals
+/// (12.7), to come back as an extension: off, nothing opens it and no agents are looked for.
+pub const AGENT_PANEL: bool = false;
+
 pub struct AgentPanel {
     project: WeakEntity<Project>,
     backend: Backend,
@@ -181,7 +185,9 @@ impl AgentPanel {
             ticking: false,
             _tick: None,
         };
-        panel.resolve_agents(cx);
+        if AGENT_PANEL {
+            panel.resolve_agents(cx);
+        }
         panel.listen(window, cx);
         // The server's threads in this project, from before (another window, or a detach).
         panel.adopt(backend.server_threads(), window, cx);

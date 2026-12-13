@@ -429,6 +429,18 @@ impl Backend {
         }
     }
 
+    /// The newest file in `dir` (`~` for the project machine's home) with extension `ext` changed
+    /// since `since_ms`, and when: an agent's plan file (spec 12.7).
+    pub fn newest_file(&self, dir: PathBuf, ext: String, since_ms: u64) -> Task<Option<(PathBuf, u64)>> {
+        match self.connection() {
+            None => self.inner.executor.spawn(async move { file_ops::newest_file(&dir, &ext, since_ms) }),
+            Some(connection) => {
+                let reply = connection.request(Request::NewestFile { dir, ext, since_ms });
+                self.inner.executor.spawn(async move { decode(reply.await.unwrap_or_else(|_| Err(CLOSED.into()))).unwrap_or(None) })
+            }
+        }
+    }
+
     /// Whether a repo-relative or absolute path is a file. Synchronous.
     pub fn is_file(&self, path: impl AsRef<Path>) -> bool {
         let path = self.root().join(path);

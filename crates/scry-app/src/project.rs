@@ -1405,6 +1405,7 @@ impl Project {
                 .detach();
             }
             FileEditorEvent::Message(text, error) => this.show_message(text.clone(), *error, cx),
+            FileEditorEvent::AddToAgent { abs, lines } => this.add_to_agent(abs, *lines, window, cx),
             FileEditorEvent::Close => {
                 if let Some((group, index)) = this.tab_of(editor) {
                     this.close_tab(group, index, window, cx);
@@ -1957,7 +1958,7 @@ impl Project {
 
     /// Shows a new terminal in the focused pane when it's empty, else in a new tab.
     fn add_terminal(&mut self, terminal: Entity<TerminalView>, window: &mut Window, cx: &mut Context<Self>) {
-        self.watch_terminal(terminal.clone(), cx);
+        self.watch_terminal(terminal.clone(), window, cx);
         self.place_terminal(terminal, window, cx);
     }
 
@@ -1973,17 +1974,88 @@ impl Project {
         self.after_tab_change(cx);
     }
 
-    /// Retitles its tab; a new folder moves the Explorer when it's the followed terminal.
-    fn watch_terminal(&mut self, terminal: Entity<TerminalView>, cx: &mut Context<Self>) {
-        cx.subscribe(&terminal, |this, terminal, event, cx| match event {
+    /// Retitles its tab; a new folder moves the Explorer when it's the followed terminal; its
+    /// agent's plan file opens beside it.
+    fn watch_terminal(&mut self, terminal: Entity<TerminalView>, window: &mut Window, cx: &mut Context<Self>) {
+        cx.subscribe_in(&terminal, window, |this, terminal, event, window, cx| match event {
             TerminalEvent::TitleChanged => cx.notify(),
             TerminalEvent::CwdChanged => {
                 if this.last_terminal.as_ref().is_some_and(|t| *t == terminal.downgrade()) {
-                    this.follow_terminal(&terminal, cx);
+                    this.follow_terminal(terminal, cx);
                 }
+            }
+            TerminalEvent::PlanWritten(path) => this.plan_written(terminal, path.clone(), window, cx),
+            // Right-click: its pane becomes the focused one, so the menu's pane actions act on it.
+            TerminalEvent::ContextMenu(at) => {
+                let pane = this.pane_of_terminal(terminal);
+                let floating = pane.is_some_and(|id| this.is_floating(id));
+                let zoomed = pane.is_some_and(|id| this.space_of(id).is_some_and(|i| this.spaces[i].zoomed == Some(id)));
+                if let Some(id) = pane {
+                    this.set_active_pane(id);
+                    cx.notify();
+                }
+                let at = *at;
+                terminal.update(cx, |t, cx| t.open_context_menu(at, crate::terminal::PaneState { floating, zoomed }, window, cx));
             }
         })
         .detach();
+    }
+
+    /// The terminal an editor's Add to Agent goes to (spec 12.7): the last-focused terminal when
+    /// it runs an agent, else any that does.
+    fn agent_terminal(&self, cx: &gpui::App) -> Option<Entity<TerminalView>> {
+        let last = self.last_terminal.as_ref().and_then(|t| t.upgrade()).filter(|t| t.read(cx).runs_agent());
+        last.or_else(|| self.terminals().into_iter().find(|t| t.read(cx).runs_agent()))
+    }
+
+    /// Add to Agent (spec 12.7): types a mention of the file (and lines) into the agent's
+    /// terminal and focuses it.
+    pub fn add_to_agent(&mut self, abs: &Path, lines: Option<(usize, usize)>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(terminal) = self.agent_terminal(cx) else {
+            self.show_message("No agent running in a terminal".into(), true, cx);
+            return;
+        };
+        let text = crate::terminal_agent::mention(abs, terminal.read(cx).cwd(), lines);
+        terminal.update(cx, |t, _| t.type_text(&text));
+        if let Some(pane) = self.pane_of_terminal(&terminal) {
+            self.activate_group(pane, cx);
+            if let Some(group) = self.group_by_mut(pane)
+                && let Some(index) = group.tabs.tabs.iter().position(|tab| matches!(&tab.item, EditorItem::Terminal(t) if *t == terminal))
+            {
+                group.tabs.active = Some(index);
+            }
+        }
+        self.after_tab_change(cx);
+        terminal.update(cx, |t, cx| t.focus(window, cx));
+        self.terminal_focused(&terminal, cx);
+    }
+
+    /// The pane showing a terminal.
+    fn pane_of_terminal(&self, terminal: &Entity<TerminalView>) -> Option<GroupId> {
+        self.spaces.iter().flat_map(|space| space.panes()).find(|&id| {
+            self.group_by(id).is_some_and(|group| group.tabs.tabs.iter().any(|tab| matches!(&tab.item, EditorItem::Terminal(t) if t == terminal)))
+        })
+    }
+
+    /// An agent in `terminal` wrote its plan file (spec 12.7): it opens in a pane split right of
+    /// the terminal, without taking focus, once the terminal's tab is on screen (until then the
+    /// terminal says it again). A file already open stays where it is.
+    pub fn plan_written(&mut self, terminal: &Entity<TerminalView>, abs: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pane) = self.pane_of_terminal(terminal) else { return };
+        if self.space_of(pane) != Some(self.active_space) {
+            return;
+        }
+        terminal.update(cx, |t, _| t.plan_opened(abs.clone()));
+        let path = self.project_path(&abs);
+        if self.pane_with(&format!("file:{path}")).is_some() {
+            return;
+        }
+        let was_active = self.active_group();
+        self.set_active_pane(pane);
+        let beside = self.split_empty(Axis::Row, window, cx);
+        self.open_file_in(beside, path, false, None, false, window, cx);
+        self.set_active_pane(was_active);
+        cx.notify();
     }
 
     /// A new login shell in the focused pane if it's empty (else a new tab).
@@ -2216,7 +2288,9 @@ impl Project {
 
     pub fn settings_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // `[[agents]]` may have changed.
-        self.agent_panel.update(cx, |panel, cx| panel.resolve_agents(cx));
+        if crate::agent_panel::AGENT_PANEL {
+            self.agent_panel.update(cx, |panel, cx| panel.resolve_agents(cx));
+        }
         // Server settings may have changed: restart them (open files reconnect).
         self.lsp.update(cx, |m, cx| m.restart_all(cx));
         for editor in self.file_editors().cloned().collect::<Vec<_>>() {
@@ -2306,7 +2380,8 @@ impl Project {
     /// Restores the saved tabs, then opens the terminals (adopting the server's, spec 12.5).
     pub fn apply_tab_state(&mut self, state: &TabState, window: &mut Window, cx: &mut Context<Self>) {
         self.show_files = state.show_files;
-        self.show_agent = state.show_agent;
+        // A panel set aside stays closed (spec Article 14).
+        self.show_agent = state.show_agent && crate::agent_panel::AGENT_PANEL;
         self.files_width = state.files_width.clamp(MIN_FILES, MAX_FILES);
         self.agent_width = state.agent_width.clamp(MIN_AGENT, MAX_AGENT);
         self.agent_panel.update(cx, |p, cx| p.restore_threads(&state.agent_thread_ids, &state.agent_threads, state.active_agent_thread, window, cx));
@@ -2609,7 +2684,7 @@ impl Project {
         }
     }
 
-    /// Switches the left pane (tabs, ⇧⌘E / ⌃⇧G), showing it if hidden, and focuses its list.
+    /// Switches the side pane (its tabs, ⇧⌘E / ⌃⇧G), showing it if hidden, and focuses its list.
     pub fn show_left_view(&mut self, view: LeftView, window: &mut Window, cx: &mut Context<Self>) {
         self.set_left_view(view, cx);
         self.show_files = true;
@@ -2661,12 +2736,12 @@ impl Project {
         self.show_files && width - self.files_width - DIVIDER >= MIN_DIFF
     }
 
-    /// The left pane's width, without its line.
+    /// The side pane's width, without its line.
     pub fn files_width(&self) -> f32 {
         self.files_width
     }
 
-    /// The left pane's width as drawn now: growing or shrinking after ⌘B (spec 4.9).
+    /// The side pane's width as drawn now: growing or shrinking after ⌘B (spec 4.9).
     pub fn files_drawn(&self, width: f32) -> f32 {
         let target = if self.files_visible(width) { self.files_width } else { 0.0 };
         side_drawn(self.files_motion.as_ref(), target)
@@ -2730,7 +2805,7 @@ impl Project {
             return;
         }
         let terminal = cx.new(|cx| TerminalView::agent(self.backend.clone(), id, false, cx));
-        self.watch_terminal(terminal.clone(), cx);
+        self.watch_terminal(terminal.clone(), window, cx);
         let pane = self.split_empty(Axis::Row, window, cx);
         if let Some(group) = self.group_by_mut(pane) {
             group.tabs.open(key, false, || EditorItem::Terminal(terminal.clone()));
@@ -2818,13 +2893,14 @@ impl Project {
         match divider {
             Divider::Files => {
                 let agent = if self.show_agent { self.agent_width + DIVIDER } else { 0.0 };
+                // The side pane is at the window's right edge.
                 let max = MAX_FILES.min(width - agent - MIN_DIFF - DIVIDER).max(MIN_FILES);
-                self.files_width = x.clamp(MIN_FILES, max);
+                self.files_width = (width - x - DIVIDER).clamp(MIN_FILES, max);
             }
             Divider::Agent => {
                 let files = if self.show_files { self.files_width + DIVIDER } else { 0.0 };
                 let max = MAX_AGENT.min(width - files - MIN_DIFF - DIVIDER).max(MIN_AGENT);
-                self.agent_width = (width - x - DIVIDER).clamp(MIN_AGENT, max);
+                self.agent_width = (width - files - x - DIVIDER).clamp(MIN_AGENT, max);
             }
         }
         cx.notify();
@@ -2872,21 +2948,23 @@ impl Render for Project {
 
         // Flush panes separated by lines (spec 4.3).
         let dragging = self.dragging;
-        let mut cards = div().flex().flex_row().flex_1().min_h_0();
-        if show_files {
-            cards = cards
-                .child(div().flex_none().h_full().w(px(files_drawn)).overflow_hidden().flex().justify_end().child(self.render_files(&theme, cx)))
-                .child(divider("files-divider", dragging == Some(Divider::Files), &theme, cx.listener(|this, _: &MouseDownEvent, _, _| {
-                    this.dragging = Some(Divider::Files)
-                })));
-        }
-        cards = cards.child(self.render_editor_area(&theme, cx));
+        // The editor area, the agent panel, then the side pane (Explorer / Source Control) at the
+        // right edge (spec 6.1).
+        let mut cards = div().flex().flex_row().flex_1().min_h_0().child(self.render_editor_area(&theme, cx));
         if show_agent {
             cards = cards
                 .child(divider("agent-divider", dragging == Some(Divider::Agent), &theme, cx.listener(|this, _: &MouseDownEvent, _, _| {
                     this.dragging = Some(Divider::Agent)
                 })))
                 .child(div().flex_none().h_full().w(px(agent_drawn)).overflow_hidden().child(self.render_agent(&theme, cx)));
+        }
+        if show_files {
+            cards = cards
+                .child(divider("files-divider", dragging == Some(Divider::Files), &theme, cx.listener(|this, _: &MouseDownEvent, _, _| {
+                    this.dragging = Some(Divider::Files)
+                })))
+                // It grows and shrinks sliding at the window's edge (4.9).
+                .child(div().flex_none().h_full().w(px(files_drawn)).overflow_hidden().child(self.render_files(&theme, cx)));
         }
 
         // Quick Open floats at the top of the window, centered, over everything.
@@ -2919,7 +2997,7 @@ impl Render for Project {
 
 impl Project {
     fn render_files(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        // Its tabs are in the title bar (spec 6.1).
+        // Its tabs are in the title bar, above it (spec 6.1).
         // The left pane's text is 1 px smaller than the rest of the UI (spec 4.6).
         let card = card(theme).w(px(self.files_width)).flex_none().text_size(px(12.));
         match self.left_view {
@@ -3248,9 +3326,7 @@ impl Project {
             Some(EditorItem::Terminal(terminal)) => cached(terminal.clone()).into_any_element(),
             Some(EditorItem::Diff(_) | EditorItem::Commit { .. }) => cached(group.diff_view.clone()).into_any_element(),
         };
-        // A tab's only pane has no header: the title bar's tab names it (spec 9.8).
-        let header = !matches!(self.space().layout, Layout::Group(only) if only == id) || self.is_floating(id);
-        frame.when(header, |d| d.child(self.render_pane_header(group, single, theme, cx))).child(content).children(overlay).into_any_element()
+        frame.child(self.render_pane_header(group, single, theme, cx)).child(content).children(overlay).into_any_element()
     }
 
     /// An empty pane (the project's last one, its item closed).
@@ -3286,6 +3362,7 @@ impl Project {
             EditorItem::Terminal(_) => (None, false),
         };
         let deleted = matches!(&tab.item, EditorItem::File(editor) if editor.read(cx).deleted);
+        let header_group: gpui::SharedString = format!("pane-header-{id}").into();
         let floating = self.is_floating(id);
         let zoomed = self.space().zoomed == Some(id);
         let mut actions = div().flex().flex_none().items_center().gap_0p5();
@@ -3368,20 +3445,24 @@ impl Project {
                     d.on_drag(dragged, |pane, _, _, cx| cx.new(|_| DragPill { title: pane.title.clone(), glyph: pane.glyph }))
                 }
             })
+            .group(header_group.clone())
             .flex()
             .flex_none()
             .items_center()
             .gap_1p5()
             .h(px(PANE_HEADER_HEIGHT))
-            .pl_2()
+            .pl(px(10.))
             .pr_1()
-            // The focused pane's header has the pane's colour, the others a muted shade (9.8).
-            .bg(if focused { theme.editor } else { theme.pane_header_muted_bg })
-            .border_b_1()
-            .border_color(theme.card_border)
+            // Part of the pane: its colour, no line under it; the focused pane's title is bright
+            // (9.8).
+            .bg(theme.editor)
             .text_size(px(12.))
             .text_color(fg)
-            .child(crate::process_icons::render(self.item_icon(&tab.item, cx), 14., fg))
+            // A terminal's plain prompt glyph; a file's or diff's own icon.
+            .map(|d| match &tab.item {
+                EditorItem::Terminal(_) => d.child(icon(icons::TERMINAL, 14.).text_color(fg)),
+                _ => d.child(crate::process_icons::render(self.item_icon(&tab.item, cx), 14., fg)),
+            })
             .child(
                 div()
                     .min_w_0()
@@ -3394,8 +3475,17 @@ impl Project {
             )
             .when_some(folder, |d, folder| d.child(div().min_w_0().flex_shrink_1().truncate().text_color(theme.description).child(folder)))
             .child(div().flex_1())
-            .child(actions)
-            .child(close)
+            // Faint until the header is hovered (or a file has unsaved changes, its dot).
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_0p5()
+                    .when(!dirty && !floating, |d| d.opacity(0.45).group_hover(header_group, |s| s.opacity(1.)))
+                    .child(actions)
+                    .child(close),
+            )
             // Double-clicking a preview's header keeps it (spec 9.1).
             .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
                 if event.click_count() == 2
@@ -3755,7 +3845,8 @@ mod tests {
             p.show_agent = false;
             p.apply_tab_state(&restored, window, cx);
         }));
-        assert!(vcx.update(|_, cx| project.read(cx).show_agent), "shown again after the restart");
+        let shown = vcx.update(|_, cx| project.read(cx).show_agent);
+        assert_eq!(shown, crate::agent_panel::AGENT_PANEL, "shown again after the restart, while the panel isn't set aside");
         drop(vcx);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4090,6 +4181,36 @@ mod tests {
         drop((vcx, vcx2));
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[gpui::test]
+    fn an_agents_plan_file_opens_beside_its_terminal_without_taking_focus(cx: &mut TestAppContext) {
+        let (project, mut vcx, dir) = project(cx, "agent-plan");
+        let terminal = vcx.update(|_, cx| project.read(cx).terminals()[0].clone());
+        let terminal_pane = vcx.update(|_, cx| project.read(cx).active_group());
+        let plan = dir.join("plan.md");
+        std::fs::write(&plan, "# Plan").unwrap();
+        let written = |vcx: &mut VisualTestContext| {
+            let (terminal, plan) = (terminal.clone(), plan.clone());
+            vcx.update(|window, cx| project.update(cx, |p, cx| p.plan_written(&terminal, plan, window, cx)));
+        };
+        written(&mut vcx);
+        vcx.update(|_, cx| {
+            let p = project.read(cx);
+            assert_eq!(p.space().layout.groups().len(), 2, "split beside the terminal");
+            assert!(p.pane_with(&format!("file:{}", p.project_path(&plan))).is_some(), "the plan is open");
+            assert_eq!(p.active_group(), terminal_pane, "the terminal keeps focus");
+        });
+        // Written again: it stays where it is, no second pane.
+        written(&mut vcx);
+        assert_eq!(vcx.update(|_, cx| project.read(cx).space().layout.groups().len()), 2);
+
+        // Add to Agent with no agent running says so.
+        vcx.update(|window, cx| project.update(cx, |p, cx| p.add_to_agent(&plan, Some((1, 2)), window, cx)));
+        let message = vcx.update(|_, cx| project.read(cx).message.clone());
+        assert_eq!(message, Some(("No agent running in a terminal".to_string(), true)));
+        drop(vcx);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[gpui::test]

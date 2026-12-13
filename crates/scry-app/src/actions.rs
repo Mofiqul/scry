@@ -43,6 +43,7 @@ actions!(
         SplitRight,
         SplitDown,
         ToggleZoomPane,
+        ToggleFloatPane,
         ClearTerminal,
         FocusGroupLeft,
         FocusGroupRight,
@@ -79,13 +80,16 @@ actions!(rename, [RenameSymbol, ConfirmRename, CancelRename]);
 actions!(completion, [TriggerSuggest]);
 
 // ⌥⌘C in a file tab: copy `name.rs:10` / `name.rs:10-14`.
-actions!(file_editor, [CopyLocation]);
+actions!(file_editor, [CopyLocation, AddToAgent]);
 
 // Commit message field (key context "CommitBox").
 actions!(commit_box, [CommitChanges, LeaveCommitBox]);
 
 // Source control keys in the file list.
 actions!(file_list_scm, [DiscardSelected]);
+
+// The terminal's copy, paste and select all (key context "Terminal"; its context menu, spec 12.1).
+actions!(terminal, [TerminalCopy, TerminalPaste, TerminalSelectAll]);
 
 // Explorer context-menu operations (spec 7.2), plus the inline name row's keys.
 actions!(
@@ -124,6 +128,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-.", gpui_kit::component::input::ToggleCodeActions, Some("Input")),
         KeyBinding::new("f2", RenameSymbol, Some("Input")),
         KeyBinding::new("cmd-alt-c", CopyLocation, Some("Input")),
+        // A mention of the file (and selected lines) typed into the agent's terminal (spec 12.7).
+        KeyBinding::new("cmd-alt-k", AddToAgent, Some("Input")),
         KeyBinding::new("enter", ConfirmRename, Some("RenameBox")),
         KeyBinding::new("escape", CancelRename, Some("RenameBox")),
         KeyBinding::new("cmd-shift-]", NextTab, None),
@@ -138,8 +144,6 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-8", ActivateTab8, None),
         KeyBinding::new("cmd-9", ActivateLastTab, None),
         KeyBinding::new("cmd-b", ToggleFileList, None),
-        KeyBinding::new("cmd-alt-b", ToggleAgentPanel, None),
-        KeyBinding::new("cmd-l", FocusAgentPrompt, None),
         KeyBinding::new("escape", CancelAgentTurn, Some("AgentPanel")),
         KeyBinding::new("cmd-n", NewAgentThread, Some("AgentPanel")),
         KeyBinding::new("cmd-e", EditAgentPlan, Some("AgentPanel")),
@@ -161,8 +165,6 @@ pub fn bind_keys(cx: &mut App) {
         // VS Code's keys elsewhere; the terminal keeps ⌃B (tmux, shells).
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-b", ToggleFileList, Some("!Terminal")),
-        #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-alt-b", ToggleAgentPanel, Some("!Terminal")),
         KeyBinding::new("cmd-shift-e", ShowExplorer, None),
         KeyBinding::new("ctrl-shift-g", ShowSourceControl, None),
         KeyBinding::new("ctrl-cmd-1", ShowSideBySide, None),
@@ -177,6 +179,10 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-k cmd-\\", SplitDown, None),
         // Full: the focused pane fills its tab (spec 9.8).
         KeyBinding::new("cmd-shift-enter", ToggleZoomPane, None),
+        // The terminal's ⌘C / ⌘V / ⌘A (its context menu shows them; spec 12.1).
+        KeyBinding::new("cmd-c", TerminalCopy, Some("Terminal")),
+        KeyBinding::new("cmd-v", TerminalPaste, Some("Terminal")),
+        KeyBinding::new("cmd-a", TerminalSelectAll, Some("Terminal")),
         KeyBinding::new("cmd-k cmd-left", FocusGroupLeft, None),
         KeyBinding::new("cmd-k cmd-right", FocusGroupRight, None),
         KeyBinding::new("cmd-k cmd-up", FocusGroupUp, None),
@@ -265,4 +271,13 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("enter", AcceptFilter, Some("FileFilter")),
         KeyBinding::new("down", AcceptFilter, Some("FileFilter")),
     ]);
+    // The agent panel's own keys, while it can be opened (spec Article 14).
+    if crate::agent_panel::AGENT_PANEL {
+        cx.bind_keys([
+            KeyBinding::new("cmd-alt-b", ToggleAgentPanel, None),
+            KeyBinding::new("cmd-l", FocusAgentPrompt, None),
+            #[cfg(not(target_os = "macos"))]
+            KeyBinding::new("ctrl-alt-b", ToggleAgentPanel, Some("!Terminal")),
+        ]);
+    }
 }

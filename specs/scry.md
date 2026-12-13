@@ -50,7 +50,7 @@ marked **Planned**. Update the spec before the code.
   - [5.3 Focus](#53-focus)
   - [5.4 Resizing and narrow windows](#54-resizing-and-narrow-windows)
 - [Article 6 — Source Control](#article-6--source-control)
-  - [6.1 Left pane tabs](#61-left-pane-tabs)
+  - [6.1 Side pane tabs](#61-side-pane-tabs)
   - [6.2 Changes list](#62-changes-list)
   - [6.3 Live updates](#63-live-updates)
   - [6.4 Commit box](#64-commit-box)
@@ -142,7 +142,8 @@ SSH or Tailscale (3.2).
 - Update live within ~200 ms of a change on disk or in the index (6.3)
 - VS Code's source control actions: stage, unstage, discard, commit, amend, push (6.4–6.6)
 - One window, many projects, each in a tab, restored on relaunch (3.1, 3.4)
-- Agents in terminals (Article 12) and in the ACP agent panel on the right (Article 14)
+- Agents in terminals, with their plan files beside them and editor context sent to them (12.7);
+  the ACP agent panel on the right (Article 14) is set aside
 - Detach and attach: closing the window leaves terminals, agents and unsaved edits running; reopening
   brings them back; projects on other machines over SSH ([`client-server.md`](client-server.md))
 - Remote projects over SSH and Tailscale SSH, with typing as fast as local (**Planned**)
@@ -361,7 +362,8 @@ Everything is drawn after the VS Code element named in each section.
 
 `[◧]` toggles the left pane, `(s)` is the project switcher (4.5), then the active project's tabs.
 The middle card shows the active tab's panes (9.8), here a terminal beside a terminal over a file;
-the right card is the ACP agent panel (Article 14), hidden until opened.
+the right card is the ACP agent panel (Article 14), hidden until opened (set aside for now: it
+isn't shown).
 
 ### 4.2 Theme, fonts, icons
 
@@ -427,14 +429,15 @@ called cards elsewhere in this spec. The lines between panes are the resize hand
 ### 4.4 Title bar
 
 Scry's own title bar, like VS Code's custom title bar on macOS but 40 px tall: a transparent
-titlebar with the traffic lights inside it, then toggle left pane (Codicon `layout-sidebar-left`,
-⌘B), the project switcher (4.5), the active project's tabs (9.8), and on the right: the `DEV`
-badge in debug builds (3.3) and toggle agent panel (ACP, Article 14). The two pane toggles are
-round buttons, like the switcher, all three 32 px (the tabs' track height). (Side by side / Inline is switched from the status bar, 4.8.)
-While the left pane is shown, the part of the title bar above it (as wide as the pane, wider only
-when the buttons and tabs need it) holds the traffic lights, the two buttons and the left pane's
-tabs (6.1), ending in the pane's 1 px line; the project's tabs (centred) start after it, above the middle
-card, so showing the left pane pushes them right and hiding it brings them back.
+titlebar with the traffic lights inside it, then the project switcher (4.5), the active project's
+tabs (9.8), and on the right: the `DEV` badge in debug builds (3.3), toggle agent panel (ACP,
+Article 14; left out while the panel is set aside) and toggle side pane (Codicon
+`layout-sidebar-right`, ⌘B). The pane toggles are round buttons, like the switcher, 32 px (the
+tabs' track height). (Side by side / Inline is switched from the status bar, 4.8.)
+While the side pane (Explorer / Source Control, 6.1) is shown at the right, the part of the title
+bar above it (as wide as the pane, starting with its 1 px line) holds the pane's tabs (6.1) and
+ends with the side pane toggle; the project's tabs (centred) end before it, above the middle card,
+so showing the side pane pushes them left and hiding it brings them back.
 Likewise, while the agent panel is shown, the part above it (as wide as the panel, starting with
 its 1 px line) holds the panel's thread tabs (14.2) and ends with the agent panel toggle.
 Drag empty space to move the window, double-click to zoom (Scry moves the window itself, so tabs
@@ -447,8 +450,9 @@ The popovers (the project list, Quick Open 9.4, the server picker) have 16 px co
 rows and filter input 10 px ones, concentric inside the 6 px padding. Badges (change counts, the
 `DEV` badge, the vim mode) are pills.
 
-The project switcher is a round button with an icon alone (Codicon `layers`), with a `●` when
-another project's repository changed in the background. Clicking it shows a list under it, like
+The project switcher is a pill button: its icon (Codicon `layers`) and the active project's
+server's name ("This Mac", or the host as in the server picker; cut short with `…` past 140 px),
+with a `●` when another project's repository changed in the background. Clicking it shows a list under it, like
 the server picker (client-server.md 6.6), grouped by server: a header per server ("This Mac"
 first, then each remote host in the order its projects were opened, with its connection dot as in
 the server picker), and under it that server's open projects: icon (a small coloured square with
@@ -457,7 +461,8 @@ a `●` for background changes, `×` on hover to close it; then that server's re
 folders that aren't open (up to 5, from `servers.toml`, client-server.md 6.6), dimmed with a
 folder icon and the path (`~` for home), which open as a project when picked (connecting first
 when needed). Saved servers with recent folders and no open project are listed after the others.
-Then "Open Folder…" (⌘O) and "Open Remote…" (⇧⌘O). Click a row or use ↑ ↓ Enter to switch; Esc or a click outside closes the list.
+Then "New Session" (⌘O, opens a folder as a new project) and "Add Remote Host" (⇧⌘O, the server
+picker). Click a row or use ↑ ↓ Enter to switch; Esc or a click outside closes the list.
 
 The tabs after it are the active project's (9.8): pills in a rounded track (4.6), centred in the
 title bar. The active pill is raised (the pill colour and a soft shadow); the others are text
@@ -544,7 +549,7 @@ instant.
   from nothing
 - A tab's icon stack (4.5): when another pane is focused, its icon glides to the front and the
   others slide back to their new places
-- The left pane's Explorer / Source Control pills (6.1): the raised background slides between them
+- The side pane's Explorer / Source Control pills (6.1): the raised background slides between them
 - Showing and hiding the side panes (⌘B, ⌥⌘B, 5.2): the pane's width grows from or shrinks to
   nothing, its content sliding in from (or out to) the window's edge while the middle card gives
   way; the title bar's part above the left pane (4.4) follows its width, its tabs fading with it.
@@ -564,8 +569,9 @@ previous tab, ⌃Tab / ⌃⇧Tab next / previous project.
 
 ### 5.2 Pane toggles
 
-VS Code's: `⌘B` (`ctrl-b` on Linux / Windows) shows or hides the left pane, `⌥⌘B` (`ctrl-alt-b`) the
-right (ACP agent) pane, hidden by default; the title bar buttons do the same.
+VS Code's: `⌘B` (`ctrl-b` on Linux / Windows) shows or hides the side pane (6.1), `⌥⌘B` (`ctrl-alt-b`) the
+right (ACP agent) pane, hidden by default; the title bar buttons do the same. (⌥⌘B does nothing
+while the panel is set aside, Article 14.)
 - Hiding the pane that has keyboard focus moves focus to the editor area (the active tab), so keys
   keep going somewhere visible; showing a pane doesn't take focus
 - Which panes are shown is kept per project in the session (3.4)
@@ -601,11 +607,13 @@ isn't a git repository" and the status bar shows no branch or counts. When the E
 another repository the view, the Graph and the watcher switch to it, and diff tabs of the old one
 close (they follow the live status).
 
-### 6.1 Left pane tabs
+### 6.1 Side pane tabs
 
-Explorer and Source Control tabs: a small pill group (4.6) of icons alone (Codicons `files` and
-`source-control`), in the title bar (4.4) above the left card while it's shown. The choice is kept per project (Source
-Control by default); `⇧⌘E` shows the Explorer, `⌃⇧G` Source Control, each focusing its list.
+The side pane (Explorer / Source Control) is at the window's right. Its Explorer and Source
+Control tabs are a small pill group (4.6) of icons alone (Codicons `files` and `source-control`),
+in the title bar (4.4) above the pane while it's shown, fading with it as it grows or shrinks. The
+choice is kept per project (Source Control by default); `⇧⌘E` shows the Explorer, `⌃⇧G` Source
+Control, each focusing its list (and showing the pane when it's hidden).
 
 ### 6.2 Changes list
 
@@ -930,9 +938,7 @@ between lines where lines were deleted; the same colors mark the scrollbar's lef
 
 Like tmux windows or iTerm tabs. A project has tabs, shown in the title bar (4.5); each tab is a
 tree of splits whose leaves are panes, nesting both ways; each pane shows one terminal, file or
-diff (9.1) under a slim 24 px header. A tab with a single pane shows no header (the title bar's
-tab already names it; its actions have keys); the header appears once the tab is split, and on
-floating panes.
+diff (9.1) under a slim 24 px header.
 - Pane header: the item's icon and title (a terminal's process, 12.2; a file's name with its
   folder dimmed; a diff's file and side, in its status colour), italic for a preview, then on the
   right its actions (a diff's "n of m" and previous / next change; Markdown's preview buttons,
@@ -941,8 +947,10 @@ floating panes.
   (a dot while a file has unsaved changes), all square buttons with 4 px rounded corners, 20 px in the 24 px header so they
   clear its edges, with 16 px icons (Codicons' grid, sharp on 1x screens), their hover answering at once (only the project redraws, its cached panes
   reused). A terminal's title is followed by its working directory, dimmed
-  (`~` for home). The focused pane's header has the pane's background and a bright title; the
-  others a muted shade (`#1a1b1c` dark, `#f5f5f7` light) and a dimmed title
+  (`~` for home); a terminal shows the plain `terminal` glyph (its tab keeps the process tile).
+  The header is part of the pane: the pane's background, no line under it; the focused pane's
+  title is bright, the others dimmed. Its buttons are faint (45 %) until the header is hovered
+  (always full while a file has unsaved changes or the pane floats)
 - Floating: the button takes the pane out of the tab's splits and floats it above the other panes
   as a card (8 px corners, a border and shadow), first 60 % of the tab's area each way, centred,
   each further one nudged 4 %. Drag its header to move it, and any edge (6 px) or corner (14 px)
@@ -1167,6 +1175,11 @@ VS Code's integrated terminal, as panes in the editor area.
   Enter restarts it; View → Clear Terminal clears the screen and scrollback (and the shell's own
   ⌃L / `clear` work)
 - Closing a terminal's pane ends its shell
+- Right-click shows a context menu (native on macOS, like the editor's, 9.2) with shortcuts:
+  Copy (⌘C, disabled without a selection), Paste (⌘V), Select All (⌘A); Split Right, Split Down,
+  Float Pane / Dock Pane, Full Pane / Exit Full Pane (not on a floating pane), as in the pane's
+  header (9.8); Clear Terminal; Close Terminal (⌘W). Right-clicking focuses the terminal and its
+  pane and keeps the selection
 
 ### 12.2 Titles
 
@@ -1253,6 +1266,28 @@ root (7.1) and so the Source Control repository (Article 6).
 - The Explorer follows a change within ~150 ms of it settling; focusing another terminal moves it
   to that terminal's folder; focusing a file or diff leaves it where it is
 
+### 12.7 Agents in terminals
+
+Coding agents (Claude Code, Codex, Gemini CLI…) run in terminals like any program. Scry knows a
+terminal runs one from its foreground process (the names its icon is chosen by, 12.2), and helps in
+two ways:
+- **Plan files open beside it.** An agent that writes its plan to a file (Claude Code: the newest
+  `~/.claude/plans/*.md`, on the project's machine) has it opened in an editor pane split to the
+  right of its terminal, without taking focus, once the file is written or rewritten after the
+  agent started (a terminal in a tab that isn't on screen gets it when the tab comes on screen).
+  A file already open stays where it is (and reloads from disk, 9.2). Each file
+  opens by itself once per terminal: closed, it comes back only when the agent writes another.
+  Edit and save it there; Claude Code reads the file back when the plan is approved
+- **Add to Agent** (⌥⌘K in the editor, also in its context menu) types a
+  mention of the file into the agent's terminal and focuses it: `@src/main.rs#L10-20 ` for a
+  selection (`#L10` for one line; a selection ending at the start of a line leaves that line out),
+  `@src/main.rs ` without one. The path is relative to the terminal's folder (12.6) when the file
+  is under it, else absolute; one with spaces is quoted (`@"my notes.md" `). It goes as a paste (bracketed when the program asked for it), with
+  no Enter. The agent's terminal is the last-focused terminal running an agent, else any that is;
+  with none, the status bar says so
+- Later: Claude Code's IDE integration (the MCP server it finds by its `~/.claude/ide` lock file),
+  so it sees the editor's selection as it changes and opens its diffs in Scry (Article 8)
+
 ---
 
 ## Article 13 — Extensions — **Planned**
@@ -1270,7 +1305,11 @@ code, and near 0% CPU when idle. Open questions:
 
 ---
 
-## Article 14 — Agent panel (ACP)
+## Article 14 — Agent panel (ACP) — **Set aside**
+
+Set aside: agents run in terminals (12.7), and the panel is to come back as an extension (Article
+13). Its code stays in the app but nothing opens it: no title-bar button, keys or menu items, and
+no agents are looked for at startup. What follows describes it as built.
 
 The right card talks to coding agents over the [Agent Client Protocol](https://agentclientprotocol.com)
 (ACP), the way Zed does, so an agent's work shows as native UI instead of a terminal. ⌥⌘B shows
@@ -1312,7 +1351,7 @@ or hides it (5.2); ⌘L opens it with the prompt box focused.
 
 ### 14.2 The panel
 
-- Its threads are tabs in the title bar, in the part above the panel (as the left pane's tabs sit
+- Its threads are tabs in the title bar, in the part above the panel (as the left pane's buttons sit
   above it, 4.4): a pill per thread with its agent's logo (Claude's, OpenAI's for Codex,
   OpenCode's, Copilot's, π for pi, a sparkle for others) and title, a spinner while it works, `×`
   on hover to end it; then `+`, which lists the agents (new thread with…). That part grows and

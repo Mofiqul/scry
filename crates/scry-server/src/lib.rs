@@ -491,6 +491,7 @@ impl Connection {
             Request::WriteAtomic { path, text } => file_ops::write_atomic(&path, &text).map_err(err).and_then(ok),
             Request::Exists { path } => ok(path.exists()),
             Request::ReadDisk { path } => ok(path.exists().then(|| file_ops::read_text(&path))),
+            Request::NewestFile { dir, ext, since_ms } => ok(file_ops::newest_file(&dir, &ext, since_ms)),
             Request::IsFile { path } => ok(path.is_file()),
             Request::Create { root, parent, name, folder } => {
                 if folder { file_ops::create_folder(&root, &parent, &name) } else { file_ops::create_file(&root, &parent, &name) }.and_then(ok)

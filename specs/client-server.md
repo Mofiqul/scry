@@ -182,7 +182,9 @@ folder itself without recursing (the Explorer may be at `~`), and every change c
 `read`, `write_atomic`, `stat`, create / rename / move / copy / trash (the `file_ops.rs` set), and
 `upload` for Finder drops onto a remote tree (this replaces `copy_external` for remote projects):
 the client reads the dropped files and folders and sends them, and the server writes them into the
-folder under the same unused names `copy_external` picks.
+folder under the same unused names `copy_external` picks. `newest_file { dir, ext, since_ms }`:
+the newest file of a kind in a folder (`~` for the server's home) changed since a time, and when;
+the client polls it for an agent's plan file (scry.md 12.7; protocol 8).
 
 ### 4.6 Buffers
 

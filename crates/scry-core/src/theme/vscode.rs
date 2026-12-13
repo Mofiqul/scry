@@ -20,7 +20,7 @@ pub const COLORS: &[(&str, &[&str])] = &[
     ("tab.activeBorderTop", &["ui.tab_active_border_top"]),
     ("tab.hoverBackground", &["ui.tab_hover_bg"]),
     ("tab.border", &["ui.tab_separator"]),
-    ("editorGroupHeader.tabsBackground", &["ui.tab_bar_bg", "ui.tab_track_bg", "ui.pane_header_muted_bg"]),
+    ("editorGroupHeader.tabsBackground", &["ui.tab_bar_bg", "ui.tab_track_bg"]),
     ("sideBar.background", &["ui.side_bar"]),
     ("sideBarTitle.foreground", &["ui.side_bar_title"]),
     ("editor.background", &["ui.editor", "ui.window_bg", "terminal.background"]),

@@ -288,8 +288,6 @@ pub enum Event {
     TerminalExited { id: u64 },
     /// A language server's process ended.
     LspExited { id: u64 },
-    /// An agent's process ended, with the last lines it wrote to stderr (4.9).
-    AgentExited { id: u64, stderr: String },
     /// A change to an attached thread's transcript (4.9).
     ThreadChanged { id: u64, change: Box<transcript::Change> },
     ThreadStatus { id: u64, status: ThreadStatus, load_session: bool },
@@ -408,8 +406,6 @@ pub enum Request {
     // Agents (4.9)
     /// → `Vec<AgentSpec>`
     ResolveAgents { config: Vec<scry_core::AgentConfig> },
-    /// → `u64`, the channel id of its Lsp frames; stopped with `LspStop`
-    AgentStart { root: PathBuf, spec: scry_core::agents::AgentSpec },
 
     // Agent threads on the server (4.9)
     /// → `u64`: a thread with the agent of that name (among those `ResolveAgents` found), started
@@ -449,7 +445,6 @@ impl Request {
                 | Request::TerminalKill { .. }
                 | Request::LspStart { .. }
                 | Request::LspStop { .. }
-                | Request::AgentStart { .. }
                 | Request::ThreadNew { .. }
                 | Request::ThreadAttach { .. }
                 | Request::ThreadPrompt { .. }
@@ -567,7 +562,6 @@ mod tests {
             Request::LspStart { root: root.clone(), spec },
             Request::LspStop { id: 2 },
             Request::ResolveAgents { config: Vec::new() },
-            Request::AgentStart { root: root.clone(), spec: scry_core::agents::AgentSpec { name: "a".into(), command: "b".into(), args: vec![], env: vec![("K".into(), "V".into())] } },
             Request::ThreadNew { root: root.clone(), cwd: root.join("src"), agent: "Claude".into() },
             Request::ThreadAttach { id: 5 },
             Request::ThreadPrompt { id: 5, text: "fix @a".into(), files: vec![root.join("a")], after_turn: true },
@@ -609,7 +603,6 @@ mod tests {
             Event::TerminalProcess { id: 2, name: None, cwd: None },
             Event::TerminalExited { id: 2 },
             Event::LspExited { id: 3 },
-            Event::AgentExited { id: 4, stderr: "oops".into() },
             Event::ThreadChanged { id: 5, change: Box::new(transcript::Change::Prompt { text: "hi".into() }) },
             Event::ThreadStatus { id: 5, status: ThreadStatus::Working, load_session: false },
             Event::ThreadOpened { thread: ThreadInfo { id: 5, root: root.clone(), agent: "Claude".into(), title: "t".into(), status: ThreadStatus::Saved } },

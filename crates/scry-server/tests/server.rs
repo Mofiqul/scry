@@ -160,36 +160,6 @@ fn language_server_bytes_tunnel_both_ways() {
 }
 
 #[test]
-fn agents_get_their_environment_and_say_why_they_ended() {
-    let dir = TempDir::new();
-    let server = Server::new(None);
-    let mut client = Client::connect(&server);
-    // A configured agent is listed; an agent runs in the project with its own variables and its
-    // stderr comes back with its exit (client-server.md 4.9).
-    let config = vec![scry_core::AgentConfig { name: "Echo".into(), command: "/bin/sh".into(), args: vec![], env: Default::default() }];
-    let agents: Vec<scry_core::agents::AgentSpec> = client.call(Request::ResolveAgents { config }).unwrap();
-    assert!(agents.iter().any(|a| a.name == "Echo" && a.command == "/bin/sh"));
-    let spec = scry_core::agents::AgentSpec {
-        name: "Echo".into(),
-        command: "/bin/sh".into(),
-        args: vec!["-c".into(), "read line; echo \"$GREETING $line $(pwd)\"; echo bye >&2".into()],
-        env: vec![("GREETING".into(), "hi".into())],
-    };
-    let id: u64 = client.call(Request::AgentStart { root: dir.0.clone(), spec }).unwrap();
-    Frame::Lsp { id, data: b"there\n".to_vec() }.write_to(&mut client.writer).unwrap();
-    let mut out = Vec::new();
-    while !out.ends_with(b"\n") {
-        match client.read() {
-            Frame::Lsp { id: got, data } if got == id => out.extend(data),
-            other => client.backlog.push(other),
-        }
-    }
-    assert_eq!(String::from_utf8(out).unwrap(), format!("hi there {}\n", dir.0.display()));
-    let Event::AgentExited { stderr, .. } = client.event(|e| matches!(e, Event::AgentExited { id: got, .. } if *got == id)) else { unreachable!() };
-    assert_eq!(stderr, "bye\n");
-}
-
-#[test]
 fn waits_for_shutdown_or_idles_out() {
     let server = Server::new(None);
     let mut client = Client::connect(&server);

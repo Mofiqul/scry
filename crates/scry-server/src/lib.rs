@@ -585,15 +585,11 @@ impl Connection {
             }
 
             Request::ResolveLanguageServer { language, config } => ok(servers::resolve(&language, &config, &Locator::system())),
-            Request::LspStart { root, spec } => self.start_process(&root, &spec.command, &spec.args, &[], false).and_then(ok),
+            Request::LspStart { root, spec } => self.start_language_server(&root, &spec.command, &spec.args).and_then(ok),
             Request::ResolveAgents { config } => {
                 let agents = scry_core::agents::resolve_here(&config);
                 self.shared.threads.remember_agents(&agents);
                 ok(agents)
-            }
-            Request::AgentStart { root, spec } => {
-                let env = scry_core::agents::environment(&spec);
-                self.start_process(&root, Path::new(&spec.command), &spec.args, &env, true).and_then(ok)
             }
             Request::LspStop { id } => {
                 self.lsp.lock().unwrap().remove(&id);
@@ -616,39 +612,18 @@ impl Connection {
         })
     }
 
-    /// Starts a language server or an agent (4.8, 4.9) whose stdout becomes the channel's Lsp
-    /// frames. An agent's stderr is kept (its last lines) and sent with its exit.
-    fn start_process(&self, root: &Path, command: &Path, args: &[String], env: &[(String, String)], agent: bool) -> Result<u64, String> {
+    /// Starts a language server (4.8) whose stdout becomes the channel's Lsp frames.
+    fn start_language_server(&self, root: &Path, command: &Path, args: &[String]) -> Result<u64, String> {
         let mut child = Command::new(command)
             .args(args)
-            .envs(env.iter().map(|(k, v)| (k, v)))
             .current_dir(root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(if agent { Stdio::piped() } else { Stdio::null() })
+            .stderr(Stdio::null())
             .spawn()
             .map_err(|e| format!("couldn't start {}: {e}", command.display()))?;
         let stdin = child.stdin.take().expect("piped stdin");
         let mut stdout = child.stdout.take().expect("piped stdout");
-        let stderr_tail = Arc::new(Mutex::new(String::new()));
-        if let Some(mut stderr) = child.stderr.take() {
-            let tail = stderr_tail.clone();
-            std::thread::spawn(move || {
-                let mut buf = [0u8; 4096];
-                while let Ok(n) = stderr.read(&mut buf) {
-                    if n == 0 {
-                        break;
-                    }
-                    let mut tail = tail.lock().unwrap();
-                    tail.push_str(&String::from_utf8_lossy(&buf[..n]));
-                    if tail.len() > 4000 {
-                        let cut = tail.len() - 2000;
-                        let cut = (cut..tail.len()).find(|&i| tail.is_char_boundary(i)).unwrap_or(tail.len());
-                        tail.drain(..cut);
-                    }
-                }
-            });
-        }
         let id = self.shared.next_id();
         let outbox = self.outbox.clone();
         std::thread::Builder::new()
@@ -665,14 +640,7 @@ impl Connection {
                         }
                     }
                 }
-                if agent {
-                    // Let stderr's last words arrive.
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                    let stderr = stderr_tail.lock().unwrap().clone();
-                    outbox.event(Event::AgentExited { id, stderr });
-                } else {
-                    outbox.event(Event::LspExited { id });
-                }
+                outbox.event(Event::LspExited { id });
             })
             .map_err(err)?;
         self.lsp.lock().unwrap().insert(id, LspProcess { child, stdin });

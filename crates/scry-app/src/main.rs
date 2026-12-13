@@ -1,6 +1,5 @@
 //! Scry: a live Git diff viewer for you and your AI agents (see specs/scry.md).
 
-mod acp_client;
 mod actions;
 mod agent_panel;
 mod backend;

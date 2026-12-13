@@ -171,8 +171,8 @@ Rust (stable), Cargo workspace:
   `scry-core` in-process (tests, and when the daemon can't start) ([`client-server.md`](client-server.md) 3)
 - `crates/scry-proto`: client–server messages and framing
 - `crates/scry-server`: the server, no GPUI: a library the app runs as its local daemon, and the
-  `scry-server` binary for remote hosts. It keeps a libghostty-vt mirror of each terminal and,
-  once Phase 6 lands, runs the ACP agents and their threads (client-server.md 4.9)
+  `scry-server` binary for remote hosts. It keeps a libghostty-vt mirror of each terminal and
+  runs the ACP agents and their threads (client-server.md 4.9)
 
 ### 2.2 UI toolkit
 
@@ -1258,15 +1258,14 @@ or hides it (5.2); ⌘L opens it with the prompt box focused.
   ([`client-server.md`](client-server.md) 4.9), as it holds terminals: closing the window
   (detaching) leaves an agent working, a permission it asks for meanwhile waits for the next
   client, and reopening the project shows each thread as it is, mid-turn included. With no
-  server they run in the app, as before. **Planned** (Phase 6); until then the agent's stdio is
-  tunnelled to the app (client-server.md 4.8) and agents end when the client detaches
-- One process per agent serves all its threads, each an ACP session in its thread's folder; when
+  daemon the app runs the same server in-process, so its agents end when the app quits
+- One process per agent serves all its threads (**Planned**, Phase 6d; for now one per thread), each an ACP session in its thread's folder; when
   it exits, all of them end
 - A thread whose agent ended keeps its transcript and offers **Continue**, which starts the agent
   again in the same session (ACP `session/load`) when the agent can load sessions, else in a new
   one; what the agent replays while loading isn't added again
-- Threads are kept across restarts by the server (client-server.md 4.9; with no server, with the
-  project's layout, 3.4): each one's agent (by name), folder, title, session and transcript (its
+- Threads are kept across restarts by the server (client-server.md 4.9; the layout, 3.4, keeps
+  which threads a project shows, by id): each one's agent (by name), folder, title, session and transcript (its
   last 300 entries; plans and answered questions left out). A kept thread shows its transcript;
   its agent starts on the next prompt, in the same session when it can load it, and takes the
   prompt once ready

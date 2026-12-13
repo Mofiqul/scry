@@ -630,8 +630,8 @@ impl Workspace {
     /// detach (keep them for later) or stop them (client-server.md 5.2).
     pub fn close(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(project) = self.projects.get(index).cloned() else { return };
-        let (terminals, unsaved) = project.read(cx).work_in_progress(cx);
-        if !project.read(cx).backend.can_detach() || (terminals == 0 && unsaved == 0) {
+        let (terminals, unsaved, agents) = project.read(cx).work_in_progress(cx);
+        if !project.read(cx).backend.can_detach() || (terminals == 0 && unsaved == 0 && agents == 0) {
             // Nothing to keep (or no server to keep it on): close for good.
             self.remove_project(&project, true, cx);
             return;
@@ -643,6 +643,9 @@ impl Workspace {
         }
         if unsaved > 0 {
             parts.push(format!("{} unsaved changes", plural(unsaved, "file has", "files have")));
+        }
+        if agents > 0 {
+            parts.push(format!("{} working", plural(agents, "agent is", "agents are")));
         }
         let detail = format!(
             "{}. Detach to keep them on the server: opening the folder again brings them back.",

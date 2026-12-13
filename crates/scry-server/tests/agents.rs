@@ -238,3 +238,25 @@ fn the_server_doesnt_idle_out_while_an_agent_works() {
     let () = Client::connect(&server).call(Request::Shutdown).unwrap();
     done.recv_timeout(Duration::from_secs(10)).expect("Shutdown stops it");
 }
+
+#[test]
+fn an_agent_gets_its_environment_and_folder_and_says_why_it_ended() {
+    let dir = TempDir::new();
+    let server = Server::new(None);
+    let mut client = Client::connect(&server);
+    // Not an ACP agent: it says who and where it is on stderr and exits, which is why the
+    // thread ended (spec 14.1).
+    let config = vec![AgentConfig {
+        name: "Echo".into(),
+        command: "/bin/sh".into(),
+        args: vec!["-c".into(), "echo \"$GREETING $(pwd)\" >&2".into()],
+        env: BTreeMap::from([("GREETING".into(), "hi".into())]),
+    }];
+    let agents: Vec<AgentSpec> = client.call(Request::ResolveAgents { config }).unwrap();
+    assert!(agents.iter().any(|a| a.name == "Echo" && a.command == "/bin/sh"));
+    let id: u64 = client.call(Request::ThreadNew { root: dir.0.clone(), cwd: dir.0.clone(), agent: "Echo".into() }).unwrap();
+    let mut thread = Followed::attach(&mut client, id);
+    thread.until(&mut client, "end", |t| matches!(t.status, ThreadStatus::Ended(_)));
+    let ThreadStatus::Ended(why) = &thread.status else { unreachable!() };
+    assert!(why.contains(&format!("hi {}", dir.0.display())), "{why}");
+}

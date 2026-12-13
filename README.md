@@ -399,7 +399,7 @@ with four crates:
 ┌──────────────────────────────▼────────────────────────────────────────────┐
 │ scry-server  (headless daemon, no GPUI)                                   │
 │  repositories · watchers · file IO · unsaved buffers · layout             │
-│  PTYs + a libghostty-vt mirror per terminal · LSP and ACP agent tunnels   │
+│  PTYs + a libghostty-vt mirror per terminal · LSP tunnels · ACP agents    │
 │  launch (daemon, --stdio relay) · tailscale (listener, whois check)       │
 └──────────────────────────────┬────────────────────────────────────────────┘
                                │ plain Rust calls
@@ -431,7 +431,7 @@ with four crates:
 | vim engine, diff layout and drawing | file watching, reads, atomic writes, Explorer operations |
 | the editor and its text as you type | unsaved buffers (sent debounced), so they survive detach |
 | terminal drawing and key encoding (its own libghostty-vt) | PTYs, plus a libghostty-vt mirror for reattaching |
-| the LSP and ACP clients | language servers and agents, tunnelled as raw bytes |
+| the LSP client; drawing agent threads | language servers (tunnelled as raw bytes); ACP agents and their threads |
 | | the workspace layout (`layout.toml`) |
 
 **Typing stays local.** Editing happens in the client's editor, so on a remote host latency
@@ -451,7 +451,7 @@ client never touches the project's disk.
 | Highlighting | tree-sitter 0.26 + `tree-sitter-highlight` | One tree-sitter version shared with GPUI Kit, since it links a native lib (2.6) |
 | Terminal | `ghostty-vt` (libghostty-vt 1.0.1) + `portable-pty` | VT parsing, screen and key encoding by Ghostty. Scry draws the cells (2.7) |
 | LSP | own client over `lsp-types` 0.97 | Same types as GPUI Kit's editor, so they pass straight through (11.2) |
-| Agents | `agent-client-protocol` | JSON-RPC over the agent's stdio, tunnelled from the server (14.1) |
+| Agents | `agent-client-protocol` | JSON-RPC over the agent's stdio, spoken by the server (14.1) |
 | Config / session | `serde` + `toml` | Written atomically (3.4, 3.5) |
 
 ### Data flow: a change on disk becoming a diff on screen
@@ -498,8 +498,11 @@ work the same way, and their errors surface in a dialog or the status bar.
 - Each terminal's PTY is read on a server thread that feeds the libghostty-vt mirror and the
   client. Output has flow control: past 2 MB queued for a connection the PTY pauses, as on a
   slow serial line
-- Language servers and agents run on the server and belong to a connection. Their stdio is
-  tunnelled as raw frames; `lsp/client.rs` and `acp_client.rs` run on the client side
+- Language servers run on the server and belong to a connection. Their stdio is tunnelled as
+  raw frames; `lsp/client.rs` runs on the client side
+- Agents run on the server and belong to it, not to a connection: it speaks ACP, keeps each
+  thread's transcript and sends every change to the clients attached to it, so a turn goes on
+  with the window closed
 
 ### Links and reconnecting
 - `hosts.rs` keeps one link per host: the local daemon and each SSH or Tailscale host, connected
@@ -534,11 +537,14 @@ and flushed before each request), converts positions between UTF-8 / 16 / 32, an
 completion, hover and definition providers into GPUI Kit's editor.
 
 ### Agent panel
-`scry-core/src/agents.rs` finds the built-in agents and reads `[[agents]]`. The server starts
-the chosen agent in the project's folder and tunnels its stdio. `acp_client.rs` speaks ACP over
-that tunnel and serves `fs/read_text_file` / `fs/write_text_file` from Scry's buffers.
-`agent_panel.rs` draws the threads, the prompt box with `@` and `/` completion, and the plan
-approval flow, and saves each thread's transcript with the layout.
+`scry-core/src/agents.rs` finds the built-in agents and reads `[[agents]]`. The server
+(`scry-server/src/threads.rs`, `acp.rs`) starts the chosen agent in the thread's folder, speaks
+ACP to it, serves `fs/read_text_file` / `fs/write_text_file` from the unsaved buffers it holds,
+and keeps each thread in `threads/<id>.json`. Each change to a thread is a
+`scry-core/src/transcript.rs` `Change` that the server applies and sends to attached clients,
+which apply the same one. `agent_panel.rs` draws the threads, the prompt box with `@` and `/`
+completion, and the plan approval flow; the layout keeps which threads a project shows. Without
+a daemon the app runs the same server in-process.
 
 ---
 
@@ -573,6 +579,7 @@ crates/
     programs.rs          finding programs with Finder's short PATH
     config.rs            config.toml parsing, validation, watching
     session.rs           session.toml and the layout
+    transcript.rs        an agent thread's transcript and the changes to it
     servers.rs           servers.toml: saved servers and recent folders
     ipc.rs               single-instance socket
     markdown.rs          top-level Markdown blocks for the preview
@@ -582,6 +589,8 @@ crates/
   scry-proto/src/        messages, framing, protocol version
   scry-server/
     src/lib.rs           the daemon: state, requests, buffers, tunnels, idle exit
+    src/threads.rs       agent threads: transcripts, kept threads, files for agents
+    src/acp.rs           the ACP connection to one agent process
     src/terminal.rs      server-side terminals and their libghostty-vt mirrors
     src/launch.rs        starting the daemon, the --stdio relay
     src/tailscale.rs     the Tailscale listener, whois check, install-service
@@ -610,7 +619,6 @@ crates/
     markdown_highlight.rs, markdown_preview.rs
     lsp.rs, completion.rs, hover.rs
     agent_panel.rs       the agent panel: threads, prompt box, plans
-    acp_client.rs        the ACP client over the server's tunnel
     quick_open.rs        ⌘P
     terminal.rs          terminal panes
     nerd_font.rs, nerd_font_table.rs     Ghostty's Nerd Font icon placement

@@ -2106,11 +2106,12 @@ impl Project {
         cx.notify();
     }
 
-    /// What closing would end: the shells running on a server, and the unsaved files (5.2).
-    pub fn work_in_progress(&self, cx: &gpui::App) -> (usize, usize) {
+    /// What closing would end: the shells running on a server, the unsaved files, and the agents
+    /// working (5.2).
+    pub fn work_in_progress(&self, cx: &gpui::App) -> (usize, usize, usize) {
         let terminals = self.terminals().iter().filter(|t| t.read(cx).running_server_id().is_some()).count();
         let unsaved = self.file_editors().filter(|e| e.read(cx).is_dirty()).count();
-        (terminals, unsaved)
+        (terminals, unsaved, self.agent_panel.read(cx).working())
     }
 
     fn file_editors(&self) -> impl Iterator<Item = &Entity<FileEditor>> {
@@ -2140,6 +2141,8 @@ impl Project {
         for terminal in self.terminals() {
             terminal.update(cx, |t, _| t.kill());
         }
+        // Agents stop; their threads are kept, saved (client-server.md 5.2).
+        self.agent_panel.update(cx, |p, cx| p.stop_all(cx));
         for editor in self.file_editors().cloned().collect::<Vec<_>>() {
             editor.update(cx, |e, _| e.discard_unsaved());
         }
@@ -2230,7 +2233,7 @@ impl Project {
     }
 
     pub fn tab_state(&self, cx: &gpui::App) -> TabState {
-        let (agent_threads, active_agent_thread) = self.agent_panel.read(cx).saved_threads();
+        let (agent_thread_ids, active_agent_thread) = self.agent_panel.read(cx).saved_threads();
         TabState {
             host: self.backend.host().map(str::to_string),
             path: self.backend.root().to_path_buf(),
@@ -2264,8 +2267,9 @@ impl Project {
                 .collect(),
             active_space: self.active_space,
             explorer_root: Some(self.explorer.read(cx).root().to_path_buf()),
-            agent_threads,
+            agent_thread_ids,
             active_agent_thread,
+            agent_threads: Vec::new(),
         }
     }
 
@@ -2294,7 +2298,7 @@ impl Project {
         self.show_agent = state.show_agent;
         self.files_width = state.files_width.clamp(MIN_FILES, MAX_FILES);
         self.agent_width = state.agent_width.clamp(MIN_AGENT, MAX_AGENT);
-        self.agent_panel.update(cx, |p, cx| p.restore_threads(&state.agent_threads, state.active_agent_thread, cx));
+        self.agent_panel.update(cx, |p, cx| p.restore_threads(&state.agent_thread_ids, &state.agent_threads, state.active_agent_thread, window, cx));
         self.set_diff_mode(if state.inline { DiffMode::Inline } else { DiffMode::SideBySide }, cx);
         self.file_list.update(cx, |list, cx| list.set_tree(state.tree, cx));
         self.set_left_view(if state.explorer { LeftView::Explorer } else { LeftView::SourceControl }, cx);
@@ -2694,11 +2698,6 @@ impl Project {
             self.split_empty(Axis::Row, window, cx);
         }
         self.open_file_tab(path, false, None, true, window, cx);
-    }
-
-    /// The unsaved text of an open editor showing `abs` (agents read these, 14.2).
-    pub fn open_text_at(&self, abs: &Path, cx: &gpui::App) -> Option<String> {
-        self.file_editors().find(|e| e.read(cx).abs_path() == abs).and_then(|e| e.read(cx).unsaved_text(cx))
     }
 
     /// Saves the open editor showing `abs` if it has unsaved edits.
@@ -3986,43 +3985,40 @@ mod tests {
     }
 
     #[gpui::test]
-    fn agent_threads_are_kept_across_launches(cx: &mut TestAppContext) {
+    fn agent_threads_are_kept_on_the_server_and_old_ones_are_handed_to_it(cx: &mut TestAppContext) {
         use crate::agent_panel::{Entry, Status};
-        let (first, mut vcx, dir) = project(cx, "agent-keep");
-        let panel = vcx.update(|_, cx| first.read(cx).agent_panel.clone());
-        vcx.update(|_, cx| panel.update(cx, |p, cx| p.show_entries(vec![Entry::User("hi".into()), Entry::Agent("Hello **there**".into())], cx)));
-        // Saved with the layout, through the session file.
-        let state = vcx.update(|_, cx| first.read(cx).tab_state(cx));
-        let file = dir.join("session.toml");
-        scry_core::session::Session { tabs: vec![state], ..Default::default() }.save_to(&file).unwrap();
-        let restored = scry_core::session::Session::load_from(&file).tabs.remove(0);
-        assert_eq!(restored.agent_threads.len(), 1);
-        assert_eq!(restored.active_agent_thread, Some(0));
+        use scry_core::session::{AgentThreadState, SavedEntry};
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests-data/fake_acp_agent.py");
 
-        // A new launch shows the thread, its agent not started until it's used.
-        let (again, mut vcx2, dir2) = project(cx, "agent-keep-2");
-        vcx2.update(|window, cx| again.update(cx, |p, cx| p.apply_tab_state(&restored, window, cx)));
-        vcx2.update(|_, cx| {
-            let panel = again.read(cx).agent_panel.read(cx);
-            let thread = panel.thread().expect("the kept thread");
-            assert_eq!(thread.status, Status::Saved);
+        // A layout from before threads lived on the server (spec 14.1) keeps their transcripts:
+        // they're handed to the server, shown saved, their agent not started until used.
+        let old = TabState {
+            agent_threads: vec![AgentThreadState {
+                agent: "Fake".into(),
+                title: "From before".into(),
+                entries: vec![SavedEntry::User { text: "hi".into() }, SavedEntry::Agent { text: "Hello **there**".into() }],
+                ..Default::default()
+            }],
+            active_agent_thread: Some(0),
+            ..Default::default()
+        };
+        let (first, mut vcx, dir) = project(cx, "agent-keep");
+        let panel = vcx.update(|window, cx| {
+            cx.global_mut::<crate::settings::Settings>().config.agents =
+                vec![scry_core::AgentConfig { name: "Fake".into(), command: "python3".into(), args: vec![script.into()], env: Default::default() }];
+            first.update(cx, |p, cx| p.apply_tab_state(&old, window, cx));
+            let panel = first.read(cx).agent_panel.clone();
+            panel.update(cx, |p, cx| p.resolve_agents(cx));
+            panel
+        });
+        vcx.update(|_, cx| {
+            let thread = panel.read(cx).thread().expect("the kept thread");
+            assert_eq!((thread.status.clone(), thread.transcript.title.as_str()), (Status::Saved, "From before"));
             assert!(matches!(&thread.transcript.entries[..], [Entry::User(u), Entry::Agent(a)] if u == "hi" && a == "Hello **there**"));
         });
 
         // Sending to it starts its agent (the fake one, which can't load sessions: a new one),
         // and the prompt runs once it's ready.
-        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests-data/fake_acp_agent.py");
-        let mut restored = restored;
-        restored.agent_threads[0].agent = "Fake".into();
-        let (third, mut vcx3, dir3) = project(cx, "agent-keep-3");
-        let panel = vcx3.update(|window, cx| {
-            cx.global_mut::<crate::settings::Settings>().config.agents =
-                vec![scry_core::AgentConfig { name: "Fake".into(), command: "python3".into(), args: vec![script.into()], env: Default::default() }];
-            third.update(cx, |p, cx| p.apply_tab_state(&restored, window, cx));
-            let panel = third.read(cx).agent_panel.clone();
-            panel.update(cx, |p, cx| p.resolve_agents(cx));
-            panel
-        });
         let wait_for = |vcx: &mut VisualTestContext, what: &str, done: &dyn Fn(&crate::agent_panel::AgentPanel) -> bool| {
             for _ in 0..200 {
                 vcx.run_until_parked();
@@ -4033,19 +4029,33 @@ mod tests {
             }
             panic!("timed out waiting for {what}");
         };
-        wait_for(&mut vcx3, "agents", &|p| p.agents().is_some());
-        let file = dir3.join("notes.txt");
+        wait_for(&mut vcx, "agents", &|p| p.agents().is_some_and(|a| a.iter().any(|a| a.name == "Fake")));
+        let file = dir.join("notes.txt");
         std::fs::write(&file, "kept").unwrap();
-        vcx3.update(|window, cx| panel.update(cx, |p, cx| p.send_text(&file.to_string_lossy(), window, cx)));
-        wait_for(&mut vcx3, "the reply", &|p| p.thread().is_some_and(|t| t.transcript.entries.iter().any(|e| matches!(e, Entry::Agent(a) if a.contains("file says: kept")))));
-        vcx3.update(|_, cx| {
+        vcx.update(|window, cx| panel.update(cx, |p, cx| p.send_text(&file.to_string_lossy(), window, cx)));
+        wait_for(&mut vcx, "the reply", &|p| p.thread().is_some_and(|t| t.transcript.entries.iter().any(|e| matches!(e, Entry::Agent(a) if a.contains("file says: kept")))));
+        vcx.update(|_, cx| {
             let thread = panel.read(cx).thread().unwrap();
             let users = thread.transcript.entries.iter().filter(|e| matches!(e, Entry::User(_))).count();
             assert_eq!(users, 2, "the kept message and the new one");
             assert!(matches!(&thread.transcript.entries[0], Entry::User(u) if u == "hi"));
         });
-        drop((vcx, vcx2, vcx3));
-        let _ = std::fs::remove_dir_all(&dir3);
+
+        // The layout now keeps the thread by its id, through the session file, and no transcript.
+        let state = vcx.update(|_, cx| first.read(cx).tab_state(cx));
+        let session = dir.join("session.toml");
+        scry_core::session::Session { tabs: vec![state], ..Default::default() }.save_to(&session).unwrap();
+        let restored = scry_core::session::Session::load_from(&session).tabs.remove(0);
+        assert_eq!((restored.agent_thread_ids.len(), restored.agent_threads.len(), restored.active_agent_thread), (1, 0, Some(0)));
+
+        // Another window on the same folder shows the server's thread as it is.
+        let (again, mut vcx2, dir2) = project(cx, "agent-keep-2");
+        vcx2.update(|window, cx| again.update(cx, |p, cx| p.apply_tab_state(&restored, window, cx)));
+        vcx2.update(|_, cx| {
+            let thread = again.read(cx).agent_panel.read(cx).thread().expect("the server's thread");
+            assert!(thread.transcript.entries.iter().any(|e| matches!(e, Entry::Agent(a) if a.contains("file says: kept"))));
+        });
+        drop((vcx, vcx2));
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&dir2);
     }

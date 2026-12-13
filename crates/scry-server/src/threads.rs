@@ -417,7 +417,9 @@ pub(crate) fn import(shared: &Arc<Shared>, root: PathBuf, threads: Vec<AgentThre
             state.status = ThreadStatus::Saved;
             state.session_id = kept.session_id;
             state.load_session = kept.load_session;
-            let thread = Arc::new(Thread { id, root: root.clone(), cwd: kept.cwd, agent: kept.agent, state: Mutex::new(state) });
+            // Layouts older than a thread's folder being kept have none: the project's then.
+            let cwd = if kept.cwd.as_os_str().is_empty() { root.clone() } else { kept.cwd };
+            let thread = Arc::new(Thread { id, root: root.clone(), cwd, agent: kept.agent, state: Mutex::new(state) });
             let info = thread.info(&thread.state.lock().unwrap());
             shared.threads.map.lock().unwrap().insert(id, thread);
             shared.broadcast(Event::ThreadOpened { thread: info });

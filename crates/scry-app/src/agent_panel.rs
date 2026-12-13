@@ -1,18 +1,14 @@
-//! The agent panel (spec Article 14): threads with ACP agents, in the right card. Each thread runs
-//! its agent through [`crate::acp_client`]; this file keeps what the agent said (as entries) and
-//! draws it: replies as markdown, thinking, tool calls, plans, permission requests, and plans to
-//! approve or edit (14.3).
+//! The agent panel (spec Article 14): threads with ACP agents, in the right card. The threads run
+//! on the project's server (client-server.md 4.9), which talks to the agents; the panel attaches
+//! to them, applies each change the server sends to its copy of the transcript, and sends what you
+//! do back as requests. It draws the transcript: replies as markdown, thinking, tool calls, plans,
+//! permission requests, and plans to approve or edit (14.3).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use agent_client_protocol::v1::Responder;
-use agent_client_protocol::v1::schema::{
-    PermissionOptionKind, PlanEntryStatus, ReadTextFileResponse, RequestPermissionOutcome, RequestPermissionResponse, SelectedPermissionOutcome, ToolCallStatus, ToolKind,
-    WriteTextFileResponse,
-};
+use agent_client_protocol::v1::schema::{PermissionOptionKind, PlanEntryStatus, ToolCallStatus, ToolKind};
 use futures::StreamExt as _;
-use futures::channel::mpsc::UnboundedSender;
 use gpui::{
     AnyElement, App, ClipboardItem, Context, ElementId, Entity, FocusHandle, Focusable, FontWeight, Hsla, IntoElement, Render, ScrollHandle, SharedString, Task, WeakEntity, Window,
     div, prelude::*, px,
@@ -21,15 +17,16 @@ use gpui_kit::base::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::text::{TextView, TextViewStyle};
 use scry_core::agents::AgentSpec;
 use scry_core::session::AgentThreadState;
-use scry_core::transcript::{Transcript, is_replayed, slice_lines};
-pub use scry_core::transcript::{Entry, Permission, Tool};
+use scry_core::transcript::Transcript;
+pub use scry_core::transcript::{Entry, Permission, ThreadStatus as Status, Tool};
+use scry_proto::{Request, ThreadSnapshot};
 
-use crate::acp_client::{self, AgentCommand, AgentEvent};
 use crate::actions::{
     AcceptCompletion, ApproveAgentPlan, CancelAgentTurn, CopyAgentSelection, CompletionNext, CompletionPrevious, DismissCompletion, EditAgentPlan, NewAgentThread,
     SendAgentPrompt,
 };
 use crate::backend::Backend;
+use crate::connection::{ThreadNotice, ThreadUpdate};
 use crate::icons::{self, icon};
 use crate::project::Project;
 use crate::settings::Settings;
@@ -46,7 +43,12 @@ pub struct AgentPanel {
     agents: Option<Vec<AgentSpec>>,
     threads: Vec<Thread>,
     active: Option<usize>,
-    next_id: u64,
+    /// Ids for threads that aren't on a server (one that couldn't start), counting down.
+    next_local_id: u64,
+    /// Which connection the threads are attached through (a new one after a reconnect, 6A.3).
+    link_generation: u64,
+    _notices: Option<Task<()>>,
+    _link: Option<Task<()>>,
     prompt: Entity<TextareaState>,
     _prompt_events: gpui::Subscription,
     scroll: ScrollHandle,
@@ -92,28 +94,29 @@ enum Menu {
 }
 
 pub struct Thread {
+    /// The server's id for it.
     id: u64,
-    agent: AgentSpec,
+    /// Its agent, by name.
+    agent: String,
     /// The folder its session works in (a session can't move).
     cwd: PathBuf,
-    /// What was said, and what the agent told us about itself (`scry_core::transcript`).
+    /// What was said, and what the agent told us about itself: the server's, kept up to date by
+    /// its changes (`scry_core::transcript`).
     pub transcript: Transcript,
     pub status: Status,
-    commands: Option<UnboundedSender<AgentCommand>>,
-    /// The agent's permission requests still waiting, by request id (the transcript's
-    /// `Permission::request`).
-    responders: HashMap<u64, Responder<RequestPermissionResponse>>,
-    next_request: u64,
+    /// Whether its agent can load its session again (Continue, 14.1).
+    load_session: bool,
     /// Thoughts and tool calls opened by a click, by entry index.
     open: HashSet<usize>,
-    /// A prompt to send when the turn ends (an edited plan the agent won't read itself).
-    follow_up: Option<String>,
-    /// The agent's session, and whether the agent can load it again (Continue, 14.1).
-    session_id: Option<String>,
-    load_session: bool,
-    /// Loading an earlier session: the agent replays it, which the thread already shows.
-    replaying: bool,
-    _events: Option<Task<()>>,
+    /// The connection to its server dropped: it shows what it had until it's attached again.
+    lost: bool,
+    _updates: Option<Task<()>>,
+}
+
+impl Thread {
+    fn new(id: u64, agent: String, cwd: PathBuf) -> Self {
+        Self { id, agent, cwd, transcript: Transcript::default(), status: Status::Idle, load_session: false, open: HashSet::new(), lost: false, _updates: None }
+    }
 }
 
 /// A thread as a title bar tab.
@@ -122,16 +125,6 @@ pub struct ThreadTab {
     pub title: String,
     pub working: bool,
     pub active: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Status {
-    /// Kept from an earlier launch: no agent yet; it starts (in its session) on the next prompt.
-    Saved,
-    Starting,
-    Idle,
-    Working,
-    Ended(String),
 }
 
 impl AgentPanel {
@@ -151,7 +144,10 @@ impl AgentPanel {
             agents: None,
             threads: Vec::new(),
             active: None,
-            next_id: 1,
+            next_local_id: u64::MAX,
+            link_generation: backend.link_generation(),
+            _notices: None,
+            _link: None,
             prompt,
             _prompt_events: prompt_events,
             scroll: ScrollHandle::new(),
@@ -166,6 +162,9 @@ impl AgentPanel {
             expanded_code: HashSet::new(),
         };
         panel.resolve_agents(cx);
+        panel.listen(window, cx);
+        // The server's threads in this project, from before (another window, or a detach).
+        panel.adopt(backend.server_threads(), window, cx);
         panel
     }
 
@@ -196,42 +195,173 @@ impl AgentPanel {
         cx.notify();
     }
 
-    // MARK: Kept across launches (14.1)
+    // MARK: Threads on the server (client-server.md 4.9)
 
-    /// The threads to keep, and the shown one.
-    pub fn saved_threads(&self) -> (Vec<AgentThreadState>, Option<usize>) {
-        let threads = self
-            .threads
-            .iter()
-            .map(|t| AgentThreadState {
-                agent: t.agent.name.clone(),
-                cwd: t.cwd.clone(),
-                title: t.transcript.title.clone(),
-                session_id: t.session_id.clone(),
-                load_session: t.load_session,
-                entries: t.transcript.saved(),
-            })
-            .collect();
-        (threads, self.active)
+    /// Hears what the server tells every client (threads made or closed elsewhere, files agents
+    /// wrote), and the link coming back after a drop (6A.3).
+    fn listen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(mut notices) = self.backend.thread_notices() {
+            self._notices = Some(cx.spawn_in(window, async move |this, cx| {
+                while let Some(notice) = notices.next().await {
+                    if this.update_in(cx, |this, window, cx| this.on_notice(notice, window, cx)).is_err() {
+                        return;
+                    }
+                }
+            }));
+        }
+        if self._link.is_none()
+            && let Some(mut changes) = self.backend.link_changes()
+        {
+            self._link = Some(cx.spawn_in(window, async move |this, cx| {
+                while changes.next().await.is_some() {
+                    if this.update_in(cx, |this, window, cx| this.on_link_change(window, cx)).is_err() {
+                        return;
+                    }
+                }
+            }));
+        }
     }
 
-    /// Shows threads kept from before; each agent starts again when its thread is next used.
-    pub fn restore_threads(&mut self, saved: &[AgentThreadState], active: Option<usize>, cx: &mut Context<Self>) {
-        if !self.threads.is_empty() || saved.is_empty() {
-            return;
+    fn on_notice(&mut self, notice: ThreadNotice, window: &mut Window, cx: &mut Context<Self>) {
+        match notice {
+            ThreadNotice::Opened(info) if info.root == self.backend.root() => self.adopt(vec![info.id], window, cx),
+            ThreadNotice::Opened(_) => {}
+            ThreadNotice::Closed(id) => {
+                if let Some(index) = self.index_of(id) {
+                    self.remove(index, cx);
+                }
+            }
+            ThreadNotice::FileWritten(path) => {
+                self.project.update(cx, |project, cx| project.reload_file_at(&path, window, cx)).ok();
+            }
         }
-        for state in saved {
-            let id = self.next_id;
-            self.next_id += 1;
-            let mut thread = Thread::new(id, AgentSpec { name: state.agent.clone(), command: String::new(), args: Vec::new(), env: Vec::new() }, state.cwd.clone());
-            thread.transcript = Transcript::restored(&state.title, &state.entries);
-            thread.status = Status::Saved;
-            thread.session_id = state.session_id.clone();
-            thread.load_session = state.load_session;
-            self.threads.push(thread);
+    }
+
+    /// The link came back on a new connection: attached again, each thread takes the server's
+    /// transcript in place of what it showed.
+    fn on_link_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let generation = self.backend.link_generation();
+        if generation == self.link_generation || !self.backend.is_connected() {
+            return cx.notify();
         }
-        self.active = Some(active.filter(|a| *a < self.threads.len()).unwrap_or(self.threads.len() - 1));
+        self.link_generation = generation;
+        self.listen(window, cx);
+        for id in self.threads.iter().map(|t| t.id).collect::<Vec<_>>() {
+            if self.attach(id, window, cx).is_err()
+                && let Some(index) = self.index_of(id)
+            {
+                self.remove(index, cx);
+            }
+        }
+    }
+
+    /// Attaches to the server's thread `id`: shown as it is, then kept up to date.
+    fn attach(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) -> Result<usize, String> {
+        let (snapshot, mut updates): (ThreadSnapshot, _) = self.backend.attach_thread(id)?;
+        let task = cx.spawn_in(window, async move |this, cx| {
+            while let Some(update) = updates.next().await {
+                if this.update(cx, |this, cx| this.on_update(id, update, cx)).is_err() {
+                    return;
+                }
+            }
+            // The connection dropped (or the thread was closed).
+            this.update(cx, |this, cx| {
+                if let Some(index) = this.index_of(id) {
+                    this.threads[index].lost = true;
+                    cx.notify();
+                }
+            })
+            .ok();
+        });
+        let index = match self.index_of(id) {
+            Some(index) => index,
+            None => {
+                self.threads.push(Thread::new(id, snapshot.info.agent.clone(), snapshot.cwd.clone()));
+                self.threads.len() - 1
+            }
+        };
+        let thread = &mut self.threads[index];
+        thread.transcript = snapshot.transcript;
+        thread.status = snapshot.info.status;
+        thread.load_session = snapshot.load_session;
+        thread.lost = false;
+        thread._updates = Some(task);
         cx.notify();
+        Ok(index)
+    }
+
+    fn on_update(&mut self, id: u64, update: ThreadUpdate, cx: &mut Context<Self>) {
+        let Some(index) = self.index_of(id) else { return };
+        let thread = &mut self.threads[index];
+        match update {
+            ThreadUpdate::Changed(change) => thread.transcript.change(&change),
+            ThreadUpdate::Status(status, load_session) => {
+                thread.status = status;
+                thread.load_session = load_session;
+            }
+        }
+        self.scroll.scroll_to_bottom();
+        cx.notify();
+    }
+
+    /// Shows the server's threads `ids` that aren't shown yet (ones gone from the server are
+    /// skipped).
+    fn adopt(&mut self, ids: Vec<u64>, window: &mut Window, cx: &mut Context<Self>) {
+        for id in ids {
+            if self.index_of(id).is_none() && self.attach(id, window, cx).is_ok() && self.active.is_none() {
+                self.active = Some(self.threads.len() - 1);
+            }
+        }
+    }
+
+    /// Sends a thread request; an error shows in the thread.
+    fn request(&self, id: u64, request: Request, cx: &mut Context<Self>) {
+        let reply = self.backend.thread_request(request);
+        cx.spawn(async move |this, cx| {
+            if let Err(e) = reply.await {
+                this.update(cx, |this, cx| {
+                    if let Some(index) = this.index_of(id) {
+                        this.threads[index].transcript.entries.push(Entry::Notice(e));
+                        cx.notify();
+                    }
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    // MARK: Kept across launches (14.1)
+
+    /// The threads to keep with the layout (by id), and the shown one.
+    pub fn saved_threads(&self) -> (Vec<u64>, Option<usize>) {
+        (self.threads.iter().map(|t| t.id).collect(), self.active)
+    }
+
+    /// Shows the threads the layout kept (`ids`; `old` ones from before threads lived on the
+    /// server are handed to it first), and the one that was shown.
+    pub fn restore_threads(&mut self, ids: &[u64], old: &[AgentThreadState], active: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        let mut all = if old.is_empty() { Vec::new() } else { self.backend.import_threads(old.to_vec()).unwrap_or_default() };
+        all.extend_from_slice(ids);
+        self.adopt(all.clone(), window, cx);
+        if let Some(index) = active.and_then(|a| all.get(a)).and_then(|id| self.index_of(*id)) {
+            self.active = Some(index);
+        }
+        cx.notify();
+    }
+
+    /// The threads whose agents are working (closing the project asks first, client-server.md 5.2).
+    pub fn working(&self) -> usize {
+        self.threads.iter().filter(|t| t.status.is_busy()).count()
+    }
+
+    /// The project is closing, not detaching: every agent stops; the threads are kept, saved.
+    pub fn stop_all(&self, cx: &mut Context<Self>) {
+        for thread in &self.threads {
+            if !matches!(thread.status, Status::Saved | Status::Ended(_)) {
+                self.request(thread.id, Request::ThreadStop { id: thread.id }, cx);
+            }
+        }
     }
 
     pub fn focus_prompt(&self, window: &mut Window, cx: &mut App) {
@@ -247,9 +377,9 @@ impl AgentPanel {
             .iter()
             .enumerate()
             .map(|(i, t)| ThreadTab {
-                agent: t.agent.name.clone(),
+                agent: t.agent.clone(),
                 title: t.transcript.title.clone(),
-                working: matches!(t.status, Status::Working | Status::Starting),
+                working: t.status.is_busy(),
                 active: self.active == Some(i),
             })
             .collect()
@@ -264,11 +394,14 @@ impl AgentPanel {
         }
     }
 
-    /// Ends a thread: its agent stops.
+    /// Ends a thread: its agent stops and the server forgets it.
     pub fn close_thread(&mut self, index: usize, cx: &mut Context<Self>) {
-        if index >= self.threads.len() {
-            return;
-        }
+        let Some(id) = self.threads.get(index).map(|t| t.id) else { return };
+        self.request(id, Request::ThreadClose { id }, cx);
+        self.remove(index, cx);
+    }
+
+    fn remove(&mut self, index: usize, cx: &mut Context<Self>) {
         self.threads.remove(index);
         self.active = match self.active {
             _ if self.threads.is_empty() => None,
@@ -318,12 +451,11 @@ impl AgentPanel {
         self.approve_plan(&ApproveAgentPlan, window, cx);
     }
 
-    /// A thread showing `entries`, with no agent behind it.
+    /// A thread showing `entries`, with no agent (or server) behind it.
     #[cfg(test)]
     pub fn show_entries(&mut self, entries: Vec<Entry>, cx: &mut Context<Self>) {
-        let agent = AgentSpec { name: "Test".into(), command: "x".into(), args: vec![], env: vec![] };
-        let mut thread = Thread::new(self.next_id, agent, self.cwd.clone());
-        self.next_id += 1;
+        let mut thread = Thread::new(self.next_local_id, "Test".into(), self.cwd.clone());
+        self.next_local_id -= 1;
         thread.transcript.entries = entries;
         thread.status = Status::Idle;
         self.threads.push(thread);
@@ -351,136 +483,41 @@ impl AgentPanel {
 
     // MARK: Threads
 
-    /// Starts a thread with `agent`.
+    /// Starts a thread with `agent`, on the project's server.
     pub fn new_thread(&mut self, agent: AgentSpec, window: &mut Window, cx: &mut Context<Self>) {
-        let id = self.next_id;
-        self.next_id += 1;
         self.last_agent = Some(agent.name.clone());
         self.menu = None;
-        let mut thread = Thread::new(id, agent.clone(), self.cwd.clone());
-        thread.transcript.title = format!("New thread with {}", agent.name);
-        self.connect(&mut thread, None, window, cx);
-        self.threads.push(thread);
-        self.active = Some(self.threads.len() - 1);
+        let index = match self.backend.new_thread(self.cwd.clone(), &agent.name).and_then(|id| self.attach(id, window, cx)) {
+            Ok(index) => index,
+            Err(e) => {
+                // It couldn't start: say why, in a thread of its own.
+                let mut thread = Thread::new(self.next_local_id, agent.name.clone(), self.cwd.clone());
+                self.next_local_id -= 1;
+                thread.status = Status::Ended(e);
+                self.threads.push(thread);
+                self.threads.len() - 1
+            }
+        };
+        self.active = Some(index);
         self.focus_prompt(window, cx);
         cx.notify();
     }
 
-    /// Starts the thread's agent and listens to it; `resume` loads its earlier session.
-    fn connect(&self, thread: &mut Thread, resume: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        let id = thread.id;
-        // A kept thread names its agent: the one found by that name now.
-        if let Some(found) = self.agents.as_ref().and_then(|agents| agents.iter().find(|a| a.name == thread.agent.name)) {
-            thread.agent = found.clone();
-        }
-        if thread.agent.command.is_empty() {
-            thread.status = Status::Ended(format!("{} isn't installed on this machine any more.", thread.agent.name));
-            return;
-        }
-        thread.replaying = resume.is_some();
-        match self.backend.at(thread.cwd.clone()).start_agent(&thread.agent) {
-            Err(e) => thread.status = Status::Ended(e),
-            Ok(process) => {
-                thread.status = Status::Starting;
-                let (commands, mut events) = acp_client::start(process, thread.cwd.clone(), resume);
-                thread.commands = Some(commands);
-                thread._events = Some(cx.spawn_in(window, async move |this, cx| {
-                    while let Some(event) = events.next().await {
-                        if this.update_in(cx, |this, window, cx| this.on_event(id, event, window, cx)).is_err() {
-                            break;
-                        }
-                    }
-                }));
-            }
-        }
-    }
-
     /// Continue: an ended thread's agent starts again, in the same session when it can load it.
-    fn continue_thread(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(mut thread) = self.threads.get_mut(index).map(|t| std::mem::replace(t, Thread::new(t.id, t.agent.clone(), t.cwd.clone()))) else { return };
-        let resume = thread.session_id.clone().filter(|_| thread.load_session);
-        if resume.is_none() {
-            thread.transcript.entries.push(Entry::Notice(format!("{} can't continue its earlier session: this is a new one.", thread.agent.name)));
-        }
-        self.connect(&mut thread, resume, window, cx);
-        self.threads[index] = thread;
-        cx.notify();
+    fn continue_thread(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(id) = self.threads.get(index).map(|t| t.id) else { return };
+        self.request(id, Request::ThreadStart { id }, cx);
     }
 
     fn index_of(&self, id: u64) -> Option<usize> {
         self.threads.iter().position(|t| t.id == id)
     }
 
-    fn on_event(&mut self, id: u64, event: AgentEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(index) = self.index_of(id) else { return };
-        match event {
-            AgentEvent::Ready { agent, modes, load_session, session_id } => {
-                let thread = &mut self.threads[index];
-                // A prompt sent while it started is already running.
-                if thread.status == Status::Starting {
-                    thread.status = Status::Idle;
-                }
-                thread.replaying = false;
-                thread.transcript.modes = modes;
-                thread.load_session = load_session;
-                thread.session_id = Some(session_id);
-                if let Some(name) = agent {
-                    thread.transcript.title = format!("New thread with {name}");
-                }
-            }
-            // What an agent replays while loading an earlier session, the thread already shows.
-            AgentEvent::Update(update) if self.threads[index].replaying && is_replayed(&update) => {}
-            AgentEvent::Update(update) => self.threads[index].transcript.apply(update),
-            AgentEvent::Permission { request, responder } => {
-                let thread = &mut self.threads[index];
-                let id = thread.next_request;
-                thread.next_request += 1;
-                thread.transcript.ask(id, &request);
-                thread.responders.insert(id, responder);
-            }
-            AgentEvent::ReadFile { request, responder } => {
-                let text = self.read_for_agent(&request.path, cx);
-                let _ = match text {
-                    Ok(text) => responder.respond(ReadTextFileResponse::new(slice_lines(&text, request.line, request.limit))),
-                    Err(e) => responder.respond_with_error(agent_client_protocol::Error::internal_error().data(e)),
-                };
-            }
-            AgentEvent::WriteFile { request, responder } => {
-                let result = self.write_for_agent(&request.path, &request.content, window, cx);
-                let _ = match result {
-                    Ok(()) => responder.respond(WriteTextFileResponse::new()),
-                    Err(e) => responder.respond_with_error(agent_client_protocol::Error::internal_error().data(e)),
-                };
-            }
-            AgentEvent::TurnEnded(result) => {
-                let thread = &mut self.threads[index];
-                if let Err(e) = result {
-                    thread.transcript.entries.push(Entry::Notice(e));
-                }
-                thread.status = Status::Idle;
-                if let Some(follow_up) = thread.follow_up.take() {
-                    self.send_to(index, follow_up, cx);
-                }
-            }
-            AgentEvent::Ended(why) => {
-                let thread = &mut self.threads[index];
-                thread.status = Status::Ended(why);
-                thread.commands = None;
-                thread.responders.clear();
-                thread.transcript.end();
-            }
-        }
-        self.scroll.scroll_to_bottom();
-        cx.notify();
-    }
-
-    fn send_to(&mut self, index: usize, text: String, cx: &mut Context<Self>) {
+    /// Sends a prompt; `after_turn` holds it until the running turn ends (an edited plan).
+    fn send_to(&mut self, index: usize, text: String, after_turn: bool, cx: &mut Context<Self>) {
         let files = self.mentioned_files(&text);
-        let thread = &mut self.threads[index];
-        let Some(commands) = &thread.commands else { return };
-        thread.transcript.prompt(&text);
-        thread.status = Status::Working;
-        let _ = commands.unbounded_send(AgentCommand::Prompt { text, files });
+        let id = self.threads[index].id;
+        self.request(id, Request::ThreadPrompt { id, text, files, after_turn }, cx);
         self.scroll.scroll_to_bottom();
         cx.notify();
     }
@@ -496,19 +533,19 @@ impl AgentPanel {
             self.new_thread(agent, window, cx);
             return self.send(&SendAgentPrompt, window, cx);
         };
-        match self.threads[index].status {
+        let thread = &self.threads[index];
+        if thread.lost {
+            return;
+        }
+        match thread.status {
             Status::Working | Status::Ended(_) => return,
-            // A kept thread: its agent starts, in its session, and takes the prompt once ready.
-            Status::Saved => {
-                if self.agents.is_none() {
-                    return;
-                }
-                self.continue_thread(index, window, cx);
-            }
-            Status::Starting | Status::Idle => {}
+            // A kept thread: the server starts its agent (by name, among the agents found), in
+            // its session, and the prompt goes once it's ready.
+            Status::Saved if self.agents.is_none() => return,
+            Status::Saved | Status::Starting | Status::Idle => {}
         }
         self.prompt.update(cx, |p, cx| p.set_value("", window, cx));
-        self.send_to(index, text, cx);
+        self.send_to(index, text, false, cx);
     }
 
     // MARK: Completion (14.2)
@@ -649,24 +686,18 @@ impl AgentPanel {
     }
 
     fn cancel(&mut self, _: &CancelAgentTurn, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(thread) = self.thread_mut()
+        if let Some(thread) = self.thread()
             && thread.status == Status::Working
-            && let Some(commands) = &thread.commands
         {
-            let _ = commands.unbounded_send(AgentCommand::Cancel);
+            self.request(thread.id, Request::ThreadCancel { id: thread.id }, cx);
         }
         self.menu = None;
         cx.notify();
     }
 
     fn set_mode(&mut self, mode: String, cx: &mut Context<Self>) {
-        if let Some(thread) = self.thread_mut() {
-            if let Some(commands) = &thread.commands {
-                let _ = commands.unbounded_send(AgentCommand::SetMode(mode.clone()));
-            }
-            if let Some(modes) = &mut thread.transcript.modes {
-                modes.current_mode_id = mode.into();
-            }
+        if let Some(id) = self.thread().map(|t| t.id) {
+            self.request(id, Request::ThreadSetMode { id, mode }, cx);
         }
         cx.notify();
     }
@@ -679,16 +710,14 @@ impl AgentPanel {
         thread.transcript.entries.iter().rposition(|e| matches!(e, Entry::Permission(p) if p.plan.is_some() && p.pending))
     }
 
+    /// Answers a permission request; the server's change marks it answered (here and in every
+    /// other window).
     fn answer(&mut self, entry: usize, option: usize, cx: &mut Context<Self>) {
-        let Some(thread) = self.thread_mut() else { return };
+        let Some(thread) = self.thread() else { return };
         let Some(Entry::Permission(permission)) = thread.transcript.entries.get(entry) else { return };
-        let request = permission.request;
-        let Some(option_id) = thread.transcript.answer(request, option) else { return };
-        let Some(responder) = thread.responders.remove(&request) else { return };
-        let outcome = RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(option_id));
-        let _ = responder.respond(RequestPermissionResponse::new(outcome));
-        thread.status = Status::Working;
-        cx.notify();
+        if permission.pending {
+            self.request(thread.id, Request::ThreadAnswer { id: thread.id, request: permission.request, option }, cx);
+        }
     }
 
     fn option_of(&self, entry: usize, kinds: &[PermissionOptionKind]) -> Option<usize> {
@@ -734,39 +763,25 @@ impl AgentPanel {
             Some(Entry::Permission(Permission { plan: Some(plan), .. })) => Some(plan.clone()),
             _ => None,
         };
+        let mut follow_up = None;
         if let Some(plan) = plan {
             let file = plan.agent_file.clone().or(plan.scry_file.clone());
             if let Some(file) = &file {
                 self.project.update(cx, |project, cx| project.save_file_at(file, cx)).ok();
             }
-            // A plan the agent won't read back: send the edited one after its turn.
+            // A plan the agent won't read back: the edited one goes after its turn.
             if plan.agent_file.is_none()
                 && let Some(file) = plan.scry_file
                 && let Ok(edited) = self.backend.read_text(&file)
                 && edited.trim() != plan.text.trim()
-                && let Some(thread) = self.thread_mut()
             {
-                thread.follow_up = Some(format!("I edited your plan. Follow this version of it:\n\n{edited}"));
+                follow_up = Some(format!("I edited your plan. Follow this version of it:\n\n{edited}"));
             }
         }
         self.answer(entry, option, cx);
-    }
-
-    // MARK: Files for the agent (14.2)
-
-    fn read_for_agent(&self, path: &Path, cx: &App) -> Result<String, String> {
-        if let Some(text) = self.project.upgrade().and_then(|p| p.read(cx).open_text_at(path, cx)) {
-            return Ok(text);
+        if let (Some(text), Some(index)) = (follow_up, self.active) {
+            self.send_to(index, text, true, cx);
         }
-        self.backend.read_text(path).map_err(|e| format!("{e:?}"))
-    }
-
-    fn write_for_agent(&self, path: &Path, text: &str, window: &mut Window, cx: &mut App) -> Result<(), String> {
-        self.backend.write_atomic(path, text).map_err(|e| e.to_string())?;
-        if let Some(project) = self.project.upgrade() {
-            project.update(cx, |project, cx| project.reload_file_at(path, window, cx));
-        }
-        Ok(())
     }
 }
 
@@ -993,7 +1008,7 @@ impl AgentPanel {
             });
         }
         match &thread.status {
-            Status::Starting => body = body.child(div().text_color(theme.description).child(format!("Starting {}…", thread.agent.name))),
+            Status::Starting => body = body.child(div().text_color(theme.description).child(format!("Starting {}…", thread.agent))),
             // What Claude Code shows while it works.
             Status::Working => {
                 body = body.child(
@@ -1018,25 +1033,29 @@ impl AgentPanel {
                         .rounded(px(8.))
                         .bg(theme.input_bg)
                         .text_size(px(12.))
-                        .child(div().text_color(theme.git_deleted).child(format!("{} ended", thread.agent.name)))
+                        .child(div().text_color(theme.git_deleted).child(format!("{} ended", thread.agent)))
                         .child(div().font_family(code_font.clone()).text_color(theme.description).child(why.clone()))
                         .child(
                             div().flex().child(
                                 pill_button(("agent-continue", thread.id as usize), "Continue", None, true, theme)
-                                    .on_click(cx.listener(move |this, _, window, cx| this.continue_thread(index, window, cx))),
+                                    .on_click(cx.listener(move |this, _, _, cx| this.continue_thread(index, cx))),
                             ),
                         ),
                 )
             }
             Status::Saved => {
-                let note = if thread.load_session && thread.session_id.is_some() {
-                    format!("{} picks this conversation up again when you send a message.", thread.agent.name)
+                let note = if thread.load_session {
+                    format!("{} picks this conversation up again when you send a message.", thread.agent)
                 } else {
-                    format!("{} starts a new session when you send a message (it can't reload this one).", thread.agent.name)
+                    format!("{} starts a new session when you send a message (it can't reload this one).", thread.agent)
                 };
                 body = body.child(div().text_size(px(12.)).text_color(theme.description).child(note))
             }
             Status::Idle => {}
+        }
+        // Its server's connection dropped: what it had stays until it's attached again (6A.3).
+        if thread.lost {
+            body = body.child(div().text_size(px(12.)).italic().text_color(theme.description).child("Reconnecting…"));
         }
         body
     }
@@ -1680,27 +1699,6 @@ fn pill_button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, k
         .map(|d| if primary { d.bg(theme.button_bg).text_color(theme.button_fg).hover(|s| s.bg(theme.button_hover)) } else { d.border_1().border_color(theme.card_border).hover(|s| s.bg(theme.list_hover_bg)) })
         .child(label.into())
         .when_some(key, |d, key| d.child(div().text_size(px(10.)).opacity(0.7).child(key)))
-}
-
-impl Thread {
-    fn new(id: u64, agent: AgentSpec, cwd: PathBuf) -> Self {
-        Self {
-            id,
-            agent,
-            cwd,
-            transcript: Transcript::default(),
-            status: Status::Starting,
-            commands: None,
-            responders: HashMap::new(),
-            next_request: 1,
-            open: HashSet::new(),
-            follow_up: None,
-            session_id: None,
-            load_session: false,
-            replaying: false,
-            _events: None,
-        }
-    }
 }
 
 /// The agent's logo (spec 14.2).

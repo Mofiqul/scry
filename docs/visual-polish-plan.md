@@ -93,6 +93,9 @@ different: if the screenshots match, the refactor is correct.
 
 ### Phase 5: Agent panel (L)
 
+Taken up as its own plan, after two reference images (spec 14.2: tool cards, running card,
+change bar, context chips, prompt toolbar).
+
 - **Readable text:** line length capped at ~75 characters, more line spacing, clear spacing
   between messages.
 - **Prompts** in a bubble on the raised surface; **replies** with no background.

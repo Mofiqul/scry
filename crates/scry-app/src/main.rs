@@ -3,6 +3,7 @@
 mod actions;
 mod agent_panel;
 mod backend;
+mod code_highlight;
 mod completion;
 mod connection;
 mod diff_view;

@@ -289,7 +289,7 @@ impl State {
     }
 
     fn send_prompt(&mut self, id: u64, text: String, files: Vec<PathBuf>) {
-        self.emit(id, Change::Prompt { text: text.clone() });
+        self.emit(id, Change::Prompt { text: text.clone(), at: Some(scry_core::transcript::now_ms()) });
         if let Some(commands) = &self.commands {
             let _ = commands.unbounded_send(AgentCommand::Prompt { text, files });
         }

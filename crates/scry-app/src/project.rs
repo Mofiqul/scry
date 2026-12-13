@@ -3248,7 +3248,9 @@ impl Project {
             Some(EditorItem::Terminal(terminal)) => cached(terminal.clone()).into_any_element(),
             Some(EditorItem::Diff(_) | EditorItem::Commit { .. }) => cached(group.diff_view.clone()).into_any_element(),
         };
-        frame.child(self.render_pane_header(group, single, theme, cx)).child(content).children(overlay).into_any_element()
+        // A tab's only pane has no header: the title bar's tab names it (spec 9.8).
+        let header = !matches!(self.space().layout, Layout::Group(only) if only == id) || self.is_floating(id);
+        frame.when(header, |d| d.child(self.render_pane_header(group, single, theme, cx))).child(content).children(overlay).into_any_element()
     }
 
     /// An empty pane (the project's last one, its item closed).
@@ -4098,6 +4100,12 @@ mod tests {
         let panel = vcx.update(|_, cx| project.read(cx).agent_panel.clone());
         vcx.update(|_, cx| panel.update(cx, |p, cx| p.show_entries(vec![Entry::User("hi".into()), Entry::Agent("Hello selectable world".into())], cx)));
         vcx.update(|window, cx| project.update(cx, |p, cx| p.focus_agent(window, cx)));
+        // Let the panel slide in (spec 4.9) before dragging over it: it starts at the window's edge.
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+        let settle = crate::motion::PANE + std::time::Duration::from_millis(50);
+        std::thread::sleep(settle);
+        vcx.executor().advance_clock(settle);
         vcx.update(|window, _| window.refresh());
         vcx.run_until_parked();
         vcx.update(|window, cx| {
@@ -4114,6 +4122,52 @@ mod tests {
         vcx.simulate_keystrokes("cmd-c");
         let copied = vcx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()));
         assert_eq!(copied.as_deref(), Some("Hello selectable world"));
+        drop(vcx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn an_agent_thread_draws_tool_cards_the_running_card_and_the_change_bar(cx: &mut TestAppContext) {
+        use crate::agent_panel::{Entry, Tool};
+        use agent_client_protocol::v1::schema::{PlanEntryStatus, ToolCallStatus, ToolKind};
+        let (project, mut vcx, dir) = project(cx, "agent-cards");
+        let panel = vcx.update(|_, cx| project.read(cx).agent_panel.clone());
+        let root = dir.clone();
+        let tool = |id: &str, kind, title: &str, raw: serde_json::Value, status, diffs: Vec<(std::path::PathBuf, Option<String>, String)>| {
+            Entry::Tool(Tool { id: id.into(), title: title.into(), kind, status, text: String::new(), diffs, terminals: Vec::new(), raw_input: Some(raw) })
+        };
+        let a = root.join("src/a.rs");
+        let b = root.join("src/b.rs");
+        let entries = vec![
+            Entry::User("fix the flicker".into()),
+            Entry::Agent("The flicker comes from `SearchResults`.".into()),
+            tool("1", ToolKind::Read, "Read", serde_json::json!({"file_path": a}), ToolCallStatus::Completed, Vec::new()),
+            tool("2", ToolKind::Edit, "Write", serde_json::json!({"file_path": b, "content": "x\ny\n"}), ToolCallStatus::Completed, vec![(b.clone(), None, "x\ny\n".into())]),
+            tool("3", ToolKind::Edit, "Edit", serde_json::json!({"file_path": a, "old_string": "p", "new_string": "q"}), ToolCallStatus::InProgress, vec![(a.clone(), Some("p\n".into()), "q\n".into())]),
+            Entry::Plan(vec![("one".into(), PlanEntryStatus::Completed), ("two".into(), PlanEntryStatus::InProgress), ("three".into(), PlanEntryStatus::Pending)]),
+        ];
+        vcx.update(|_, cx| panel.update(cx, |p, cx| p.show_entries(entries, cx)));
+        vcx.update(|_, cx| panel.update(cx, |p, cx| p.show_working(18_000, cx)));
+        vcx.update(|window, cx| project.update(cx, |p, cx| p.focus_agent(window, cx)));
+        let draw = |vcx: &mut VisualTestContext| {
+            vcx.update(|window, _| window.refresh());
+            vcx.run_until_parked();
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        draw(&mut vcx);
+        for selector in ["agent-tool-2", "agent-tool-3", "agent-tool-4", "agent-running", "agent-change-bar"] {
+            assert!(vcx.debug_bounds(selector).is_some(), "{selector} is drawn");
+        }
+        let edits = vcx.update(|_, cx| panel.read(cx).thread().unwrap().transcript.edits());
+        assert_eq!(edits.len(), 2, "two files changed");
+        assert_eq!(vcx.update(|_, cx| panel.read(cx).thread().unwrap().transcript.tasks().unwrap().current), Some((2, "two".to_string())));
+
+        // Chips: × takes the mention out of the prompt.
+        vcx.update(|window, cx| panel.update(cx, |p, cx| p.set_prompt_text("look at @src/a.rs and @src/b.rs", window, cx)));
+        vcx.update(|window, cx| panel.update(cx, |p, cx| p.remove_chip("src/a.rs", window, cx)));
+        assert_eq!(vcx.update(|_, cx| panel.read(cx).prompt_text(cx)), "look at and @src/b.rs");
         drop(vcx);
         let _ = std::fs::remove_dir_all(&dir);
     }

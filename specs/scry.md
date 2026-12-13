@@ -375,12 +375,12 @@ the right card is the ACP agent panel (Article 14), hidden until opened.
   A theme file has `name`, `appearance` (`"dark"` or `"light"`), an optional `extends`, and
   tables of `"#rrggbb"` / `"#rrggbbaa"` colours:
   - `[ui]`: surfaces, text, borders, tabs, lists, inputs, buttons, badges, status bar, links,
-    match highlights, completion kinds
+    match highlights, completion kinds, inline code, the agent panel's accent and running card
   - `[syntax]`: one per token kind (keyword, string, comment, function, type, number, constant,
     …), for the editor, diff view and markdown
   - `[terminal]`: the 16 ANSI colours (`black` … `bright_white`), background, foreground, cursor,
     selection
-  - `[diff]`, `[git]` (decorations), `[vim]` (mode colours, cursor, selection)
+  - `[diff]` (lines, words, gutter, the `+n` / `−n` badges), `[git]` (decorations), `[vim]` (mode colours, cursor, selection)
   - A key a theme leaves out comes from `extends` (another theme by name), else from the built-in
     theme of its appearance, so a theme can be a few lines. Unknown keys and colours that don't
     parse are reported in the status bar and skipped; the rest of the theme applies
@@ -930,7 +930,9 @@ between lines where lines were deleted; the same colors mark the scrollbar's lef
 
 Like tmux windows or iTerm tabs. A project has tabs, shown in the title bar (4.5); each tab is a
 tree of splits whose leaves are panes, nesting both ways; each pane shows one terminal, file or
-diff (9.1) under a slim 24 px header.
+diff (9.1) under a slim 24 px header. A tab with a single pane shows no header (the title bar's
+tab already names it; its actions have keys); the header appears once the tab is split, and on
+floating panes.
 - Pane header: the item's icon and title (a terminal's process, 12.2; a file's name with its
   folder dimmed; a diff's file and side, in its status colour), italic for a preview, then on the
   right its actions (a diff's "n of m" and previous / next change; Markdown's preview buttons,
@@ -1320,18 +1322,47 @@ or hides it (5.2); ⌘L opens it with the prompt box focused.
   `+`. With no threads it's empty: no pills and no
   `+` (the panel lists the agents). ⌘N in the panel is a new thread with the last
   agent used
-- A thread, streamed as the agent works:
-  - your prompts, right-aligned in a soft bubble
-  - the agent's replies as markdown, drawn as the markdown preview draws it (9.6)
+- No bar above the thread: its title, logo and `+` are the title bar's (above); the thread
+  starts at the top of the panel
+- A thread, streamed as the agent works, in one column (no Thread / Tasks / Edits tabs), drawn
+  like a Claude Code chat in its terminal:
+  - your prompts full width on a soft tint, after a dim `>`
+  - the agent's replies after a `⏺`, as markdown drawn as the markdown preview draws it (9.6), at
+    14 px with lines kept to about 75 characters; inline code in the code font and
+    `ui.inline_code`. Fenced code blocks are syntax highlighted (the editor's tree-sitter
+    languages, 2.6, in the theme's syntax colours)
   - its thinking as one dim line, opened by a click
-  - its plan (ACP plan entries) as a checklist: pending, in progress, done
-  - tool calls: kind icon, title, status, output collapsed under them; an edit shows its diff
-    lines and "Open diff" opens it in a diff tab (Article 8)
-  - permission requests: a button per option the agent offers (allow once / always / reject)
-- The prompt box at the bottom grows with what you type, up to 8 lines: Enter sends (with no
-  thread yet, it starts one with the last agent used), ⇧Enter starts a new line, Esc stops the turn
-  (`session/cancel`); the agent's modes under it as pills when it has several (e.g. Claude's plan
-  mode)
+  - its plan (ACP plan entries) as a checklist card: pending, in progress, done
+  - **tool calls** as Claude Code writes them: `⏺` in the status colour (dim while it runs, green
+    done, red failed), the tool's name in bold, then its file (relative to the thread's folder),
+    command or pattern in brackets: `Update(src/main.rs)`, `Bash(cargo test)`, `Read(…)`,
+    `Write(…)`, `Search(…)`. Under it, after a dim `⎿`: an edit's summary ("Updated main.rs with
+    2 additions and 1 removal", "Wrote 20 lines to main.rs", with an open button that opens the
+    file in an editor tab), else the first line of its output, else "Running…" while it runs. A
+    click opens or folds the rest: an edit's diff, the changed lines in order with 3 lines of
+    context, each with its line number in the file (a removed line its old number) and `+` / `-`,
+    red and green the full width, the code syntax highlighted like the file. The agent sends an
+    edit's snippet, not the whole file, so once the edit is done its place is found in the file
+    on disk; until then, or if it can't be found, the lines have no numbers. A command shows its
+    terminal (below); anything else its output. Commands and short edits (up to 12 changed
+    lines) show open, the rest folded
+  - permission requests as a card: a button per option the agent offers (allow once / always /
+    reject), ringed in the focus colour while they wait
+  - while the agent works, a **running card** at the end (tinted, `ui.agent_running_*`): what it's
+    doing ("Updating CommandPalette.tsx", else "Thinking…"), the plan's current task ("Task 3 of
+    3 · …") when it has one, the time since the turn started, **Stop** (Esc), and along its bottom
+    the plan's progress (done of total) when there's a plan
+- Above the prompt box, when the thread edited files, a **change bar**: "N files changed +a −r",
+  and "· k in progress" while an edit runs. It only counts: changes are reviewed and kept in git
+  (Article 8), not in the panel
+- Then **context chips**: each `@path` in the prompt as a chip (file icon, name, `×` to take it out
+  of the text), or the hint "@ to add context"
+- The prompt box at the bottom, a raised card, grows with what you type, 3 to 8 lines: Enter
+  sends (with no thread yet, it starts one with the last agent used), ⇧Enter starts a new line,
+  Esc stops the turn (`session/cancel`). Its toolbar: `+` (writes `@` and lists files), the
+  agent's current mode when it has several (e.g. Claude's plan mode; a click lists them to
+  choose), and on the right the round send button, in the text colour once there's text (Stop
+  while the agent works)
 - Completion in the prompt box, in a list above it (↑↓ to choose, Enter or Tab to take, Esc to
   close; a click takes one too):
   - `@` then part of a path: the project's files (as Quick Open ranks them, 9.4); taking one writes

@@ -58,6 +58,10 @@ symbol_method = "#b180d7"
 symbol_variable = "#75beff"
 symbol_class = "#ee9d28"
 on_accent = "#ffffff"
+inline_code = "#79b8ff"
+agent_accent = "#a594f9"
+agent_running_bg = "#8b7cf61f"
+agent_running_border = "#8b7cf666"
 
 [syntax]
 keyword = "#ff7b72"
@@ -110,6 +114,10 @@ fold_bg = "#8080801a"
 gutter_added = "#2ea043"
 gutter_modified = "#0078d4"
 gutter_deleted = "#f85149"
+badge_added_fg = "#3fb950"
+badge_added_bg = "#2ea04326"
+badge_removed_fg = "#f85149"
+badge_removed_bg = "#f8514926"
 
 [git]
 modified = "#e5ba7d"

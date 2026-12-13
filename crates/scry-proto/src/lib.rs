@@ -606,7 +606,7 @@ mod tests {
             Event::TerminalProcess { id: 2, name: None, cwd: None },
             Event::TerminalExited { id: 2 },
             Event::LspExited { id: 3 },
-            Event::ThreadChanged { id: 5, change: Box::new(transcript::Change::Prompt { text: "hi".into() }) },
+            Event::ThreadChanged { id: 5, change: Box::new(transcript::Change::Prompt { text: "hi".into(), at: None }) },
             Event::ThreadStatus { id: 5, status: ThreadStatus::Working, load_session: false },
             Event::ThreadOpened { thread: ThreadInfo { id: 5, root: root.clone(), agent: "Claude".into(), title: "t".into(), status: ThreadStatus::Saved } },
             Event::ThreadClosed { id: 5 },

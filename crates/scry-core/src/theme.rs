@@ -112,6 +112,10 @@ tokens!(
         symbol_method, symbol_variable, symbol_class,
         /// Text on an accent-coloured badge or button.
         on_accent,
+        /// Inline code in the agent's replies.
+        inline_code,
+        /// The agent panel's accent: the running card's text and progress (spec 14.2).
+        agent_accent, agent_running_bg, agent_running_border,
     }
 );
 
@@ -134,7 +138,11 @@ tokens!(
 
 tokens!(
     /// The diff view and the editor's change gutter.
-    Diff { inserted_line, removed_line, inserted_text, removed_text, filler, fold_bg, gutter_added, gutter_modified, gutter_deleted }
+    Diff {
+        inserted_line, removed_line, inserted_text, removed_text, filler, fold_bg, gutter_added, gutter_modified, gutter_deleted,
+        /// The `+n` / `−n` badges on edits (spec 14.2).
+        badge_added_fg, badge_added_bg, badge_removed_fg, badge_removed_bg,
+    }
 );
 
 tokens!(

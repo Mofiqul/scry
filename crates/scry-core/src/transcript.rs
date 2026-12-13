@@ -25,6 +25,9 @@ pub struct Transcript {
     pub commands: Vec<(String, String)>,
     /// Plan files the agent wrote (Claude Code's `~/.claude/plans/*.md`), newest last.
     pub plan_files: Vec<PathBuf>,
+    /// When the last prompt was sent (unix milliseconds): the running card's timer (14.2).
+    #[serde(default)]
+    pub turn_started: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -83,8 +86,13 @@ pub struct PlanRequest {
 pub enum Change {
     /// What the agent sent (`session/update`).
     Update { update: SessionUpdate },
-    /// A prompt you sent.
-    Prompt { text: String },
+    /// A prompt you sent, and when the server sent it on (unix milliseconds; the running card's
+    /// timer, 14.2). The time travels in the change so every client has the same one.
+    Prompt {
+        text: String,
+        #[serde(default)]
+        at: Option<u64>,
+    },
     /// The agent asks permission; `request` is how it's answered.
     Ask { request: u64, asked: RequestPermissionRequest },
     Answer { request: u64, option: usize },
@@ -125,7 +133,12 @@ impl Transcript {
     pub fn change(&mut self, change: &Change) {
         match change {
             Change::Update { update } => self.apply(update.clone()),
-            Change::Prompt { text } => self.prompt(text),
+            Change::Prompt { text, at } => {
+                self.prompt(text);
+                if at.is_some() {
+                    self.turn_started = *at;
+                }
+            }
             Change::Ask { request, asked } => self.ask(*request, asked),
             Change::Answer { request, option } => {
                 self.answer(*request, *option);
@@ -245,6 +258,57 @@ impl Transcript {
             self.title = text.lines().next().unwrap_or_default().chars().take(60).collect();
         }
         self.entries.push(Entry::User(text.to_string()));
+    }
+
+    /// The files the thread changed (the change bar, 14.2): one per path, in the order first
+    /// edited, with the lines added and removed across its edits. Failed edits don't count.
+    pub fn edits(&self) -> Vec<FileEdit> {
+        let mut edits: Vec<FileEdit> = Vec::new();
+        for entry in &self.entries {
+            let Entry::Tool(tool) = entry else { continue };
+            if tool.status == ToolCallStatus::Failed {
+                continue;
+            }
+            let running = matches!(tool.status, ToolCallStatus::Pending | ToolCallStatus::InProgress);
+            for (path, old, new) in &tool.diffs {
+                let (added, removed) = diff_stats(old.as_deref(), new);
+                let at = match edits.iter().position(|e| e.path == *path) {
+                    Some(at) => at,
+                    None => {
+                        edits.push(FileEdit { path: path.clone(), added: 0, removed: 0, created: old.is_none(), running: false });
+                        edits.len() - 1
+                    }
+                };
+                let edit = &mut edits[at];
+                edit.added += added;
+                edit.removed += removed;
+                edit.running |= running;
+            }
+        }
+        edits
+    }
+
+    /// The latest plan's progress (the running card, 14.2), if the agent sent one.
+    pub fn tasks(&self) -> Option<Tasks> {
+        let plan = self.entries.iter().rev().find_map(|e| match e {
+            Entry::Plan(plan) => Some(plan),
+            _ => None,
+        })?;
+        let done = plan.iter().filter(|(_, s)| *s == PlanEntryStatus::Completed).count();
+        let current = plan
+            .iter()
+            .position(|(_, s)| *s == PlanEntryStatus::InProgress)
+            .or_else(|| plan.iter().position(|(_, s)| *s == PlanEntryStatus::Pending))
+            .map(|i| (i + 1, plan[i].0.clone()));
+        Some(Tasks { done, total: plan.len(), current })
+    }
+
+    /// The tool call running now (the last one pending or in progress).
+    pub fn running_tool(&self) -> Option<&Tool> {
+        self.entries.iter().rev().find_map(|e| match e {
+            Entry::Tool(tool) if matches!(tool.status, ToolCallStatus::Pending | ToolCallStatus::InProgress) => Some(tool),
+            _ => None,
+        })
     }
 
     /// Adds a permission request as `request`, finding the plan in it when it asks to leave
@@ -439,6 +503,89 @@ fn is_plan_path(path: &str) -> bool {
     path.ends_with(".md") && path.contains("/plans/")
 }
 
+/// Milliseconds since the Unix epoch (what [`Change::Prompt`] carries).
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// A file a thread changed, its edits added up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileEdit {
+    pub path: PathBuf,
+    pub added: usize,
+    pub removed: usize,
+    /// Its first edit made it.
+    pub created: bool,
+    /// An edit to it is still running.
+    pub running: bool,
+}
+
+/// A plan's progress: tasks done of the total, and the current task (1-based) and its text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tasks {
+    pub done: usize,
+    pub total: usize,
+    pub current: Option<(usize, String)>,
+}
+
+/// A line of an edit's diff as the agent panel draws it, with its line number counted from the
+/// edit's first line (1): the new text's for context and added lines, the old text's for removed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiffLine {
+    Context(usize, String),
+    Added(usize, String),
+    Removed(usize, String),
+    /// Unchanged lines left out between two groups of changes.
+    Gap,
+}
+
+/// An edit's changed lines in order, each group with `context` unchanged lines around it.
+/// A new file (`old` none) is all added.
+pub fn diff_hunks(old: Option<&str>, new: &str, context: usize) -> Vec<DiffLine> {
+    use similar::{ChangeTag, TextDiff};
+    let old = old.unwrap_or("");
+    let diff = TextDiff::from_lines(old, new);
+    let mut lines = Vec::new();
+    for (g, group) in diff.grouped_ops(context).iter().enumerate() {
+        if g > 0 {
+            lines.push(DiffLine::Gap);
+        }
+        for op in group {
+            for change in diff.iter_changes(op) {
+                let text = change.value().trim_end_matches(['\n', '\r']).to_string();
+                let new_line = change.new_index().map_or(0, |i| i + 1);
+                lines.push(match change.tag() {
+                    ChangeTag::Equal => DiffLine::Context(new_line, text),
+                    ChangeTag::Insert => DiffLine::Added(new_line, text),
+                    ChangeTag::Delete => DiffLine::Removed(change.old_index().map_or(0, |i| i + 1), text),
+                });
+            }
+        }
+    }
+    lines
+}
+
+/// The line (from 1) `snippet` starts on in `file`, if it's there: where an agent's edit sits,
+/// since agents send the edited snippet rather than the whole file.
+pub fn snippet_line(file: &str, snippet: &str) -> Option<usize> {
+    if snippet.is_empty() {
+        return None;
+    }
+    let at = file.find(snippet)?;
+    Some(file[..at].matches('\n').count() + 1)
+}
+
+/// Lines an edit adds and removes.
+pub fn diff_stats(old: Option<&str>, new: &str) -> (usize, usize) {
+    use similar::{ChangeTag, TextDiff};
+    let diff = TextDiff::from_lines(old.unwrap_or(""), new);
+    diff.iter_all_changes().fold((0, 0), |(a, r), c| match c.tag() {
+        ChangeTag::Insert => (a + 1, r),
+        ChangeTag::Delete => (a, r + 1),
+        ChangeTag::Equal => (a, r),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -472,6 +619,81 @@ mod tests {
         t.apply(SessionUpdate::Plan(plan(PlanEntryStatus::Completed)));
         assert_eq!(t.entries.len(), 5);
         assert!(matches!(&t.entries[4], Entry::Plan(entries) if entries[0].1 == PlanEntryStatus::Completed));
+    }
+
+    #[test]
+    fn diffs_keep_changes_in_order_with_context() {
+        use DiffLine::*;
+        let old = "a\nb\nc\nd\ne\nf\ng\nh\n";
+        let new = "a\nB\nc\nd\ne\nf\ng\nh\ni\n";
+        assert_eq!(
+            diff_hunks(Some(old), new, 1),
+            [
+                Context(1, "a".into()),
+                Removed(2, "b".into()),
+                Added(2, "B".into()),
+                Context(3, "c".into()),
+                Gap,
+                Context(8, "h".into()),
+                Added(9, "i".into())
+            ]
+        );
+        assert_eq!(diff_hunks(None, "x\ny", 1), [Added(1, "x".into()), Added(2, "y".into())]);
+        assert_eq!(diff_stats(Some(old), new), (2, 1));
+    }
+
+    #[test]
+    fn snippets_are_found_by_line() {
+        let file = "fn main() {\n    let x = 2;\n}\n";
+        assert_eq!(snippet_line(file, "fn main"), Some(1));
+        assert_eq!(snippet_line(file, "    let x = 2;\n}"), Some(2));
+        assert_eq!(snippet_line(file, "let y"), None);
+        assert_eq!(snippet_line(file, ""), None);
+    }
+
+    #[test]
+    fn edits_tasks_and_the_running_tool_are_read_off_the_transcript() {
+        let edit = |id: &str, path: &str, old: Option<&str>, new: &str, status| {
+            Entry::Tool(Tool {
+                id: id.into(),
+                title: "Edit".into(),
+                kind: ToolKind::Edit,
+                status,
+                text: String::new(),
+                diffs: vec![(PathBuf::from(path), old.map(str::to_string), new.to_string())],
+                terminals: Vec::new(),
+                raw_input: None,
+            })
+        };
+        let mut t = Transcript::default();
+        assert!(t.tasks().is_none() && t.edits().is_empty() && t.running_tool().is_none());
+        t.entries.push(edit("1", "/p/new.rs", None, "a\nb\n", ToolCallStatus::Completed));
+        t.entries.push(edit("2", "/p/old.rs", Some("x\n"), "y\n", ToolCallStatus::Completed));
+        t.entries.push(edit("3", "/p/new.rs", Some("a\n"), "a\nc\n", ToolCallStatus::InProgress));
+        t.entries.push(edit("4", "/p/bad.rs", Some("x\n"), "y\n", ToolCallStatus::Failed));
+        assert_eq!(
+            t.edits(),
+            [
+                FileEdit { path: "/p/new.rs".into(), added: 3, removed: 0, created: true, running: true },
+                FileEdit { path: "/p/old.rs".into(), added: 1, removed: 1, created: false, running: false },
+            ]
+        );
+        assert_eq!(t.running_tool().map(|tool| tool.id.as_str()), Some("3"));
+
+        let entry = |text: &str, status| PlanEntry::new(text, PlanEntryPriority::Medium, status);
+        t.apply(SessionUpdate::Plan(Plan::new(vec![
+            entry("one", PlanEntryStatus::Completed),
+            entry("two", PlanEntryStatus::InProgress),
+            entry("three", PlanEntryStatus::Pending),
+        ])));
+        assert_eq!(t.tasks(), Some(Tasks { done: 1, total: 3, current: Some((2, "two".into())) }));
+
+        assert!(t.turn_started.is_none());
+        t.change(&Change::Prompt { text: "go".into(), at: Some(42) });
+        assert_eq!(t.turn_started, Some(42));
+        // A transcript kept before the timer existed still reads.
+        let old: Transcript = serde_json::from_str(r#"{"title":"t","entries":[],"modes":null,"commands":[],"plan_files":[]}"#).unwrap();
+        assert_eq!(old.turn_started, None);
     }
 
     #[test]
@@ -564,7 +786,7 @@ mod tests {
         let options = vec![PermissionOption::new("yes", "Allow", PermissionOptionKind::AllowOnce)];
         let changes = vec![
             Change::Ready { agent: Some("Claude".into()), modes: None },
-            Change::Prompt { text: "hi".into() },
+            Change::Prompt { text: "hi".into(), at: Some(1) },
             Change::Update { update: SessionUpdate::AgentMessageChunk(chunk("hello")) },
             Change::Ask { request: 1, asked: RequestPermissionRequest::new("s", ToolCallUpdate::new("t", ToolCallUpdateFields::new().title("Run")), options) },
             Change::Answer { request: 1, option: 0 },

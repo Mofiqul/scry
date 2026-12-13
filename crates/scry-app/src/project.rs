@@ -4006,7 +4006,7 @@ mod tests {
             let panel = again.read(cx).agent_panel.read(cx);
             let thread = panel.thread().expect("the kept thread");
             assert_eq!(thread.status, Status::Saved);
-            assert!(matches!(&thread.entries[..], [Entry::User(u), Entry::Agent(a)] if u == "hi" && a == "Hello **there**"));
+            assert!(matches!(&thread.transcript.entries[..], [Entry::User(u), Entry::Agent(a)] if u == "hi" && a == "Hello **there**"));
         });
 
         // Sending to it starts its agent (the fake one, which can't load sessions: a new one),
@@ -4037,12 +4037,12 @@ mod tests {
         let file = dir3.join("notes.txt");
         std::fs::write(&file, "kept").unwrap();
         vcx3.update(|window, cx| panel.update(cx, |p, cx| p.send_text(&file.to_string_lossy(), window, cx)));
-        wait_for(&mut vcx3, "the reply", &|p| p.thread().is_some_and(|t| t.entries.iter().any(|e| matches!(e, Entry::Agent(a) if a.contains("file says: kept")))));
+        wait_for(&mut vcx3, "the reply", &|p| p.thread().is_some_and(|t| t.transcript.entries.iter().any(|e| matches!(e, Entry::Agent(a) if a.contains("file says: kept")))));
         vcx3.update(|_, cx| {
             let thread = panel.read(cx).thread().unwrap();
-            let users = thread.entries.iter().filter(|e| matches!(e, Entry::User(_))).count();
+            let users = thread.transcript.entries.iter().filter(|e| matches!(e, Entry::User(_))).count();
             assert_eq!(users, 2, "the kept message and the new one");
-            assert!(matches!(&thread.entries[0], Entry::User(u) if u == "hi"));
+            assert!(matches!(&thread.transcript.entries[0], Entry::User(u) if u == "hi"));
         });
         drop((vcx, vcx2, vcx3));
         let _ = std::fs::remove_dir_all(&dir3);
@@ -4126,12 +4126,12 @@ mod tests {
         });
         vcx.update(|window, cx| panel.update(cx, |p, cx| p.send_text("", window, cx)));
         vcx.update(|window, cx| panel.update(cx, |p, cx| p.send_text(&file.to_string_lossy(), window, cx)));
-        let has_plan = |p: &crate::agent_panel::AgentPanel| p.thread().is_some_and(|t| t.entries.iter().any(|e| matches!(e, Entry::Permission(x) if x.plan.is_some())));
+        let has_plan = |p: &crate::agent_panel::AgentPanel| p.thread().is_some_and(|t| t.transcript.entries.iter().any(|e| matches!(e, Entry::Permission(x) if x.plan.is_some())));
         wait_for(&mut vcx, "the plan", &has_plan);
         vcx.update(|_, cx| {
             let thread = panel.read(cx).thread().unwrap();
-            assert!(thread.entries.iter().any(|e| matches!(e, Entry::Agent(t) if t == "# Hello\nfile says: hello")), "the reply, as markdown");
-            assert!(thread.entries.iter().any(|e| matches!(e, Entry::Plan(p) if p.len() == 2)));
+            assert!(thread.transcript.entries.iter().any(|e| matches!(e, Entry::Agent(t) if t == "# Hello\nfile says: hello")), "the reply, as markdown");
+            assert!(thread.transcript.entries.iter().any(|e| matches!(e, Entry::Plan(p) if p.len() == 2)));
         });
 
         // ⌘E: the plan opens in a pane beside the focused one.
@@ -4140,7 +4140,7 @@ mod tests {
         vcx.run_until_parked();
         let plan_file = vcx.update(|_, cx| {
             let thread = panel.read(cx).thread().unwrap();
-            thread.entries.iter().find_map(|e| match e {
+            thread.transcript.entries.iter().find_map(|e| match e {
                 Entry::Permission(x) => x.plan.as_ref().and_then(|p| p.scry_file.clone()),
                 _ => None,
             })
@@ -4157,11 +4157,11 @@ mod tests {
         std::fs::write(&plan_file, "# Plan\n1. Change it differently").unwrap();
         vcx.update(|window, cx| panel.update(cx, |p, cx| p.approve_pending_plan(window, cx)));
         wait_for(&mut vcx, "the edited plan sent", &|p| {
-            p.thread().is_some_and(|t| t.entries.iter().any(|e| matches!(e, Entry::User(text) if text.contains("Change it differently"))))
+            p.thread().is_some_and(|t| t.transcript.entries.iter().any(|e| matches!(e, Entry::User(text) if text.contains("Change it differently"))))
         });
         vcx.update(|_, cx| {
             let thread = panel.read(cx).thread().unwrap();
-            assert!(thread.entries.iter().any(|e| matches!(e, Entry::Agent(t) if t == "chose yes")));
+            assert!(thread.transcript.entries.iter().any(|e| matches!(e, Entry::Agent(t) if t == "chose yes")));
         });
         let _ = std::fs::remove_file(&plan_file);
         let _ = std::fs::remove_dir_all(&dir);

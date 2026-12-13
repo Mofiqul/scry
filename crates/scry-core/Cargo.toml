@@ -5,6 +5,8 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+# The transcript of an agent thread (spec 14.2) is built from ACP's session updates.
+agent-client-protocol = "5.9"
 futures = "0.3"
 imara-diff = "0.2.0"
 # Same version as GPUI Kit's editor, so its LSP types can be passed straight through.

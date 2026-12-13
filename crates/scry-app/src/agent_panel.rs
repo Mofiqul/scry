@@ -3,13 +3,13 @@
 //! draws it: replies as markdown, thinking, tool calls, plans, permission requests, and plans to
 //! approve or edit (14.3).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use agent_client_protocol::v1::Responder;
 use agent_client_protocol::v1::schema::{
-    ContentBlock, PermissionOption, PermissionOptionKind, PlanEntryStatus, ReadTextFileResponse, RequestPermissionOutcome, RequestPermissionResponse,
-    SelectedPermissionOutcome, SessionModeState, SessionUpdate, ToolCallContent, ToolCallStatus, ToolKind, WriteTextFileResponse,
+    PermissionOptionKind, PlanEntryStatus, ReadTextFileResponse, RequestPermissionOutcome, RequestPermissionResponse, SelectedPermissionOutcome, ToolCallStatus, ToolKind,
+    WriteTextFileResponse,
 };
 use futures::StreamExt as _;
 use futures::channel::mpsc::UnboundedSender;
@@ -20,7 +20,9 @@ use gpui::{
 use gpui_kit::base::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::text::{TextView, TextViewStyle};
 use scry_core::agents::AgentSpec;
-use scry_core::session::{AgentThreadState, SavedEntry};
+use scry_core::session::AgentThreadState;
+use scry_core::transcript::{Transcript, is_replayed, slice_lines};
+pub use scry_core::transcript::{Entry, Permission, Tool};
 
 use crate::acp_client::{self, AgentCommand, AgentEvent};
 use crate::actions::{
@@ -94,17 +96,18 @@ pub struct Thread {
     agent: AgentSpec,
     /// The folder its session works in (a session can't move).
     cwd: PathBuf,
-    title: String,
-    pub entries: Vec<Entry>,
+    /// What was said, and what the agent told us about itself (`scry_core::transcript`).
+    pub transcript: Transcript,
     pub status: Status,
     commands: Option<UnboundedSender<AgentCommand>>,
-    modes: Option<SessionModeState>,
-    /// Plan files the agent wrote (Claude Code's `~/.claude/plans/*.md`), newest last.
-    plan_files: Vec<PathBuf>,
+    /// The agent's permission requests still waiting, by request id (the transcript's
+    /// `Permission::request`).
+    responders: HashMap<u64, Responder<RequestPermissionResponse>>,
+    next_request: u64,
+    /// Thoughts and tool calls opened by a click, by entry index.
+    open: HashSet<usize>,
     /// A prompt to send when the turn ends (an edited plan the agent won't read itself).
     follow_up: Option<String>,
-    /// The agent's `/` commands: name and description.
-    pub slash_commands: Vec<(String, String)>,
     /// The agent's session, and whether the agent can load it again (Continue, 14.1).
     session_id: Option<String>,
     load_session: bool,
@@ -129,46 +132,6 @@ pub enum Status {
     Idle,
     Working,
     Ended(String),
-}
-
-pub enum Entry {
-    User(String),
-    Agent(String),
-    Thought { text: String, open: bool },
-    Tool(Tool),
-    Plan(Vec<(String, PlanEntryStatus)>),
-    Permission(Permission),
-    Notice(String),
-}
-
-pub struct Tool {
-    pub id: String,
-    pub title: String,
-    pub kind: ToolKind,
-    pub status: ToolCallStatus,
-    pub text: String,
-    pub diffs: Vec<(PathBuf, Option<String>, String)>,
-    pub raw_input: Option<serde_json::Value>,
-    open: bool,
-}
-
-pub struct Permission {
-    pub title: String,
-    pub options: Vec<PermissionOption>,
-    responder: Option<Responder<RequestPermissionResponse>>,
-    /// The option chosen (its name), once answered.
-    pub chosen: Option<String>,
-    /// When this asks to leave planning: the plan.
-    pub plan: Option<PlanRequest>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PlanRequest {
-    pub text: String,
-    /// The agent's own plan file, which it reads back when approved.
-    pub agent_file: Option<PathBuf>,
-    /// Where Scry wrote the plan for editing, once opened.
-    pub scry_file: Option<PathBuf>,
 }
 
 impl AgentPanel {
@@ -243,10 +206,10 @@ impl AgentPanel {
             .map(|t| AgentThreadState {
                 agent: t.agent.name.clone(),
                 cwd: t.cwd.clone(),
-                title: t.title.clone(),
+                title: t.transcript.title.clone(),
                 session_id: t.session_id.clone(),
                 load_session: t.load_session,
-                entries: saved_entries(&t.entries),
+                entries: t.transcript.saved(),
             })
             .collect();
         (threads, self.active)
@@ -260,23 +223,12 @@ impl AgentPanel {
         for state in saved {
             let id = self.next_id;
             self.next_id += 1;
-            self.threads.push(Thread {
-                id,
-                agent: AgentSpec { name: state.agent.clone(), command: String::new(), args: Vec::new(), env: Vec::new() },
-                cwd: state.cwd.clone(),
-                title: state.title.clone(),
-                entries: state.entries.iter().map(restored_entry).collect(),
-                status: Status::Saved,
-                commands: None,
-                modes: None,
-                plan_files: Vec::new(),
-                follow_up: None,
-                slash_commands: Vec::new(),
-                session_id: state.session_id.clone(),
-                load_session: state.load_session,
-                replaying: false,
-                _events: None,
-            });
+            let mut thread = Thread::new(id, AgentSpec { name: state.agent.clone(), command: String::new(), args: Vec::new(), env: Vec::new() }, state.cwd.clone());
+            thread.transcript = Transcript::restored(&state.title, &state.entries);
+            thread.status = Status::Saved;
+            thread.session_id = state.session_id.clone();
+            thread.load_session = state.load_session;
+            self.threads.push(thread);
         }
         self.active = Some(active.filter(|a| *a < self.threads.len()).unwrap_or(self.threads.len() - 1));
         cx.notify();
@@ -296,7 +248,7 @@ impl AgentPanel {
             .enumerate()
             .map(|(i, t)| ThreadTab {
                 agent: t.agent.name.clone(),
-                title: t.title.clone(),
+                title: t.transcript.title.clone(),
                 working: matches!(t.status, Status::Working | Status::Starting),
                 active: self.active == Some(i),
             })
@@ -370,9 +322,9 @@ impl AgentPanel {
     #[cfg(test)]
     pub fn show_entries(&mut self, entries: Vec<Entry>, cx: &mut Context<Self>) {
         let agent = AgentSpec { name: "Test".into(), command: "x".into(), args: vec![], env: vec![] };
-        let mut thread = placeholder(&Thread { id: self.next_id, agent, cwd: self.cwd.clone(), title: String::new(), entries: Vec::new(), status: Status::Idle, commands: None, modes: None, plan_files: Vec::new(), follow_up: None, slash_commands: Vec::new(), session_id: None, load_session: false, replaying: false, _events: None });
+        let mut thread = Thread::new(self.next_id, agent, self.cwd.clone());
         self.next_id += 1;
-        thread.entries = entries;
+        thread.transcript.entries = entries;
         thread.status = Status::Idle;
         self.threads.push(thread);
         self.active = Some(self.threads.len() - 1);
@@ -387,6 +339,16 @@ impl AgentPanel {
         self.threads.get_mut(self.active?)
     }
 
+    /// Opens or folds a thought or tool call (entry `i` of the shown thread).
+    fn toggle_open(&mut self, i: usize, cx: &mut Context<Self>) {
+        if let Some(thread) = self.thread_mut()
+            && !thread.open.remove(&i)
+        {
+            thread.open.insert(i);
+        }
+        cx.notify();
+    }
+
     // MARK: Threads
 
     /// Starts a thread with `agent`.
@@ -395,23 +357,8 @@ impl AgentPanel {
         self.next_id += 1;
         self.last_agent = Some(agent.name.clone());
         self.menu = None;
-        let mut thread = Thread {
-            id,
-            title: format!("New thread with {}", agent.name),
-            agent: agent.clone(),
-            cwd: self.cwd.clone(),
-            entries: Vec::new(),
-            status: Status::Starting,
-            commands: None,
-            modes: None,
-            plan_files: Vec::new(),
-            follow_up: None,
-            slash_commands: Vec::new(),
-            session_id: None,
-            load_session: false,
-            replaying: false,
-            _events: None,
-        };
+        let mut thread = Thread::new(id, agent.clone(), self.cwd.clone());
+        thread.transcript.title = format!("New thread with {}", agent.name);
         self.connect(&mut thread, None, window, cx);
         self.threads.push(thread);
         self.active = Some(self.threads.len() - 1);
@@ -450,10 +397,10 @@ impl AgentPanel {
 
     /// Continue: an ended thread's agent starts again, in the same session when it can load it.
     fn continue_thread(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(mut thread) = self.threads.get_mut(index).map(|t| std::mem::replace(t, placeholder(t))) else { return };
+        let Some(mut thread) = self.threads.get_mut(index).map(|t| std::mem::replace(t, Thread::new(t.id, t.agent.clone(), t.cwd.clone()))) else { return };
         let resume = thread.session_id.clone().filter(|_| thread.load_session);
         if resume.is_none() {
-            thread.entries.push(Entry::Notice(format!("{} can't continue its earlier session: this is a new one.", thread.agent.name)));
+            thread.transcript.entries.push(Entry::Notice(format!("{} can't continue its earlier session: this is a new one.", thread.agent.name)));
         }
         self.connect(&mut thread, resume, window, cx);
         self.threads[index] = thread;
@@ -474,24 +421,22 @@ impl AgentPanel {
                     thread.status = Status::Idle;
                 }
                 thread.replaying = false;
-                thread.modes = modes;
+                thread.transcript.modes = modes;
                 thread.load_session = load_session;
                 thread.session_id = Some(session_id);
                 if let Some(name) = agent {
-                    thread.title = format!("New thread with {name}");
+                    thread.transcript.title = format!("New thread with {name}");
                 }
             }
             // What an agent replays while loading an earlier session, the thread already shows.
-            AgentEvent::Update(update) if self.threads[index].replaying && is_transcript(&update) => {}
-            AgentEvent::Update(update) => apply_update(&mut self.threads[index], update),
+            AgentEvent::Update(update) if self.threads[index].replaying && is_replayed(&update) => {}
+            AgentEvent::Update(update) => self.threads[index].transcript.apply(update),
             AgentEvent::Permission { request, responder } => {
                 let thread = &mut self.threads[index];
-                let fields = &request.tool_call.fields;
-                let title = fields.title.clone().or_else(|| thread_tool_title(thread, &request.tool_call.tool_call_id.0)).unwrap_or_else(|| "Permission".into());
-                let content_text = fields.content.as_deref().map(content_text).unwrap_or_default();
-                let raw = fields.raw_input.clone().or_else(|| thread_tool_raw(thread, &request.tool_call.tool_call_id.0));
-                let plan = plan_request(fields.kind.as_ref(), raw.as_ref(), &content_text, &thread.plan_files);
-                thread.entries.push(Entry::Permission(Permission { title, options: request.options, responder: Some(responder), chosen: None, plan }));
+                let id = thread.next_request;
+                thread.next_request += 1;
+                thread.transcript.ask(id, &request);
+                thread.responders.insert(id, responder);
             }
             AgentEvent::ReadFile { request, responder } => {
                 let text = self.read_for_agent(&request.path, cx);
@@ -510,7 +455,7 @@ impl AgentPanel {
             AgentEvent::TurnEnded(result) => {
                 let thread = &mut self.threads[index];
                 if let Err(e) = result {
-                    thread.entries.push(Entry::Notice(e));
+                    thread.transcript.entries.push(Entry::Notice(e));
                 }
                 thread.status = Status::Idle;
                 if let Some(follow_up) = thread.follow_up.take() {
@@ -521,11 +466,8 @@ impl AgentPanel {
                 let thread = &mut self.threads[index];
                 thread.status = Status::Ended(why);
                 thread.commands = None;
-                for entry in &mut thread.entries {
-                    if let Entry::Permission(permission) = entry {
-                        permission.responder = None;
-                    }
-                }
+                thread.responders.clear();
+                thread.transcript.end();
             }
         }
         self.scroll.scroll_to_bottom();
@@ -536,10 +478,7 @@ impl AgentPanel {
         let files = self.mentioned_files(&text);
         let thread = &mut self.threads[index];
         let Some(commands) = &thread.commands else { return };
-        if thread.entries.iter().all(|e| !matches!(e, Entry::User(_))) {
-            thread.title = text.lines().next().unwrap_or_default().chars().take(60).collect();
-        }
-        thread.entries.push(Entry::User(text.clone()));
+        thread.transcript.prompt(&text);
         thread.status = Status::Working;
         let _ = commands.unbounded_send(AgentCommand::Prompt { text, files });
         self.scroll.scroll_to_bottom();
@@ -594,7 +533,7 @@ impl AgentPanel {
             CompletionKind::Command => {
                 let query = query.to_ascii_lowercase();
                 self.thread()
-                    .map(|t| t.slash_commands.as_slice())
+                    .map(|t| t.transcript.commands.as_slice())
                     .unwrap_or_default()
                     .iter()
                     .filter(|(name, _)| name.to_ascii_lowercase().contains(&query))
@@ -725,7 +664,7 @@ impl AgentPanel {
             if let Some(commands) = &thread.commands {
                 let _ = commands.unbounded_send(AgentCommand::SetMode(mode.clone()));
             }
-            if let Some(modes) = &mut thread.modes {
+            if let Some(modes) = &mut thread.transcript.modes {
                 modes.current_mode_id = mode.into();
             }
         }
@@ -737,23 +676,23 @@ impl AgentPanel {
     /// The thread's open plan request: its entry index.
     fn pending_plan(&self) -> Option<usize> {
         let thread = self.thread()?;
-        thread.entries.iter().rposition(|e| matches!(e, Entry::Permission(p) if p.plan.is_some() && p.responder.is_some()))
+        thread.transcript.entries.iter().rposition(|e| matches!(e, Entry::Permission(p) if p.plan.is_some() && p.pending))
     }
 
     fn answer(&mut self, entry: usize, option: usize, cx: &mut Context<Self>) {
         let Some(thread) = self.thread_mut() else { return };
-        let Some(Entry::Permission(permission)) = thread.entries.get_mut(entry) else { return };
-        let Some(responder) = permission.responder.take() else { return };
-        let Some(chosen) = permission.options.get(option) else { return };
-        permission.chosen = Some(chosen.name.clone());
-        let outcome = RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(chosen.option_id.clone()));
+        let Some(Entry::Permission(permission)) = thread.transcript.entries.get(entry) else { return };
+        let request = permission.request;
+        let Some(option_id) = thread.transcript.answer(request, option) else { return };
+        let Some(responder) = thread.responders.remove(&request) else { return };
+        let outcome = RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(option_id));
         let _ = responder.respond(RequestPermissionResponse::new(outcome));
         thread.status = Status::Working;
         cx.notify();
     }
 
     fn option_of(&self, entry: usize, kinds: &[PermissionOptionKind]) -> Option<usize> {
-        let Entry::Permission(permission) = self.thread()?.entries.get(entry)? else { return None };
+        let Entry::Permission(permission) = self.thread()?.transcript.entries.get(entry)? else { return None };
         kinds.iter().find_map(|kind| permission.options.iter().position(|o| &o.kind == kind))
     }
 
@@ -761,7 +700,7 @@ impl AgentPanel {
     fn edit_plan(&mut self, _: &EditAgentPlan, window: &mut Window, cx: &mut Context<Self>) {
         let Some(entry) = self.pending_plan() else { return };
         let thread_id = self.thread().map(|t| t.id).unwrap_or_default();
-        let plan = match self.thread().and_then(|t| t.entries.get(entry)) {
+        let plan = match self.thread().and_then(|t| t.transcript.entries.get(entry)) {
             Some(Entry::Permission(Permission { plan: Some(plan), .. })) => plan.clone(),
             _ => return,
         };
@@ -770,7 +709,7 @@ impl AgentPanel {
             (None, None) => {
                 let file = PathBuf::from(format!("/tmp/scry-plan-{}-{thread_id}.md", std::process::id()));
                 let written = self.backend.write_atomic(&file, &plan.text);
-                let Some(Entry::Permission(Permission { plan: Some(stored), .. })) = self.thread_mut().and_then(|t| t.entries.get_mut(entry)) else { return };
+                let Some(Entry::Permission(Permission { plan: Some(stored), .. })) = self.thread_mut().and_then(|t| t.transcript.entries.get_mut(entry)) else { return };
                 if let Err(e) = written {
                     stored.text.push_str(&format!("\n\n(Couldn't write the plan for editing: {e})"));
                     return cx.notify();
@@ -791,7 +730,7 @@ impl AgentPanel {
     }
 
     fn approve(&mut self, entry: usize, option: usize, cx: &mut Context<Self>) {
-        let plan = match self.thread().and_then(|t| t.entries.get(entry)) {
+        let plan = match self.thread().and_then(|t| t.transcript.entries.get(entry)) {
             Some(Entry::Permission(Permission { plan: Some(plan), .. })) => Some(plan.clone()),
             _ => None,
         };
@@ -831,233 +770,6 @@ impl AgentPanel {
     }
 }
 
-// MARK: Applying the agent's updates
-
-/// Folds a session update into the thread: chunks extend the last reply or thought, tool calls
-/// are added and updated in place, the plan replaces the last one.
-pub fn apply_update(thread: &mut Thread, update: SessionUpdate) {
-    match update {
-        SessionUpdate::AgentMessageChunk(chunk) => {
-            let text = block_text(&chunk.content);
-            match thread.entries.last_mut() {
-                Some(Entry::Agent(existing)) => existing.push_str(&text),
-                _ => thread.entries.push(Entry::Agent(text)),
-            }
-        }
-        SessionUpdate::AgentThoughtChunk(chunk) => {
-            let text = block_text(&chunk.content);
-            match thread.entries.last_mut() {
-                Some(Entry::Thought { text: existing, .. }) => existing.push_str(&text),
-                _ => thread.entries.push(Entry::Thought { text, open: false }),
-            }
-        }
-        SessionUpdate::UserMessageChunk(chunk) => {
-            let text = block_text(&chunk.content);
-            match thread.entries.last_mut() {
-                Some(Entry::User(existing)) => existing.push_str(&text),
-                _ => thread.entries.push(Entry::User(text)),
-            }
-        }
-        SessionUpdate::ToolCall(call) => {
-            let mut tool = Tool {
-                id: call.tool_call_id.0.to_string(),
-                title: call.title,
-                kind: call.kind,
-                status: call.status,
-                text: String::new(),
-                diffs: Vec::new(),
-                raw_input: call.raw_input,
-                open: false,
-            };
-            set_content(&mut tool, &call.content);
-            note_plan_file(thread, &tool);
-            thread.entries.push(Entry::Tool(tool));
-        }
-        SessionUpdate::ToolCallUpdate(update) => {
-            let id = update.tool_call_id.0.to_string();
-            let fields = update.fields;
-            let Some(tool) = thread.entries.iter_mut().rev().find_map(|e| match e {
-                Entry::Tool(tool) if tool.id == id => Some(tool),
-                _ => None,
-            }) else {
-                return;
-            };
-            if let Some(title) = fields.title {
-                tool.title = title;
-            }
-            if let Some(kind) = fields.kind {
-                tool.kind = kind;
-            }
-            if let Some(status) = fields.status {
-                tool.status = status;
-            }
-            if let Some(raw) = fields.raw_input {
-                tool.raw_input = Some(raw);
-            }
-            if let Some(content) = fields.content {
-                set_content(tool, &content);
-            }
-            let snapshot = Tool { id: tool.id.clone(), title: String::new(), kind: tool.kind.clone(), status: tool.status.clone(), text: String::new(), diffs: Vec::new(), raw_input: tool.raw_input.clone(), open: false };
-            note_plan_file(thread, &snapshot);
-        }
-        SessionUpdate::Plan(plan) => {
-            let entries = plan.entries.into_iter().map(|e| (e.content, e.status)).collect();
-            match thread.entries.last_mut() {
-                Some(Entry::Plan(existing)) => *existing = entries,
-                _ => thread.entries.push(Entry::Plan(entries)),
-            }
-        }
-        SessionUpdate::AvailableCommandsUpdate(update) => {
-            thread.slash_commands = update.available_commands.into_iter().map(|c| (c.name, c.description)).collect();
-        }
-        SessionUpdate::CurrentModeUpdate(update) => {
-            if let Some(modes) = &mut thread.modes {
-                modes.current_mode_id = update.current_mode_id;
-            }
-        }
-        SessionUpdate::SessionInfoUpdate(info) => {
-            if let Some(Some(title)) = serde_json::to_value(&info).ok().map(|v| v.get("title").and_then(|t| t.as_str()).map(str::to_string)) {
-                thread.title = title;
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Whether an update is part of the conversation (what a loaded session replays), rather than
-/// the agent's commands or mode.
-fn is_transcript(update: &SessionUpdate) -> bool {
-    matches!(
-        update,
-        SessionUpdate::UserMessageChunk(_) | SessionUpdate::AgentMessageChunk(_) | SessionUpdate::AgentThoughtChunk(_) | SessionUpdate::ToolCall(_) | SessionUpdate::ToolCallUpdate(_) | SessionUpdate::Plan(_)
-    )
-}
-
-/// A kept thread keeps its last this-many entries, each cut to this many characters.
-const SAVED_ENTRIES: usize = 300;
-const SAVED_CHARS: usize = 20_000;
-
-/// A transcript as kept: what was said and the tool calls; plans and answered questions are left
-/// out (they were for then).
-pub fn saved_entries(entries: &[Entry]) -> Vec<SavedEntry> {
-    let cut = |text: &str| text.chars().take(SAVED_CHARS).collect::<String>();
-    let name = |value: serde_json::Result<serde_json::Value>| value.ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
-    let saved: Vec<SavedEntry> = entries
-        .iter()
-        .filter_map(|entry| {
-            Some(match entry {
-                Entry::User(text) => SavedEntry::User { text: cut(text) },
-                Entry::Agent(text) => SavedEntry::Agent { text: cut(text) },
-                Entry::Thought { text, .. } => SavedEntry::Thought { text: cut(text) },
-                Entry::Tool(tool) => SavedEntry::Tool {
-                    title: tool.title.clone(),
-                    kind: name(serde_json::to_value(tool.kind)),
-                    status: name(serde_json::to_value(tool.status)),
-                    text: cut(&tool.text),
-                    raw_input: tool.raw_input.as_ref().map(|raw| raw.to_string()),
-                },
-                Entry::Notice(text) => SavedEntry::Notice { text: cut(text) },
-                Entry::Plan(_) | Entry::Permission(_) => return None,
-            })
-        })
-        .collect();
-    let skip = saved.len().saturating_sub(SAVED_ENTRIES);
-    saved.into_iter().skip(skip).collect()
-}
-
-pub fn restored_entry(saved: &SavedEntry) -> Entry {
-    match saved {
-        SavedEntry::User { text } => Entry::User(text.clone()),
-        SavedEntry::Agent { text } => Entry::Agent(text.clone()),
-        SavedEntry::Thought { text } => Entry::Thought { text: text.clone(), open: false },
-        SavedEntry::Tool { title, kind, status, text, raw_input } => Entry::Tool(Tool {
-            id: String::new(),
-            title: title.clone(),
-            kind: serde_json::from_value(serde_json::Value::String(kind.clone())).unwrap_or(ToolKind::Other),
-            status: serde_json::from_value(serde_json::Value::String(status.clone())).unwrap_or(ToolCallStatus::Completed),
-            text: text.clone(),
-            diffs: Vec::new(),
-            raw_input: raw_input.as_deref().and_then(|raw| serde_json::from_str(raw).ok()),
-            open: false,
-        }),
-        SavedEntry::Notice { text } => Entry::Notice(text.clone()),
-    }
-}
-
-fn set_content(tool: &mut Tool, content: &[ToolCallContent]) {
-    tool.text = content_text(content);
-    tool.diffs = content
-        .iter()
-        .filter_map(|c| match c {
-            ToolCallContent::Diff(diff) => Some((diff.path.clone(), diff.old_text.clone(), diff.new_text.clone())),
-            _ => None,
-        })
-        .collect();
-}
-
-fn content_text(content: &[ToolCallContent]) -> String {
-    content
-        .iter()
-        .filter_map(|c| match c {
-            ToolCallContent::Content(content) => Some(block_text(&content.content)),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn block_text(block: &ContentBlock) -> String {
-    match block {
-        ContentBlock::Text(text) => text.text.clone(),
-        ContentBlock::ResourceLink(link) => format!("[{}]({})", link.name, link.uri),
-        ContentBlock::Image(_) => "[image]".into(),
-        _ => String::new(),
-    }
-}
-
-/// Remembers a markdown file the agent writes under a `plans` folder (Claude Code's plan file).
-fn note_plan_file(thread: &mut Thread, tool: &Tool) {
-    if !matches!(tool.kind, ToolKind::Edit) {
-        return;
-    }
-    let Some(path) = tool.raw_input.as_ref().and_then(|raw| ["file_path", "filePath", "path"].iter().find_map(|k| raw.get(k)?.as_str())) else { return };
-    if is_plan_path(path) {
-        let path = PathBuf::from(path);
-        thread.plan_files.retain(|p| p != &path);
-        thread.plan_files.push(path);
-    }
-}
-
-fn is_plan_path(path: &str) -> bool {
-    path.ends_with(".md") && path.contains("/plans/")
-}
-
-fn thread_tool_title(thread: &Thread, id: &str) -> Option<String> {
-    thread.entries.iter().rev().find_map(|e| match e {
-        Entry::Tool(tool) if tool.id == id => Some(tool.title.clone()),
-        _ => None,
-    })
-}
-
-fn thread_tool_raw(thread: &Thread, id: &str) -> Option<serde_json::Value> {
-    thread.entries.iter().rev().find_map(|e| match e {
-        Entry::Tool(tool) if tool.id == id => tool.raw_input.clone(),
-        _ => None,
-    })
-}
-
-/// Whether a permission request asks to leave planning, and its plan (14.3): a `plan` in the
-/// tool's input (Claude's `ExitPlanMode`), or a mode switch carrying text. The agent's own plan
-/// file is the one named in the input, else the last one it wrote.
-pub fn plan_request(kind: Option<&ToolKind>, raw: Option<&serde_json::Value>, content_text: &str, plan_files: &[PathBuf]) -> Option<PlanRequest> {
-    let named = raw.and_then(|raw| ["planFilePath", "plan_file_path", "planFile"].iter().find_map(|k| raw.get(k)?.as_str())).map(PathBuf::from);
-    let text = raw.and_then(|raw| raw.get("plan")?.as_str().map(str::to_string)).or_else(|| {
-        (matches!(kind, Some(ToolKind::SwitchMode)) && !content_text.trim().is_empty()).then(|| content_text.to_string())
-    })?;
-    let agent_file = named.or_else(|| plan_files.last().cloned());
-    Some(PlanRequest { text, agent_file, scry_file: None })
-}
-
 /// What's being completed at `cursor`: a word starting with `@` (a file), or `/` starting the
 /// prompt (a command); where it starts, and the query after the sign.
 pub fn completion_at(text: &str, cursor: usize) -> Option<(CompletionKind, usize, &str)> {
@@ -1088,19 +800,6 @@ pub fn take(text: &str, start: usize, cursor: usize, insert: &str) -> (String, u
     let at = out.len();
     out.push_str(&text[cursor..]);
     (out, at)
-}
-
-/// `limit` lines from 1-based `line` (ACP's `fs/read_text_file`).
-pub fn slice_lines(text: &str, line: Option<u32>, limit: Option<u32>) -> String {
-    if line.is_none() && limit.is_none() {
-        return text.to_string();
-    }
-    let skip = line.map_or(0, |l| l.saturating_sub(1) as usize);
-    let lines = text.split_inclusive('\n').skip(skip);
-    match limit {
-        Some(limit) => lines.take(limit as usize).collect(),
-        None => lines.collect(),
-    }
 }
 
 // MARK: Drawing
@@ -1262,7 +961,7 @@ impl AgentPanel {
             .track_scroll(&self.scroll)
             .gap_2()
             .p_3();
-        for (i, entry) in thread.entries.iter().enumerate() {
+        for (i, entry) in thread.transcript.entries.iter().enumerate() {
             body = body.child(match entry {
                 Entry::User(text) => {
                     let group = SharedString::from(format!("user-{}-{i}", thread.id));
@@ -1286,8 +985,8 @@ impl AgentPanel {
                         .into_any_element()
                 }
                 Entry::Agent(text) => self.render_reply(thread.id, i, text, &style, theme, cx),
-                Entry::Thought { text, open } => self.render_thought(thread.id, i, text, *open, &style, theme, cx),
-                Entry::Tool(tool) => self.render_tool(thread.id, i, tool, &thread.cwd, &code_font, theme, cx),
+                Entry::Thought(text) => self.render_thought(thread.id, i, text, thread.open.contains(&i), &style, theme, cx),
+                Entry::Tool(tool) => self.render_tool(thread.id, i, tool, thread.open.contains(&i), &thread.cwd, &code_font, theme, cx),
                 Entry::Plan(entries) => render_plan(entries, theme),
                 Entry::Permission(permission) => self.render_permission(thread.id, i, permission, &style, theme, cx),
                 Entry::Notice(text) => div().text_size(px(12.)).text_color(theme.git_deleted).child(text.clone()).into_any_element(),
@@ -1486,12 +1185,7 @@ impl AgentPanel {
                     .cursor_pointer()
                     .child(icon(if open { icons::CHEVRON_DOWN } else { icons::CHEVRON_RIGHT }, 12.).text_color(theme.description))
                     .child(div().italic().child("✻ Thinking"))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(Entry::Thought { open, .. }) = this.thread_mut().and_then(|t| t.entries.get_mut(i)) {
-                            *open = !*open;
-                        }
-                        cx.notify();
-                    })),
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_open(i, cx))),
             )
             .when(open, |d| {
                 d.child(
@@ -1510,7 +1204,7 @@ impl AgentPanel {
     /// A tool call the way Claude Code prints one: `● Bash(git status)`, and under it `⎿` and the
     /// output, folded to a few lines until clicked. Edits show their diff the same way.
     #[allow(clippy::too_many_arguments)]
-    fn render_tool(&self, thread: u64, i: usize, tool: &Tool, cwd: &Path, code_font: &SharedString, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn render_tool(&self, thread: u64, i: usize, tool: &Tool, open: bool, cwd: &Path, code_font: &SharedString, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let dot: Hsla = match tool.status {
             ToolCallStatus::Completed => theme.git_added.into(),
             ToolCallStatus::Failed => theme.git_deleted.into(),
@@ -1518,14 +1212,8 @@ impl AgentPanel {
         };
         let running = matches!(tool.status, ToolCallStatus::InProgress | ToolCallStatus::Pending);
         let (name, arg) = tool_summary(tool, cwd);
-        let open = tool.open;
         let group = SharedString::from(format!("tool-{thread}-{i}"));
-        let toggle = move |this: &mut Self, cx: &mut Context<Self>| {
-            if let Some(Entry::Tool(tool)) = this.thread_mut().and_then(|t| t.entries.get_mut(i)) {
-                tool.open = !tool.open;
-            }
-            cx.notify();
-        };
+        let toggle = move |this: &mut Self, cx: &mut Context<Self>| this.toggle_open(i, cx);
 
         let output_lines = tool.text.lines().count();
         let diff_lines: usize = tool.diffs.iter().map(|(_, old, new)| diff_lines(old.as_deref(), new).len()).sum();
@@ -1615,7 +1303,7 @@ impl AgentPanel {
     }
 
     fn render_permission(&self, thread: u64, i: usize, permission: &Permission, style: &TextViewStyle, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let waiting = permission.responder.is_some();
+        let waiting = permission.pending;
         let mut card = div().flex().flex_col().gap_2().p_2().rounded(px(10.)).border_1().border_color(if waiting { theme.focus_border } else { theme.card_border });
         match &permission.plan {
             Some(plan) => {
@@ -1656,7 +1344,7 @@ impl AgentPanel {
 
     fn render_prompt(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let working = self.thread().is_some_and(|t| t.status == Status::Working);
-        let modes = self.thread().and_then(|t| t.modes.clone());
+        let modes = self.thread().and_then(|t| t.transcript.modes.clone());
         div()
             .relative()
             .when_some(self.completion.as_ref(), |d, completion| d.child(self.render_completion(completion, theme, cx)))
@@ -1994,24 +1682,24 @@ fn pill_button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, k
         .when_some(key, |d, key| d.child(div().text_size(px(10.)).opacity(0.7).child(key)))
 }
 
-/// An empty stand-in while a thread is taken out to restart it.
-fn placeholder(thread: &Thread) -> Thread {
-    Thread {
-        id: thread.id,
-        agent: thread.agent.clone(),
-        cwd: thread.cwd.clone(),
-        title: String::new(),
-        entries: Vec::new(),
-        status: Status::Starting,
-        commands: None,
-        modes: None,
-        plan_files: Vec::new(),
-        follow_up: None,
-        slash_commands: Vec::new(),
-        session_id: None,
-        load_session: false,
-        replaying: false,
-        _events: None,
+impl Thread {
+    fn new(id: u64, agent: AgentSpec, cwd: PathBuf) -> Self {
+        Self {
+            id,
+            agent,
+            cwd,
+            transcript: Transcript::default(),
+            status: Status::Starting,
+            commands: None,
+            responders: HashMap::new(),
+            next_request: 1,
+            open: HashSet::new(),
+            follow_up: None,
+            session_id: None,
+            load_session: false,
+            replaying: false,
+            _events: None,
+        }
     }
 }
 
@@ -2040,77 +1728,6 @@ fn no_agents(theme: &Theme) -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_client_protocol::v1::schema::{ContentChunk, Plan, PlanEntry, PlanEntryPriority, TextContent, ToolCall, ToolCallUpdate, ToolCallUpdateFields};
-
-    fn thread() -> Thread {
-        Thread {
-            id: 1,
-            agent: AgentSpec { name: "Claude".into(), command: "x".into(), args: vec![], env: vec![] },
-            cwd: PathBuf::from("/p"),
-            title: String::new(),
-            entries: Vec::new(),
-            status: Status::Idle,
-            commands: None,
-            modes: None,
-            plan_files: Vec::new(),
-            follow_up: None,
-            slash_commands: Vec::new(),
-            session_id: None,
-            load_session: false,
-            replaying: false,
-            _events: None,
-        }
-    }
-
-    fn chunk(text: &str) -> ContentChunk {
-        ContentChunk::new(ContentBlock::Text(TextContent::new(text)))
-    }
-
-    #[test]
-    fn replies_stream_into_one_entry_and_tools_update_in_place() {
-        let mut t = thread();
-        apply_update(&mut t, SessionUpdate::AgentThoughtChunk(chunk("hmm ")));
-        apply_update(&mut t, SessionUpdate::AgentThoughtChunk(chunk("ok")));
-        apply_update(&mut t, SessionUpdate::AgentMessageChunk(chunk("# Hi\n")));
-        apply_update(&mut t, SessionUpdate::AgentMessageChunk(chunk("there")));
-        assert!(matches!(&t.entries[0], Entry::Thought { text, .. } if text == "hmm ok"));
-        assert!(matches!(&t.entries[1], Entry::Agent(text) if text == "# Hi\nthere"));
-
-        apply_update(&mut t, SessionUpdate::ToolCall(ToolCall::new("t1", "Read file").kind(ToolKind::Read)));
-        apply_update(&mut t, SessionUpdate::ToolCallUpdate(ToolCallUpdate::new("t1", ToolCallUpdateFields::new().status(ToolCallStatus::Completed))));
-        assert!(matches!(&t.entries[2], Entry::Tool(tool) if tool.status == ToolCallStatus::Completed && tool.title == "Read file"));
-
-        // A new reply after a tool call starts a new entry; plans replace the latest one.
-        apply_update(&mut t, SessionUpdate::AgentMessageChunk(chunk("done")));
-        assert_eq!(t.entries.len(), 4);
-        let plan = |status| Plan::new(vec![PlanEntry::new("step", PlanEntryPriority::Medium, status)]);
-        apply_update(&mut t, SessionUpdate::Plan(plan(PlanEntryStatus::Pending)));
-        apply_update(&mut t, SessionUpdate::Plan(plan(PlanEntryStatus::Completed)));
-        assert_eq!(t.entries.len(), 5);
-        assert!(matches!(&t.entries[4], Entry::Plan(entries) if entries[0].1 == PlanEntryStatus::Completed));
-    }
-
-    #[test]
-    fn plans_are_found_with_the_agents_own_file() {
-        let mut t = thread();
-        // Claude Code writes its plan file, then asks to leave planning with the plan.
-        let write = ToolCall::new("w", "Write").kind(ToolKind::Edit).raw_input(serde_json::json!({"file_path": "/Users/me/.claude/plans/plan.md", "content": "x"}));
-        apply_update(&mut t, SessionUpdate::ToolCall(write));
-        assert_eq!(t.plan_files, [PathBuf::from("/Users/me/.claude/plans/plan.md")]);
-
-        let raw = serde_json::json!({"plan": "# Plan\n1. do it"});
-        let plan = plan_request(Some(&ToolKind::SwitchMode), Some(&raw), "", &t.plan_files).unwrap();
-        assert_eq!(plan.text, "# Plan\n1. do it");
-        assert_eq!(plan.agent_file, Some(PathBuf::from("/Users/me/.claude/plans/plan.md")));
-
-        // A file named in the request wins; an agent with no file gets Scry's.
-        let raw = serde_json::json!({"plan": "p", "planFilePath": "/tmp/p.md"});
-        assert_eq!(plan_request(None, Some(&raw), "", &t.plan_files).unwrap().agent_file, Some(PathBuf::from("/tmp/p.md")));
-        assert_eq!(plan_request(Some(&ToolKind::SwitchMode), None, "the plan", &[]).unwrap(), PlanRequest { text: "the plan".into(), agent_file: None, scry_file: None });
-
-        // Not a plan: an ordinary permission.
-        assert!(plan_request(Some(&ToolKind::Execute), Some(&serde_json::json!({"command": "ls"})), "", &[]).is_none());
-    }
 
     #[test]
     fn mentions_and_commands_complete_where_typed() {
@@ -2124,14 +1741,6 @@ mod tests {
         assert_eq!(take("look at @src/ma please", 8, 15, "@src/main.rs "), ("look at @src/main.rs  please".to_string(), 21));
         assert_eq!(take("/rev", 0, 4, "/review "), ("/review ".to_string(), 8));
         assert_eq!(mentions("fix @src/a.rs, and @b.md. ok @"), ["src/a.rs", "b.md"]);
-    }
-
-    #[test]
-    fn file_reads_take_line_and_limit() {
-        let text = "a\nb\nc\nd\n";
-        assert_eq!(slice_lines(text, None, None), text);
-        assert_eq!(slice_lines(text, Some(2), Some(2)), "b\nc\n");
-        assert_eq!(slice_lines(text, Some(3), None), "c\nd\n");
     }
 
     #[test]
@@ -2162,7 +1771,6 @@ mod tests {
             text: String::new(),
             diffs: Vec::new(),
             raw_input: Some(raw),
-            open: false,
         };
         let cwd = Path::new("/p");
         let summary = |t: Tool| tool_summary(&t, cwd);
@@ -2173,29 +1781,5 @@ mod tests {
         assert_eq!(summary(tool(ToolKind::Search, "Find `*.rs`", serde_json::json!({"pattern": "*.rs"}))), ("Glob".into(), "*.rs".into()));
         assert_eq!(summary(tool(ToolKind::Search, "grep foo", serde_json::json!({"pattern": "foo"}))), ("Grep".into(), "foo".into()));
         assert_eq!(summary(tool(ToolKind::Other, "TodoWrite", serde_json::json!({}))), ("TodoWrite".into(), String::new()));
-    }
-
-    #[test]
-    fn a_kept_transcript_reads_back_as_it_was() {
-        let tool = Tool {
-            id: "t".into(),
-            title: "Run".into(),
-            kind: ToolKind::Execute,
-            status: ToolCallStatus::Failed,
-            text: "out".into(),
-            diffs: Vec::new(),
-            raw_input: Some(serde_json::json!({"command": "ls"})),
-            open: true,
-        };
-        let entries = vec![Entry::User("u".into()), Entry::Agent("a".into()), Entry::Thought { text: "t".into(), open: true }, Entry::Tool(tool), Entry::Plan(Vec::new()), Entry::Notice("n".into())];
-        let saved = saved_entries(&entries);
-        assert_eq!(saved.len(), 5, "plans are left out");
-        let back: Vec<Entry> = saved.iter().map(restored_entry).collect();
-        assert!(matches!(&back[3], Entry::Tool(t) if t.kind == ToolKind::Execute && t.status == ToolCallStatus::Failed && t.text == "out" && t.raw_input == Some(serde_json::json!({"command": "ls"}))));
-        assert!(matches!(&back[4], Entry::Notice(n) if n == "n"));
-        // Only the last ones are kept.
-        let many: Vec<Entry> = (0..SAVED_ENTRIES + 5).map(|i| Entry::User(i.to_string())).collect();
-        let kept = saved_entries(&many);
-        assert_eq!((kept.len(), &kept[0]), (SAVED_ENTRIES, &SavedEntry::User { text: "5".into() }));
     }
 }

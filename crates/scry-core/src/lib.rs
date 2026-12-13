@@ -21,6 +21,7 @@ pub mod repository;
 pub mod servers;
 pub mod session;
 pub mod status;
+pub mod transcript;
 pub mod vim;
 pub mod watcher;
 

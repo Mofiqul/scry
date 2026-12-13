@@ -171,7 +171,8 @@ Rust (stable), Cargo workspace:
   `scry-core` in-process (tests, and when the daemon can't start) ([`client-server.md`](client-server.md) 3)
 - `crates/scry-proto`: client–server messages and framing
 - `crates/scry-server`: the server, no GPUI: a library the app runs as its local daemon, and the
-  `scry-server` binary for remote hosts. It keeps a libghostty-vt mirror of each terminal
+  `scry-server` binary for remote hosts. It keeps a libghostty-vt mirror of each terminal and,
+  once Phase 6 lands, runs the ACP agents and their threads (client-server.md 4.9)
 
 ### 2.2 UI toolkit
 
@@ -1239,7 +1240,8 @@ or hides it (5.2); ⌘L opens it with the prompt box focused.
 
 ### 14.1 Agents
 
-- Protocol: the `agent-client-protocol` crate (Apache-2.0), JSON-RPC over the agent's stdio
+- Protocol: the `agent-client-protocol` crate (Apache-2.0), JSON-RPC over the agent's stdio, run
+  by the server (client-server.md 4.9)
 - Built in, found on the project's server (on `PATH`, else through `npx` when Node is there):
 
   | Agent | Installed | Else |
@@ -1252,16 +1254,22 @@ or hides it (5.2); ⌘L opens it with the prompt box focused.
 
 - More from `config.toml`: `[[agents]] name, command, args, env` (3.5); one named like a built-in
   replaces it
-- Agents run on the project's server, tunnelled to the client like language servers
-  ([`client-server.md`](client-server.md) 4.8), in the project's folder; with no server they run
-  locally. Like language servers they end when the client detaches; a thread whose agent ended
-  keeps its transcript and offers **Continue**, which starts the agent again in the same session
-  (ACP `session/load`) when the agent can load sessions, else in a new one; what the agent
-  replays while loading isn't added again
-- Threads are kept across restarts, with the project's layout (spec 3.4): each one's agent (by
-  name), folder, title, session and transcript (its last 300 entries; plans and answered
-  questions left out). A kept thread shows its transcript; its agent starts on the next prompt,
-  in the same session when it can load it, and takes the prompt once ready
+- Agents run on the project's server, which holds the ACP connection and the threads
+  ([`client-server.md`](client-server.md) 4.9), as it holds terminals: closing the window
+  (detaching) leaves an agent working, a permission it asks for meanwhile waits for the next
+  client, and reopening the project shows each thread as it is, mid-turn included. With no
+  server they run in the app, as before. **Planned** (Phase 6); until then the agent's stdio is
+  tunnelled to the app (client-server.md 4.8) and agents end when the client detaches
+- One process per agent serves all its threads, each an ACP session in its thread's folder; when
+  it exits, all of them end
+- A thread whose agent ended keeps its transcript and offers **Continue**, which starts the agent
+  again in the same session (ACP `session/load`) when the agent can load sessions, else in a new
+  one; what the agent replays while loading isn't added again
+- Threads are kept across restarts by the server (client-server.md 4.9; with no server, with the
+  project's layout, 3.4): each one's agent (by name), folder, title, session and transcript (its
+  last 300 entries; plans and answered questions left out). A kept thread shows its transcript;
+  its agent starts on the next prompt, in the same session when it can load it, and takes the
+  prompt once ready
 - An agent that fails to start or exits shows why in its thread (the last lines it wrote to
   stderr)
 
@@ -1296,8 +1304,15 @@ or hides it (5.2); ⌘L opens it with the prompt box focused.
     `file://`), beside the text
   - `/` at the start: the agent's commands (ACP `available_commands_update`) with their
     descriptions; taking one writes `/name `. The prompt goes as typed, as agents expect
-- Scry serves `fs/read_text_file` and `fs/write_text_file` from its buffers, so agents see unsaved
-  edits and their writes land in an open buffer (else on disk). `terminal/*` isn't offered yet
+- Scry serves `fs/read_text_file` from its buffers (the unsaved text the server holds,
+  client-server.md 4.6), so agents see unsaved edits, and `fs/write_text_file` by writing the
+  file, which open tabs then reload
+- Scry offers ACP's `terminal/*`, so agents that use it run their commands in Scry terminals on
+  the project's server (client-server.md 4.9). **Planned** (Phase 6). The command's tool call
+  shows the terminal's last lines live (up to 10 rows, drawn as the terminal draws, 12.4) and
+  **Open in Pane**, which shows it in a pane right of the focused one (9.8): watch it, scroll,
+  type into it or stop it (⌃C); the agent still gets its output and exit status. Once the agent
+  is done with it, it stays as it ended until the thread closes
 - Keys in the panel: ⌘N new thread (last agent), ⌘E edit plan, ⌘↵ approve plan, Esc stop; ⌘L
   anywhere opens the panel at its prompt box (View ▸ Ask Agent)
 
@@ -1314,5 +1329,5 @@ edited plan.
 
 ### 14.4 Later
 
-Agents that outlive a detach (held by the server like terminals), `terminal/*` as terminal
-panes, images in the prompt.
+Images in the prompt; choosing the agent's model (`session/set_model`); usage and cost where an
+agent reports them; a notification when a detached agent asks for permission.

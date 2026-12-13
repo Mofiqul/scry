@@ -6418,6 +6418,7 @@ dependencies = [
 name = "scry-server"
 version = "0.1.0"
 dependencies = [
+ "agent-client-protocol",
  "futures",
  "ghostty-vt",
  "libc",

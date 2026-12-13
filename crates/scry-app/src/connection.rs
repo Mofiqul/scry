@@ -163,6 +163,9 @@ impl Connection {
                             routes.lsp.remove(&id);
                             routes.agent_stderr.insert(id, stderr);
                         }
+                        // Agent threads on the server (client-server.md 4.9): the panel doesn't
+                        // use them yet (Phase 6c).
+                        Event::ThreadChanged { .. } | Event::ThreadStatus { .. } | Event::ThreadOpened { .. } | Event::ThreadClosed { .. } | Event::FileWritten { .. } => {}
                     },
                     Ok(_) => {}
                     Err(e) => eprintln!("scry: bad message from the server: {e}"),

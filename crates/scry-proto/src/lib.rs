@@ -8,11 +8,13 @@ use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
 use scry_core::lsp::ServerSpec;
+use scry_core::session::AgentThreadState;
+use scry_core::transcript::{self, ThreadStatus, Transcript};
 use scry_core::{Change, CommitOptions, LspServerConfig, WatchEvent};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// Bumped whenever a message changes shape; client and server must agree (4.2).
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
 
 /// The build's version, sent in the handshake and shown when versions don't match.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -137,6 +139,32 @@ pub struct Welcome {
     pub layout: Option<String>,
     pub buffers: Vec<Buffer>,
     pub terminals: Vec<TerminalInfo>,
+    /// Agent threads (4.9).
+    #[serde(default)]
+    pub threads: Vec<ThreadInfo>,
+}
+
+/// An agent thread, as listed (4.9).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ThreadInfo {
+    pub id: u64,
+    /// The project it belongs to.
+    pub root: PathBuf,
+    /// Its agent, by name.
+    pub agent: String,
+    pub title: String,
+    pub status: ThreadStatus,
+}
+
+/// `thread_attach`'s answer: all of a thread; its events follow (4.9).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ThreadSnapshot {
+    pub info: ThreadInfo,
+    /// The folder its session works in.
+    pub cwd: PathBuf,
+    /// Whether the agent can load its session again (Continue, scry.md 14.1).
+    pub load_session: bool,
+    pub transcript: Transcript,
 }
 
 /// An unsaved buffer (4.6).
@@ -262,6 +290,14 @@ pub enum Event {
     LspExited { id: u64 },
     /// An agent's process ended, with the last lines it wrote to stderr (4.9).
     AgentExited { id: u64, stderr: String },
+    /// A change to an attached thread's transcript (4.9).
+    ThreadChanged { id: u64, change: Box<transcript::Change> },
+    ThreadStatus { id: u64, status: ThreadStatus, load_session: bool },
+    /// A thread was made (to every client).
+    ThreadOpened { thread: ThreadInfo },
+    ThreadClosed { id: u64 },
+    /// An agent wrote a file; its unsaved buffer is gone (to every client).
+    FileWritten { path: PathBuf },
 }
 
 /// A request and, in its doc, what its `Ok` JSON decodes to (`()` when not said).
@@ -374,6 +410,24 @@ pub enum Request {
     ResolveAgents { config: Vec<scry_core::AgentConfig> },
     /// → `u64`, the channel id of its Lsp frames; stopped with `LspStop`
     AgentStart { root: PathBuf, spec: scry_core::agents::AgentSpec },
+
+    // Agent threads on the server (4.9)
+    /// → `u64`: a thread with the agent of that name (among those `ResolveAgents` found), started
+    ThreadNew { root: PathBuf, cwd: PathBuf, agent: String },
+    /// → `ThreadSnapshot`; its events follow
+    ThreadAttach { id: u64 },
+    ThreadPrompt { id: u64, text: String, files: Vec<PathBuf>, after_turn: bool },
+    /// Continue: starts a saved or ended thread's agent again
+    ThreadStart { id: u64 },
+    ThreadCancel { id: u64 },
+    ThreadSetMode { id: u64, mode: String },
+    ThreadAnswer { id: u64, request: u64, option: usize },
+    /// Ends its agent; the thread is kept, saved
+    ThreadStop { id: u64 },
+    /// Ends its agent and forgets the thread
+    ThreadClose { id: u64 },
+    /// → `Vec<u64>`: threads kept by a client from before Phase 6
+    ThreadImport { root: PathBuf, threads: Vec<AgentThreadState> },
 }
 
 impl Request {
@@ -396,6 +450,15 @@ impl Request {
                 | Request::LspStart { .. }
                 | Request::LspStop { .. }
                 | Request::AgentStart { .. }
+                | Request::ThreadNew { .. }
+                | Request::ThreadAttach { .. }
+                | Request::ThreadPrompt { .. }
+                | Request::ThreadStart { .. }
+                | Request::ThreadCancel { .. }
+                | Request::ThreadSetMode { .. }
+                | Request::ThreadAnswer { .. }
+                | Request::ThreadStop { .. }
+                | Request::ThreadClose { .. }
         )
     }
 }
@@ -505,6 +568,16 @@ mod tests {
             Request::LspStop { id: 2 },
             Request::ResolveAgents { config: Vec::new() },
             Request::AgentStart { root: root.clone(), spec: scry_core::agents::AgentSpec { name: "a".into(), command: "b".into(), args: vec![], env: vec![("K".into(), "V".into())] } },
+            Request::ThreadNew { root: root.clone(), cwd: root.join("src"), agent: "Claude".into() },
+            Request::ThreadAttach { id: 5 },
+            Request::ThreadPrompt { id: 5, text: "fix @a".into(), files: vec![root.join("a")], after_turn: true },
+            Request::ThreadStart { id: 5 },
+            Request::ThreadCancel { id: 5 },
+            Request::ThreadSetMode { id: 5, mode: "plan".into() },
+            Request::ThreadAnswer { id: 5, request: 2, option: 0 },
+            Request::ThreadStop { id: 5 },
+            Request::ThreadClose { id: 5 },
+            Request::ThreadImport { root: root.clone(), threads: vec![AgentThreadState { agent: "Claude".into(), title: "t".into(), ..Default::default() }] },
         ];
         for (id, request) in requests.into_iter().enumerate() {
             message_round_trip(ClientMessage::Request { id: id as u64, request });
@@ -515,7 +588,15 @@ mod tests {
             layout: Some("active = 1\n".into()),
             buffers: vec![Buffer { path: root.join("a"), text: "x".into() }],
             terminals: vec![TerminalInfo { id: 9, root: root.clone() }],
+            threads: vec![ThreadInfo { id: 5, root: root.clone(), agent: "Claude".into(), title: "t".into(), status: ThreadStatus::Ended("gone".into()) }],
         }));
+        let snapshot = ThreadSnapshot {
+            info: ThreadInfo { id: 5, root: root.clone(), agent: "Claude".into(), title: "t".into(), status: ThreadStatus::Idle },
+            cwd: root.clone(),
+            load_session: true,
+            transcript: Transcript { title: "t".into(), ..Default::default() },
+        };
+        assert_eq!(serde_json::from_value::<ThreadSnapshot>(serde_json::to_value(&snapshot).unwrap()).unwrap(), snapshot);
         message_round_trip(ServerMessage::Refused { reason: "versions differ".into() });
         let folder = Folder { path: root.clone(), parent: Some("/work".into()), entries: vec![FolderEntry { name: "scry".into(), is_repo: true }] };
         assert_eq!(serde_json::from_value::<Folder>(serde_json::to_value(&folder).unwrap()).unwrap(), folder);
@@ -529,6 +610,11 @@ mod tests {
             Event::TerminalExited { id: 2 },
             Event::LspExited { id: 3 },
             Event::AgentExited { id: 4, stderr: "oops".into() },
+            Event::ThreadChanged { id: 5, change: Box::new(transcript::Change::Prompt { text: "hi".into() }) },
+            Event::ThreadStatus { id: 5, status: ThreadStatus::Working, load_session: false },
+            Event::ThreadOpened { thread: ThreadInfo { id: 5, root: root.clone(), agent: "Claude".into(), title: "t".into(), status: ThreadStatus::Saved } },
+            Event::ThreadClosed { id: 5 },
+            Event::FileWritten { path: root.join("a") },
         ] {
             message_round_trip(ServerMessage::Event(event));
         }

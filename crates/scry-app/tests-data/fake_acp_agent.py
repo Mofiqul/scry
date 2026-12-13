@@ -2,7 +2,8 @@
 
 On a prompt it reads a file through the client (fs/read_text_file), streams a markdown reply in
 two chunks and a plan, then asks to leave planning (an ExitPlanMode-like permission request)
-and ends the turn with what was chosen.
+and ends the turn with what was chosen. A prompt `write <path>` writes the file through the
+client instead (fs/write_text_file) and ends the turn.
 """
 
 import json
@@ -54,6 +55,11 @@ while True:
     elif method == "session/prompt":
         session = params["sessionId"]
         prompt = params["prompt"][0]["text"]
+        if prompt.startswith("write "):
+            request(102, "fs/write_text_file", {"sessionId": session, "path": prompt[6:], "content": "written by the agent\n"})
+            update(session, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "wrote it"}})
+            send({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}})
+            continue
         read_back = request(100, "fs/read_text_file", {"sessionId": session, "path": prompt})
         content = read_back.get("result", {}).get("content", "?")
         update(session, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "# Hello\n"}})

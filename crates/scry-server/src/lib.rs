@@ -1,14 +1,16 @@
 //! Scry's server (client-server.md): owns everything that touches a project's disk or runs a
-//! process — repositories, file IO, watchers, terminals, language servers — plus the unsaved
-//! buffers and the workspace layout, so they outlive the window. A client talks to it with
+//! process — repositories, file IO, watchers, terminals, language servers, agent threads — plus
+//! the unsaved buffers and the workspace layout, so they outlive the window. A client talks to it with
 //! `scry-proto` frames over any byte stream.
 //!
 //! Plain threads, no async runtime: one reader and one writer per connection, a thread per slow
 //! request, and one per terminal (`terminal.rs`).
 
+mod acp;
 pub mod launch;
 pub mod tailscale;
 mod terminal;
+mod threads;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufReader, BufWriter, Read, Write};
@@ -26,8 +28,10 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::terminal::TerminalHandle;
+use crate::threads::Threads;
 
-/// A server with no clients, terminals or unsaved buffers for this long exits (5.2).
+/// A server with no clients, terminals, unsaved buffers or working agents for this long exits
+/// (5.2).
 pub const IDLE_EXIT: Duration = Duration::from_secs(10 * 60);
 
 /// The daemon's socket: `server.sock` next to `config.toml` (`server-dev.sock` in debug builds).
@@ -39,6 +43,13 @@ pub fn socket_path() -> Option<PathBuf> {
 /// Where the layout snapshot is kept between server runs (4.3).
 pub fn layout_path() -> Option<PathBuf> {
     scry_core::Config::instance_file("layout", "toml")
+}
+
+/// Where agent threads are kept between server runs (4.9): `threads/` next to `config.toml`
+/// (`threads-dev/` in debug builds).
+pub fn threads_path() -> Option<PathBuf> {
+    let name = if scry_core::Config::IS_DEV_BUILD { "threads-dev" } else { "threads" };
+    scry_core::Config::path().map(|p| p.with_file_name(name))
 }
 
 /// Frames queued for one connection's writer thread. Sending fails once the connection is gone.
@@ -62,7 +73,7 @@ impl Outbox {
         self.queued.load(Ordering::Relaxed)
     }
 
-    fn event(&self, event: Event) -> bool {
+    pub(crate) fn event(&self, event: Event) -> bool {
         self.send(Frame::message(&ServerMessage::Event(event)))
     }
 }
@@ -78,6 +89,9 @@ struct Shared {
     layout: Mutex<Option<String>>,
     buffers: Mutex<BTreeMap<PathBuf, String>>,
     terminals: Mutex<HashMap<u64, Arc<TerminalHandle>>>,
+    threads: Threads,
+    /// Every connection's outbox, by connection id, for events to all clients.
+    outboxes: Mutex<HashMap<u64, Outbox>>,
     next_id: AtomicU64,
     lifecycle: Mutex<Lifecycle>,
     changed: Condvar,
@@ -90,6 +104,11 @@ impl Shared {
 
     fn notify(&self) {
         self.changed.notify_all();
+    }
+
+    /// Sends an event to every client.
+    fn broadcast(&self, event: Event) {
+        self.outboxes.lock().unwrap().retain(|_, outbox| outbox.event(event.clone()));
     }
 
     fn welcome(&self) -> Welcome {
@@ -106,6 +125,7 @@ impl Shared {
             layout: self.layout.lock().unwrap().clone(),
             buffers: self.buffers.lock().unwrap().iter().map(|(path, text)| Buffer { path: path.clone(), text: text.clone() }).collect(),
             terminals,
+            threads: self.threads.list(),
         }
     }
 }
@@ -117,20 +137,30 @@ pub struct Server {
 }
 
 impl Server {
-    /// A server keeping its layout in `layout_path` (none: in memory only, for tests).
+    /// A server keeping its layout in `layout_path`, with agent threads in memory only (none:
+    /// the layout too; for tests).
     pub fn new(layout_path: Option<PathBuf>) -> Server {
+        Server::keeping(layout_path, None)
+    }
+
+    /// A server keeping its layout in `layout_path` and its agent threads in `threads_dir`
+    /// (none: in memory only).
+    pub fn keeping(layout_path: Option<PathBuf>, threads_dir: Option<PathBuf>) -> Server {
         let layout = layout_path.as_ref().and_then(|p| std::fs::read_to_string(p).ok());
-        Server {
-            shared: Arc::new(Shared {
-                layout_path,
-                layout: Mutex::new(layout),
-                buffers: Mutex::default(),
-                terminals: Mutex::default(),
-                next_id: AtomicU64::new(1),
-                lifecycle: Mutex::default(),
-                changed: Condvar::new(),
-            }),
-        }
+        let (threads, last_id) = Threads::load(threads_dir);
+        let shared = Arc::new(Shared {
+            layout_path,
+            layout: Mutex::new(layout),
+            buffers: Mutex::default(),
+            terminals: Mutex::default(),
+            threads,
+            outboxes: Mutex::default(),
+            next_id: AtomicU64::new(last_id + 1),
+            lifecycle: Mutex::default(),
+            changed: Condvar::new(),
+        });
+        Threads::start_keeper(&shared);
+        Server { shared }
     }
 
     /// Serves one client until it disconnects. Blocks.
@@ -185,6 +215,7 @@ impl Server {
             lsp: Mutex::default(),
             attached: Mutex::default(),
         });
+        self.shared.outboxes.lock().unwrap().insert(connection.id, connection.outbox.clone());
 
         loop {
             match Frame::read_from(&mut reader) {
@@ -209,6 +240,7 @@ impl Server {
         }
 
         connection.close();
+        self.shared.outboxes.lock().unwrap().remove(&connection.id);
         self.shared.lifecycle.lock().unwrap().connections -= 1;
         self.shared.notify();
     }
@@ -218,8 +250,9 @@ impl Server {
         self.shared.lifecycle.lock().unwrap().shutdown
     }
 
-    /// Waits until a client asks the server to stop, or it has been idle (no clients, terminals
-    /// or unsaved buffers) for `idle`. Then kills the terminals.
+    /// Waits until a client asks the server to stop, or it has been idle (no clients, terminals,
+    /// unsaved buffers or working agents) for `idle`. Then kills the terminals and stops the
+    /// agents, their threads kept.
     pub fn wait(&self, idle: Duration) {
         let mut idle_since: Option<Instant> = None;
         let mut lifecycle = self.shared.lifecycle.lock().unwrap();
@@ -229,7 +262,8 @@ impl Server {
             }
             let is_idle = lifecycle.connections == 0
                 && self.shared.terminals.lock().unwrap().is_empty()
-                && self.shared.buffers.lock().unwrap().is_empty();
+                && self.shared.buffers.lock().unwrap().is_empty()
+                && !self.shared.threads.busy();
             let now = Instant::now();
             idle_since = if is_idle { Some(idle_since.unwrap_or(now)) } else { None };
             if idle_since.is_some_and(|since| now.duration_since(since) >= idle) {
@@ -242,6 +276,7 @@ impl Server {
         for terminal in self.shared.terminals.lock().unwrap().drain().map(|(_, t)| t) {
             terminal.kill();
         }
+        self.shared.threads.shut_down();
     }
 }
 
@@ -249,7 +284,7 @@ impl Server {
 /// if another daemon already answers there.
 pub fn run_daemon(socket: &Path) -> std::io::Result<()> {
     let listener = bind(socket)?;
-    let server = Server::new(layout_path());
+    let server = Server::keeping(layout_path(), threads_path());
     let accepting = server.clone();
     std::thread::Builder::new().name("scry-server-accept".into()).spawn(move || {
         for stream in listener.incoming() {
@@ -551,7 +586,11 @@ impl Connection {
 
             Request::ResolveLanguageServer { language, config } => ok(servers::resolve(&language, &config, &Locator::system())),
             Request::LspStart { root, spec } => self.start_process(&root, &spec.command, &spec.args, &[], false).and_then(ok),
-            Request::ResolveAgents { config } => ok(scry_core::agents::resolve_here(&config)),
+            Request::ResolveAgents { config } => {
+                let agents = scry_core::agents::resolve_here(&config);
+                self.shared.threads.remember_agents(&agents);
+                ok(agents)
+            }
             Request::AgentStart { root, spec } => {
                 let env = scry_core::agents::environment(&spec);
                 self.start_process(&root, Path::new(&spec.command), &spec.args, &env, true).and_then(ok)
@@ -560,6 +599,20 @@ impl Connection {
                 self.lsp.lock().unwrap().remove(&id);
                 ok(())
             }
+
+            Request::ThreadNew { root, cwd, agent } => threads::new_thread(&self.shared, root, cwd, agent).and_then(ok),
+            Request::ThreadAttach { id } => match threads::attach(&self.shared, self.id, &self.outbox, request_id, id) {
+                Ok(()) => return None,
+                Err(e) => Err(e),
+            },
+            Request::ThreadPrompt { id, text, files, after_turn } => threads::prompt(&self.shared, id, text, files, after_turn).and_then(ok),
+            Request::ThreadStart { id } => threads::start(&self.shared, id).and_then(ok),
+            Request::ThreadCancel { id } => threads::cancel(&self.shared, id).and_then(ok),
+            Request::ThreadSetMode { id, mode } => threads::set_mode(&self.shared, id, mode).and_then(ok),
+            Request::ThreadAnswer { id, request, option } => threads::answer(&self.shared, id, request, option).and_then(ok),
+            Request::ThreadStop { id } => threads::stop(&self.shared, id).and_then(ok),
+            Request::ThreadClose { id } => threads::close(&self.shared, id).and_then(ok),
+            Request::ThreadImport { root, threads } => ok(threads::import(&self.shared, root, threads)),
         })
     }
 
@@ -626,10 +679,12 @@ impl Connection {
         Ok(id)
     }
 
-    /// The client went away: its watchers and language servers stop; terminals keep running.
+    /// The client went away: its watchers and language servers stop; terminals and agent threads
+    /// keep running.
     fn close(&self) {
         self.watchers.lock().unwrap().clear();
         self.lsp.lock().unwrap().clear();
+        self.shared.threads.detach(self.id);
         let terminals = self.shared.terminals.lock().unwrap();
         for id in self.attached.lock().unwrap().drain() {
             if let Some(terminal) = terminals.get(&id) {

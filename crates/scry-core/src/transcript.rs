@@ -1,7 +1,8 @@
 //! An agent thread's transcript (spec 14.2): what was said, the tool calls, plans and permission
 //! requests, built by folding in the agent's ACP `session/update`s. Plain data, so whoever holds
-//! the agent's connection (the app today, the server in Phase 6, client-server.md 4.9) and
-//! whoever draws it build the same transcript from the same updates.
+//! the agent's connection (the server, client-server.md 4.9) and whoever draws it build the same
+//! transcript: the holder makes each [`Change`] and sends it on, and both apply it with
+//! [`Transcript::change`].
 
 use std::path::PathBuf;
 
@@ -14,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::session::SavedEntry;
 
 /// A thread's transcript, and what the agent told it about itself.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Transcript {
     pub title: String,
     pub entries: Vec<Entry>,
@@ -26,7 +27,7 @@ pub struct Transcript {
     pub plan_files: Vec<PathBuf>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Entry {
     User(String),
     Agent(String),
@@ -37,7 +38,7 @@ pub enum Entry {
     Notice(String),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Tool {
     pub id: String,
     pub title: String,
@@ -50,7 +51,7 @@ pub struct Tool {
 }
 
 /// A permission request (14.2), or a plan to approve (14.3).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Permission {
     /// Which request this is, to answer it by.
     pub request: u64,
@@ -73,11 +74,77 @@ pub struct PlanRequest {
     pub scry_file: Option<PathBuf>,
 }
 
+/// One change to a transcript, as the server sends it to clients (client-server.md 4.9).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "change", rename_all = "snake_case")]
+pub enum Change {
+    /// What the agent sent (`session/update`).
+    Update { update: SessionUpdate },
+    /// A prompt you sent.
+    Prompt { text: String },
+    /// The agent asks permission; `request` is how it's answered.
+    Ask { request: u64, asked: RequestPermissionRequest },
+    Answer { request: u64, option: usize },
+    Notice { text: String },
+    /// The agent is ready: its name (titles a new thread) and modes.
+    Ready { agent: Option<String>, modes: Option<SessionModeState> },
+    SetMode { mode: String },
+    /// The agent ended: nothing waits for an answer any more.
+    End,
+}
+
+/// Where a thread's agent is (spec 14.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", content = "why", rename_all = "snake_case")]
+pub enum ThreadStatus {
+    /// Kept from before: no agent yet; it starts (in its session) on the next prompt.
+    Saved,
+    Starting,
+    Idle,
+    Working,
+    /// The agent exited or failed, and why.
+    Ended(String),
+}
+
+impl ThreadStatus {
+    /// A turn is running or about to (the agent is busy for its thread).
+    pub fn is_busy(&self) -> bool {
+        matches!(self, ThreadStatus::Starting | ThreadStatus::Working)
+    }
+}
+
 /// A kept thread keeps its last this-many entries, each cut to this many characters.
 pub const SAVED_ENTRIES: usize = 300;
 const SAVED_CHARS: usize = 20_000;
 
 impl Transcript {
+    /// Applies a change, as the server did when it made it.
+    pub fn change(&mut self, change: &Change) {
+        match change {
+            Change::Update { update } => self.apply(update.clone()),
+            Change::Prompt { text } => self.prompt(text),
+            Change::Ask { request, asked } => self.ask(*request, asked),
+            Change::Answer { request, option } => {
+                self.answer(*request, *option);
+            }
+            Change::Notice { text } => self.entries.push(Entry::Notice(text.clone())),
+            Change::Ready { agent, modes } => {
+                self.modes = modes.clone();
+                if let Some(name) = agent
+                    && self.entries.is_empty()
+                {
+                    self.title = format!("New thread with {name}");
+                }
+            }
+            Change::SetMode { mode } => {
+                if let Some(modes) = &mut self.modes {
+                    modes.current_mode_id = mode.clone().into();
+                }
+            }
+            Change::End => self.end(),
+        }
+    }
+
     /// Folds a session update in: chunks extend the last reply or thought, tool calls are added
     /// and updated in place, the plan replaces the last one.
     pub fn apply(&mut self, update: SessionUpdate) {
@@ -200,6 +267,13 @@ impl Transcript {
         permission.pending = false;
         permission.chosen = Some(chosen.name);
         Some(chosen.option_id)
+    }
+
+    pub fn permission(&self, request: u64) -> Option<&Permission> {
+        self.entries.iter().rev().find_map(|e| match e {
+            Entry::Permission(p) if p.request == request => Some(p),
+            _ => None,
+        })
     }
 
     pub fn permission_mut(&mut self, request: u64) -> Option<&mut Permission> {
@@ -470,6 +544,32 @@ mod tests {
         let many = Transcript { entries: (0..SAVED_ENTRIES + 5).map(|i| Entry::User(i.to_string())).collect(), ..Transcript::default() };
         let kept = many.saved();
         assert_eq!((kept.len(), &kept[0]), (SAVED_ENTRIES, &SavedEntry::User { text: "5".into() }));
+    }
+
+    #[test]
+    fn changes_applied_on_both_sides_give_the_same_transcript() {
+        let options = vec![PermissionOption::new("yes", "Allow", PermissionOptionKind::AllowOnce)];
+        let changes = vec![
+            Change::Ready { agent: Some("Claude".into()), modes: None },
+            Change::Prompt { text: "hi".into() },
+            Change::Update { update: SessionUpdate::AgentMessageChunk(chunk("hello")) },
+            Change::Ask { request: 1, asked: RequestPermissionRequest::new("s", ToolCallUpdate::new("t", ToolCallUpdateFields::new().title("Run")), options) },
+            Change::Answer { request: 1, option: 0 },
+            Change::Notice { text: "n".into() },
+            Change::End,
+        ];
+        let (mut server, mut client) = (Transcript::default(), Transcript::default());
+        for change in &changes {
+            server.change(change);
+            // The client gets each change through JSON.
+            let sent: Change = serde_json::from_str(&serde_json::to_string(change).unwrap()).unwrap();
+            client.change(&sent);
+        }
+        assert_eq!(serde_json::to_value(&server).unwrap(), serde_json::to_value(&client).unwrap());
+        assert_eq!(client.title, "hi");
+        assert!(matches!(&client.entries[2], Entry::Permission(p) if p.chosen.as_deref() == Some("Allow") && !p.pending));
+        let status: ThreadStatus = serde_json::from_str(&serde_json::to_string(&ThreadStatus::Ended("gone".into())).unwrap()).unwrap();
+        assert_eq!(status, ThreadStatus::Ended("gone".into()));
     }
 
     #[test]

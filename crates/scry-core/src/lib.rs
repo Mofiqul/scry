@@ -23,7 +23,6 @@ pub mod session;
 pub mod status;
 pub mod theme;
 pub mod transcript;
-pub mod vim;
 pub mod process_tree;
 pub mod watcher;
 

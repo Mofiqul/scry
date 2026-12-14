@@ -97,7 +97,14 @@ marked **Planned**. Update the spec before the code.
   - [12.4 Terminal features](#124-terminal-features)
   - [12.5 Detach](#125-detach)
   - [12.6 Working directory](#126-working-directory)
-- [Article 13 — Extensions — **Planned**](#article-13--extensions--planned)
+- [Article 13 — Extensions](#article-13--extensions)
+  - [13.1 Packages](#131-packages)
+  - [13.2 Isolation](#132-isolation)
+  - [13.3 Surfaces (the client API)](#133-surfaces-the-client-api)
+  - [13.4 Key bindings](#134-key-bindings)
+  - [13.5 Commands](#135-commands)
+  - [13.6 Server half — **Planned (with Article 14)**](#136-server-half--planned-with-article-14)
+  - [13.7 Configuration](#137-configuration)
 - [Article 14 — Agent panel (ACP)](#article-14--agent-panel-acp)
   - [14.1 Agents](#141-agents)
   - [14.2 The panel](#142-the-panel)
@@ -116,9 +123,9 @@ groups, watch what they change live, review it as VS Code would show it, then st
 all without leaving one lightweight native window. The right pane talks to agents
 over the Agent Client Protocol (Article 14); agents also run in terminals.
 
-Extensions will be supported (Article 13, **Planned**). Until then the features they would add
-are built in, and language servers bundled inside installed VS Code extensions are already used
-(11.1).
+Features beyond the core come as extensions: WebAssembly components with an API of Scry's own
+(Article 13). Vim mode is one, built in. Language servers bundled inside installed VS Code
+extensions are used as they are (11.1).
 
 Scry is splitting into a client (the window) and a server (the work), so you can close the window
 with your agents still running, reattach later, and work on remote machines over SSH or Tailscale.
@@ -164,13 +171,18 @@ SSH or Tailscale (3.2).
 ### 2.1 Crates
 
 Rust (stable), Cargo workspace:
-- `crates/scry-core`: no UI (git, status, diff, watching, config, session, vim engine, LSP
+- `crates/scry-core`: no UI (git, status, diff, watching, config, session, LSP
   client, file operations, file read and atomic write, the PTY), unit-tested with `cargo test`
 - `crates/scry-app`: the GPUI application. It reaches the project's disk and runs processes (git,
   file IO, the watcher, terminals' PTYs, language servers) only through `Backend` (`backend.rs`),
   one per project. `Backend` talks to the daemon over a socket (`connection.rs`), or runs
   `scry-core` in-process (tests, and when the daemon can't start) ([`client-server.md`](client-server.md) 3)
 - `crates/scry-proto`: client–server messages and framing
+- `crates/scry-ext`: the extension host (Article 13) on wasmtime: manifests, loading, the
+  compiled-component cache, call deadlines; the app implements its surfaces
+- `crates/scry-ext-api`: the Rust SDK extensions are written with (bindings for `wit/scry-ext.wit`)
+- `extensions/vim`: the vim engine (Article 10), a built-in extension built for `wasm32-wasip2`
+  by `scry-ext`'s build script (into `target/ext`) and compiled into the app
 - `crates/scry-server`: the server, no GPUI: a library the app runs as its local daemon, and the
   `scry-server` binary for remote hosts. It keeps a libghostty-vt mirror of each terminal and
   runs the ACP agents and their threads (client-server.md 4.9)
@@ -319,7 +331,8 @@ Unknown keys, wrong types and out-of-range sizes are reported at startup and the
 
 | Key | Meaning | Default |
 |---|---|---|
-| `vim_mode` | vim keys (Article 10) | `true` |
+| `vim_mode` | vim keys (Article 10); the same as `extensions.vim`, kept for old configs | `true` |
+| `[extensions]` | extensions on or off, and their settings (13.7) | built-ins on |
 | `soft_wrap` | file tabs wrap long lines at the editor's width, like VS Code's `editor.wordWrap`; applied to open tabs on save | `true` |
 | `agent_command` | the project's first terminal's startup command (12.3) | none |
 | `commit_message_command` | Generate Commit Message's AI command (6.5) | `claude -p` when on PATH |
@@ -458,11 +471,9 @@ the server picker (client-server.md 6.6), grouped by server: a header per server
 first, then each remote host in the order its projects were opened, with its connection dot as in
 the server picker), and under it that server's open projects: icon (a small coloured square with
 the repo's first letter), name, dimmed branch and change count badge, the active one highlighted,
-a `●` for background changes, `×` on hover to close it; then that server's recently opened
-folders that aren't open (up to 5, from `servers.toml`, client-server.md 6.6), dimmed with a
-folder icon and the path (`~` for home), which open as a project when picked (connecting first
-when needed). Saved servers with recent folders and no open project are listed after the others.
-Then "New Session" (⌘O, opens a folder as a new project) and "Add Remote Host" (⇧⌘O, the server
+a `●` for background changes, `×` on hover to close it. Only open projects are listed: a closed
+one leaves the list (its folder stays among the server's recent folders in the server picker,
+client-server.md 6.6), and a server with no open project has no header. Then "New Session" (⌘O, opens a folder as a new project) and "Add Remote Host" (⇧⌘O, the server
 picker). Click a row or use ↑ ↓ Enter to switch; Esc or a click outside closes the list.
 
 The tabs after it are the active project's (9.8): pills in a rounded track (4.6), centred in the
@@ -987,11 +998,14 @@ diff (9.1) under a slim 24 px header.
 
 ## Article 10 — Vim mode
 
-Scry's own vim engine (no GPL code, 1.3).
+Scry's own vim engine (no GPL code, 1.3), shipped as the built-in `vim` extension (Article 13):
+its keys reach file tabs and diff views through the extension API (13.3), and the file list's and
+Explorer's vim keys are its key bindings (13.4). Turning it off (`[extensions] vim = false`, or
+`vim_mode = false`) leaves plain keys everywhere.
 
 ### 10.1 Scope
 
-- On by default; `vim_mode = false` (3.5) gives plain arrow / mouse navigation everywhere
+- On by default; turned off (13.7) it gives plain arrow / mouse navigation everywhere
 - Works in the file list, the Explorer, diff views (read-only) and file tabs (editing)
 - Off in the terminal, which gets all keys
 
@@ -1303,18 +1317,135 @@ two ways:
 
 ---
 
-## Article 13 — Extensions — **Planned**
+## Article 13 — Extensions
 
-Scry will support extensions, so features beyond the built-in set don't each have to be built into
-Scry itself. The design is not decided yet. It must keep to 1.3: no webview or web UI, no GPL
-code, and near 0% CPU when idle. Open questions:
+Features beyond the core are extensions: WebAssembly components run by Scry's own host on
+wasmtime (Apache-2.0), against an API written in WIT (`wit/scry-ext.wit`). Extensions never draw:
+they read and change the text, the cursor and the selections, run Scry's commands, add key
+bindings and fill the status bar, and Scry draws the result natively (1.3). Vim mode (Article 10)
+is the first one, built in.
 
-- Which extensions: VS Code extensions (a Node.js extension host speaking VS Code's API), Scry's
-  own extension format, or both
-- How much of VS Code's API to cover, and how extension UI (views, commands, settings) maps onto
-  Scry's native panes
-- Where extensions are installed from (Open VSX, the VS Code Marketplace, local folders) and how
-  they are isolated from Scry's process
+### 13.1 Packages
+
+An extension is a folder holding `extension.toml` and up to two components:
+
+```toml
+id = "vim"                    # lowercase letters, digits and `-`
+name = "Vim"
+version = "0.1.0"
+api = "0.1"                   # the WIT package version it was built against
+client = "vim.wasm"           # the half that runs in the window (13.3)
+# server = "server.wasm"      # the half that runs on the server (13.6, Planned)
+surfaces = ["file-editor", "diff-view"]   # where its `key` export gets keys (13.3)
+
+[[keybindings]]               # bound while the extension is on (13.4)
+context = "FileList"
+key = "j"
+command = "list.next"
+```
+
+- Built-in extensions are compiled into the app (`extensions/` in the repository); user extensions
+  are loaded from `~/.config/scry/extensions/<id>/`. A user extension with a built-in's id
+  replaces it
+- `api` must have the host's major version (and, before 1.0, its minor): anything else is not
+  loaded, with a note in the status bar
+- A broken manifest or component is skipped with a note in the status bar; the rest load
+- Installing from a registry is **Planned**
+
+### 13.2 Isolation
+
+- Each extension runs in its own wasmtime store: its own memory, no access to Scry's
+- The client half gets no files, network, environment or clock beyond what WASI needs to start;
+  everything else goes through the API
+- Each call has an instruction budget (wasmtime fuel, about a second's work), so a stuck
+  extension can't hang the window; there is no timer thread. An extension that runs out or traps
+  is turned off until the next launch or config reload, with a note in the status bar, and the
+  keys it owned go back to the app
+- Nothing runs while idle: extensions are called only on input, selection changes and config
+  reloads
+- Components are compiled once and cached (`~/Library/Caches/scry/extensions/`), keyed by the
+  component's hash and the wasmtime version
+
+### 13.3 Surfaces (the client API)
+
+A surface is a view an extension can take keys in: a file tab's editor (`file-editor`) or a diff
+view (`diff-view`). While an extension is on and lists the surface's kind, the surface's keys go to
+the extension's `key` export before the app's key bindings, except ⌘ chords (5.3) and the keys the
+surface's own popups take first (completion, hover, rename, Markdown preview chords). It returns
+whether it used the key; an unused key carries on to the app.
+
+The extension sees the focused surface through imports:
+- **Text**: `line-count`, `line(row)` (a diff's filler and fold rows have none), `text`. Positions
+  are a row and a byte column
+- **Selections**: `selections` and `caret`. `set-selections(selections, caret, style)` replaces
+  them; the style is a block, bar or underline cursor. The file editor draws a block cursor as the
+  character under it selected (10.3)
+- **Editing**: `edit(start, end, text)` replaces a range as one undo step. `set-typing(on)`: off,
+  typing and the editor's own editing shortcuts do nothing (⌘X, ⌘V, ⌘⌫, ⌥⌫, Tab, ⌘[ ⌘] …; Cut
+  and Paste are greyed out in the context menu); undo and redo still work. Diffs are never typed in
+- **Clipboard**: `clipboard-read`, `clipboard-write`
+- **Status bar**: `set-status(label, colour, line)` puts a badge (coloured with the theme's mode
+  colours, 4.2) and a command line with a cursor first in the status bar (4.8) while the surface is
+  active; `message(text, error)` is the status bar's message
+- **Commands**: `execute(id, args)` runs a Scry command (13.5) after the call returns
+- **Config**: `config` is the extension's own table from `config.toml` (13.7), as JSON
+- `page-rows`: how many rows the surface shows
+
+Exports: `init`, `surface-opened(id, kind)`, `surface-closed(id)`, `key(id, event)`,
+`selection-changed(id, cause)` (the mouse with its click count, the app moving the cursor, or
+new content), `save-state(id)` and `restore-state(id, state)` (a preview tab coming back, 9.2),
+and `config-changed`.
+
+Edits, selections, typing, the clipboard and the status take effect at once, so the extension
+reads its own changes back within the call; commands run after it, and a command that moves the
+cursor tells the extension with `selection-changed`.
+
+### 13.4 Key bindings
+
+`[[keybindings]]` in the manifest bind `key` (GPUI's notation: `g g`, `shift-g`, `ctrl-d`) to a
+command (13.5) in a key context (`FileList`, `Explorer`, `DiffView`, …), only while the extension
+is on. Views whose keys an extension takes leave out their own plain-letter bindings.
+
+### 13.5 Commands
+
+Commands have ids like `editor.save`. The focused surface handles its own (`editor.*`,
+`diff.*`, `surface.*`); the others are the app's actions.
+
+| Id | Does |
+|---|---|
+| `editor.save [close]`, `editor.reload` | `:w` (`:wq` closes after a successful save), `:e` (refused when there are unsaved changes) |
+| `editor.open-file <path>` | opens a file in a tab (`:e <file>`) |
+| `editor.go-to-definition`, `editor.hover`, `editor.code-actions`, `editor.rename [name]` | 11.5–11.7 |
+| `editor.undo <n>`, `editor.redo <n>` | the editor's own history |
+| `surface.close`, `surface.go-to-line <n>` | `:q`, `:N` |
+| `diff.next-change <n>`, `diff.previous-change <n>`, `diff.open-fold`, `diff.toggle-fold`, `diff.close-folds`, `diff.open-all-folds`, `diff.switch-side`, `diff.open-at-cursor`, `diff.inline`, `diff.side-by-side` | Article 8 |
+| `tab.next`, `tab.previous`, `pane.focus-other`, `focus.file-list` | 5.3, 9.8 |
+| `list.next`, `list.previous`, `list.first`, `list.last`, `list.collapse`, `list.expand`, `list.open`, `scm.discard` | the file list and the Explorer (7.2, 6.6) |
+
+An unknown id is reported in the status bar.
+
+### 13.6 Server half — **Planned (with Article 14)**
+
+Long-running work that belongs next to the files (agents over ACP, linters, tools) goes in a
+`server` component, run by the project's server ([`client-server.md`](client-server.md)); a
+`server` world gives it processes and the project's files. The two halves of one extension
+exchange messages (`send` / `on-message`) over the client–server connection. The ACP agent panel
+(Article 14) is to be its first user, and decides its shape.
+
+### 13.7 Configuration
+
+`[extensions]` in `config.toml` (3.5) turns extensions on and off and holds their settings:
+
+```toml
+[extensions]
+vim = false            # off
+
+[extensions.vim]       # or: on, with settings
+enabled = true
+```
+
+Built-in extensions are on unless turned off; user extensions too. Saving the config applies it
+at once.
 
 ---
 

@@ -1,0 +1,8 @@
+[package]
+name = "scry-ext-api"
+description = "Scry's extension API for Rust extensions (spec Article 13): bindings for wit/scry-ext.wit."
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+wit-bindgen = "0.64"

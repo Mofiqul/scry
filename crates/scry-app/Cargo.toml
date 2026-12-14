@@ -16,6 +16,8 @@ scry-core.workspace = true
 scry-proto.workspace = true
 # The daemon runs from this same binary (`scry --server-daemon`, client-server.md 5.1).
 scry-server.workspace = true
+# The extension host (spec Article 13).
+scry-ext = { path = "../scry-ext" }
 serde = "1"
 gpui.workspace = true
 gpui-kit.workspace = true

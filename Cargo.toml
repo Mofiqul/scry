@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/scry-core", "crates/scry-proto", "crates/scry-server", "crates/scry-app"]
+members = ["crates/scry-core", "crates/scry-proto", "crates/scry-server", "crates/scry-app", "crates/scry-ext", "crates/scry-ext-api", "extensions/vim"]
 
 [workspace.package]
 version = "0.1.0"

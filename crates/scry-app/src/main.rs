@@ -20,6 +20,7 @@ mod menu_bar;
 mod frame_counter;
 mod lsp;
 mod explorer;
+mod extensions;
 mod file_list;
 mod card_tabs;
 mod graph_view;
@@ -135,6 +136,8 @@ fn main() {
         cx.set_global(hosts::Hosts::new(server));
         actions::bind_keys(cx);
         text_input::bind_keys(cx);
+        // Extensions after the app's own keys: theirs are added on top (spec 13.4).
+        extensions::init(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
         set_menus(cx);
 
@@ -251,6 +254,8 @@ fn main() {
                     let error = settings.error.clone();
                     if error.is_none() {
                         cx.set_global(settings);
+                        // Extensions turned on or off (spec 13.7); views follow in `config_reloaded`.
+                        extensions::configure(cx);
                     }
                     // A theme file may have changed too (spec 4.2).
                     cx.set_global(theme::Themes::load());

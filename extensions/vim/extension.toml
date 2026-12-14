@@ -1,0 +1,93 @@
+# Scry's vim mode (spec Article 10) as a built-in extension (spec Article 13).
+id = "vim"
+name = "Vim"
+version = "0.1.0"
+api = "0.1"
+client = "vim.wasm"
+surfaces = ["file-editor", "diff-view"]
+
+# The file list's and the Explorer's vim keys (spec 10.2); their arrows are Scry's own.
+[[keybindings]]
+context = "FileList"
+key = "j"
+command = "list.next"
+
+[[keybindings]]
+context = "FileList"
+key = "k"
+command = "list.previous"
+
+[[keybindings]]
+context = "FileList"
+key = "g g"
+command = "list.first"
+
+[[keybindings]]
+context = "FileList"
+key = "shift-g"
+command = "list.last"
+
+[[keybindings]]
+context = "FileList"
+key = "h"
+command = "list.collapse"
+
+[[keybindings]]
+context = "FileList"
+key = "l"
+command = "list.expand"
+
+[[keybindings]]
+context = "FileList"
+key = "o"
+command = "list.open"
+
+[[keybindings]]
+context = "FileList"
+key = "] c"
+command = "diff.next-change"
+
+[[keybindings]]
+context = "FileList"
+key = "[ c"
+command = "diff.previous-change"
+
+[[keybindings]]
+context = "FileList"
+key = "d"
+command = "scm.discard"
+
+[[keybindings]]
+context = "Explorer"
+key = "j"
+command = "list.next"
+
+[[keybindings]]
+context = "Explorer"
+key = "k"
+command = "list.previous"
+
+[[keybindings]]
+context = "Explorer"
+key = "g g"
+command = "list.first"
+
+[[keybindings]]
+context = "Explorer"
+key = "shift-g"
+command = "list.last"
+
+[[keybindings]]
+context = "Explorer"
+key = "h"
+command = "list.collapse"
+
+[[keybindings]]
+context = "Explorer"
+key = "l"
+command = "list.expand"
+
+[[keybindings]]
+context = "Explorer"
+key = "o"
+command = "list.open"

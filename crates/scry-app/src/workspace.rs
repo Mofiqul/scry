@@ -224,7 +224,6 @@ impl Workspace {
                 ProjectInfo {
                     name: p.backend.name(),
                     host: p.backend.host().map(str::to_string),
-                    path: p.backend.root().to_string_lossy().into_owned(),
                     branch: p.branch(),
                     changes: p.change_count,
                     activity: p.has_unseen_activity,
@@ -371,10 +370,6 @@ impl Workspace {
                 self.close_switcher(window, cx);
             }
             ProjectSwitcherEvent::Close(index) => self.close(index, window, cx),
-            ProjectSwitcherEvent::Open(location) => {
-                self.close_switcher(window, cx);
-                self.open_location(location, None, window, cx);
-            }
             ProjectSwitcherEvent::OpenFolder => {
                 self.close_switcher(window, cx);
                 self.prompt_open(window, cx);
@@ -896,9 +891,15 @@ impl Render for Workspace {
             None => self.render_empty(&theme, cx).into_any_element(),
         };
 
+        // The extensions that are on: their key bindings require their flags (spec 13.4).
+        let mut key_context = String::from("Workspace");
+        for flag in crate::extensions::Extensions::context_flags(cx) {
+            key_context.push(' ');
+            key_context.push_str(&flag);
+        }
         div()
             .id("workspace")
-            .key_context("Workspace")
+            .key_context(key_context.as_str())
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::quit_server))
             .on_action(cx.listener(Self::open_remote))

@@ -2,3 +2,5 @@
 # the rest of the machine keeps its default toolchain.
 [toolchain]
 channel = "1.100.1"
+# Built-in extensions (spec Article 13) are WebAssembly components.
+targets = ["wasm32-wasip2"]

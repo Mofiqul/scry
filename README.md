@@ -30,8 +30,8 @@ local.
   Code or Cursor extensions, or any server on PATH. Nothing is downloaded
 - **Remote, without the setup.** Like Remote-SSH, but there's nothing to install by hand: Scry
   uploads its server to the host on first connect
-- **Extensions are coming** (spec Article 13). Until then, the features you'd install an
-  extension for are built in
+- **Extensions** (spec Article 13): WebAssembly components with Scry's own API, sandboxed and
+  idle when you aren't typing. Vim mode is one, built in; yours go in `~/.config/scry/extensions/`
 - **Still to come.** Vim's window keys (spec 9.8) and other features marked **Planned** in the
   spec
 
@@ -50,6 +50,9 @@ Scry stands on these open-source projects:
   pseudo-terminal your shell and agents run in
 - **[agent-client-protocol](https://agentclientprotocol.com)**: the protocol the agent panel
   speaks to Claude, Codex, OpenCode, Copilot and pi
+- **[wasmtime](https://wasmtime.dev/)** (Bytecode Alliance) and
+  **[wit-bindgen](https://github.com/bytecodealliance/wit-bindgen)**: the extension runtime and
+  its API bindings
 - **[tree-sitter](https://tree-sitter.github.io/)** with `tree-sitter-highlight`: syntax
   highlighting in the editor and on both sides of every diff
 - **[imara-diff](https://github.com/pascalkuthe/imara-diff)** and
@@ -129,8 +132,8 @@ Scry stands on these open-source projects:
     thread whose agent ended, in the same session when the agent supports it
 
 ### Tabs and panes (spec 4.5, 4.9, 9.8)
-- **Project switcher** in the title bar: open projects grouped by server, a `●` for background
-  changes, and recent folders one click away
+- **Project switcher** in the title bar: open projects grouped by server, and a `●` for
+  background changes
 - **Tabs** per project, shown as pills with a stack of their panes' icons, the focused pane's
   title and folder, and a `●` while a file in them is unsaved
 - **Panes**: split right (⌘\\) or down (⌘K ⌘\\), float a pane above the others as a movable,
@@ -278,8 +281,8 @@ scry --kill-server                # stop the background server (terminals end)
 scry --new-instance .             # a throwaway window: no hand-off, no session read or written
 ```
 
-You can also open projects with ⌘O, **Open Remote…** (⌘⇧O), the project switcher's recent
-folders, by dropping a folder on the window or Dock icon, or with Finder's **Open With → Scry**.
+You can also open projects with ⌘O, **Open Remote…** (⌘⇧O, which lists each server's recent
+folders), by dropping a folder on the window or Dock icon, or with Finder's **Open With → Scry**.
 
 On a machine you want to reach over Tailscale, install the listener once:
 
@@ -409,18 +412,21 @@ with four crates:
 │ scry-core  (no UI, unit-tested)                                           │
 │  git · repository · status · content · diff · highlight · watcher · ops   │
 │  graph · files · file_ops · filter · pty · config · session · servers     │
-│  ipc · vim · lsp · agents · markdown · commit_message · programs          │
+│  ipc · lsp · agents · markdown · commit_message · programs                │
 └──────────────────────────────┬────────────────────────────────────────────┘
                                │
      git CLI · FSEvents / inotify · language servers · ACP agents · $SHELL (PTY)
 ```
 
 - **`scry-core`** holds every piece of logic that can be tested without a window: running git,
-  parsing status, computing diffs, highlighting, watching, file operations, PTYs, the vim engine
-  and the LSP client
+  parsing status, computing diffs, highlighting, watching, file operations, PTYs and the LSP
+  client
 - **`scry-proto`** defines the messages between client and server and how they are framed
 - **`scry-server`** serves `scry-core` over a connection. The app links it and runs it as
   `scry --server-daemon`; the standalone `scry-server` binary is what remote hosts run
+- **`scry-ext`** is the extension host (spec Article 13): WebAssembly components on wasmtime,
+  against `wit/scry-ext.wit`. **`scry-ext-api`** is the Rust SDK extensions are written with, and
+  `extensions/vim` is the built-in vim extension
 - **`scry-app`** owns the views, input, layout and drawing. It reaches the disk and processes
   only through `Backend`. When the daemon can't start (and in tests), `Backend` runs `scry-core`
   in-process instead, without detach
@@ -523,12 +529,19 @@ work the same way, and their errors surface in a dialog or the status bar.
   close) to the local server, which writes `layout.toml`. The session file keeps the window and
   the open hosts. Diff panes are not saved because they follow the live status
 
-### Vim engine
-`scry-core/src/vim.rs` and `vim/edit.rs` are UI-free. A view feeds in keys and a `Buffer`, and
-gets back `Effect`s (move the cursor, select, yank, apply an edit as one undo step, run an ex
-command, …). The same engine drives the read-only diff view, the lists and editable file panes.
-In file panes a keystroke interceptor runs before the editor's own bindings, and the editor is
-read-only outside Insert mode.
+### Extensions and the vim engine
+Extensions are WebAssembly components (spec Article 13). `scry-ext` compiles them with wasmtime
+(cached in `~/Library/Caches/scry/extensions/`), runs each call with an instruction budget, and
+gives them the view they're called for as a *surface* (`app/extensions.rs`, `FileEditor`,
+`DiffView`): its lines, selections, typing on or off, the clipboard and the status bar. Commands
+they ask for (`editor.save`, `diff.next-change`, …) run after the call; manifest key bindings
+are bound under an `ext_<id>` flag on the window's root, so they switch off with the extension.
+
+Vim is one: `extensions/vim/src/engine.rs` and `engine/edit.rs` are the UI-free engine (keys and
+a `Buffer` in, `Effect`s out), and `extensions/vim/src/lib.rs` turns its effects into API calls.
+`scry-ext`'s build script builds it for `wasm32-wasip2` and the app embeds it. In file panes the
+editor's keystroke interceptor hands keys to it before the editor's own bindings, and typing is
+off outside Insert mode.
 
 ### Language servers
 `lsp/servers.rs` runs on the project's server and picks a server per language from

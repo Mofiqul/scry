@@ -29,6 +29,11 @@
 //!
 //! [tailscale]                # who may connect to `scry-server --listen tailscale` here
 //! allow = ["alice@example.com"]  # besides this machine's own Tailscale user
+//!
+//! [extensions]               # extensions on or off (spec 13.7); all are on by default
+//! vim = false                # the same as `vim_mode = false`
+//! # [extensions.vim]         # or a table: `enabled`, plus the extension's own settings
+//! # enabled = true
 //! ```
 
 use std::collections::HashMap;
@@ -69,6 +74,16 @@ pub struct Config {
     pub tailscale: TailscaleConfig,
     /// The colour theme (spec 4.2).
     pub theme: ThemeChoice,
+    /// Extensions on or off, and their settings, by id (spec 13.7).
+    pub extensions: HashMap<String, ExtensionConfig>,
+}
+
+/// `[extensions]`: `id = false`, or a table with `enabled` and the extension's own settings.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(untagged)]
+pub enum ExtensionConfig {
+    Enabled(bool),
+    Table(toml::Table),
 }
 
 /// `theme = "Name"`, or `[theme]` with `dark` and `light` (spec 4.2).
@@ -166,6 +181,7 @@ impl Default for Config {
             agents: Vec::new(),
             tailscale: TailscaleConfig::default(),
             theme: ThemeChoice::default(),
+            extensions: HashMap::new(),
         }
     }
 }
@@ -180,6 +196,34 @@ impl Config {
     pub fn instance_file(stem: &str, extension: &str) -> Option<PathBuf> {
         let suffix = if Self::IS_DEV_BUILD { "-dev" } else { "" };
         Self::path().map(|p| p.with_file_name(format!("{stem}{suffix}.{extension}")))
+    }
+
+    /// Whether an extension is on (spec 13.7): unless turned off, every one is. `vim_mode = false`
+    /// turns off `vim`.
+    pub fn extension_enabled(&self, id: &str) -> bool {
+        if id == "vim" && !self.vim_mode {
+            return false;
+        }
+        match self.extensions.get(id) {
+            Some(ExtensionConfig::Enabled(on)) => *on,
+            Some(ExtensionConfig::Table(table)) => table.get("enabled").and_then(toml::Value::as_bool).unwrap_or(true),
+            None => true,
+        }
+    }
+
+    /// An extension's own settings (its table without `enabled`) as JSON, for the extension API.
+    pub fn extension_settings(&self, id: &str) -> String {
+        let mut table = match self.extensions.get(id) {
+            Some(ExtensionConfig::Table(table)) => table.clone(),
+            _ => toml::Table::new(),
+        };
+        table.remove("enabled");
+        serde_json::to_string(&table).unwrap_or_else(|_| "{}".into())
+    }
+
+    /// User extensions (spec 13.1): `extensions/` next to `config.toml`.
+    pub fn extensions_dir() -> Option<PathBuf> {
+        Self::path().map(|p| p.with_file_name("extensions"))
     }
 
     /// User themes (spec 4.2): `themes/` next to `config.toml`.
@@ -325,6 +369,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn extensions_are_on_unless_turned_off() {
+        let config = Config::default();
+        assert!(config.extension_enabled("vim") && config.extension_enabled("other"));
+        assert_eq!(config.extension_settings("vim"), "{}");
+        assert!(!Config::parse("vim_mode = false").unwrap().extension_enabled("vim"), "the old key still works");
+        let config = Config::parse("[extensions]\nvim = false\n\n[extensions.lint]\nenabled = true\nlevel = 2\n").unwrap();
+        assert!(!config.extension_enabled("vim"));
+        assert!(config.extension_enabled("lint"));
+        assert_eq!(config.extension_settings("lint"), r#"{"level":2}"#);
+        let off = Config::parse("[extensions.lint]\nenabled = false\n").unwrap();
+        assert!(!off.extension_enabled("lint"));
+    }
+
+    #[test]
     fn debug_builds_have_their_own_socket_and_session() {
         // Tests are debug builds.
         assert!(Config::IS_DEV_BUILD);
@@ -408,6 +466,7 @@ mod tests {
     fn rejects_typos_and_wrong_types() {
         assert!(Config::parse("editr = \"code\"").is_err());
         assert!(Config::parse("vim_mode = \"yes\"").is_err());
+        assert!(Config::parse("[extensions]\nvim = \"no\"").is_err());
     }
 
     #[test]

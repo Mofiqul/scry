@@ -2346,6 +2346,9 @@ impl Project {
         for editor in self.file_editors().cloned().collect::<Vec<_>>() {
             editor.update(cx, |e, cx| e.settings_changed(window, cx));
         }
+        for view in self.groups.iter().map(|g| g.diff_view.clone()).collect::<Vec<_>>() {
+            view.update(cx, |v, cx| v.settings_changed(cx));
+        }
         self.theme_changed(cx);
     }
 
@@ -3604,13 +3607,13 @@ impl Project {
     }
 
     fn render_status_bar(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        // Vim's mode badge and command line come from the active tab.
-        let vim = match self.active_item() {
-            Some(EditorItem::File(editor)) => editor.read(cx).vim_status(cx),
+        // An extension's badge and command line (vim's mode) come from the active tab.
+        let status = match self.active_item() {
+            Some(EditorItem::File(editor)) => editor.read(cx).ext_status().cloned(),
             Some(EditorItem::Terminal(_)) => None,
-            _ => self.group().diff_view.read(cx).vim_status(cx),
+            _ => self.group().diff_view.read(cx).ext_status().cloned(),
         };
-        let command_line = vim.as_ref().and_then(|(_, line)| line.clone());
+        let command_line = status.as_ref().and_then(|s| s.line.clone());
         let code_font = Fonts::get(cx).code_font();
         let mut branch = self.head.as_ref().map(|h| h.display_name().to_string()).unwrap_or_else(|| "…".into());
         let counts = self.status.as_ref().map(|s| s.counts()).unwrap_or_default();
@@ -3634,13 +3637,15 @@ impl Project {
             .gap_3()
             .text_size(px(12.))
             .text_color(theme.description)
-            .when_some(vim.clone(), |d, (label, _)| {
-                let color = match label {
-                    "VISUAL" | "VISUAL LINE" | "VISUAL BLOCK" => theme.mode_visual,
-                    "SEARCH" => theme.mode_search,
-                    "COMMAND" => theme.mode_command,
-                    _ => theme.mode_normal,
+            .when_some(status, |d, status| {
+                use crate::extensions::StatusColor;
+                let color = match status.color {
+                    StatusColor::Visual => theme.mode_visual,
+                    StatusColor::Search => theme.mode_search,
+                    StatusColor::Command => theme.mode_command,
+                    StatusColor::Normal => theme.mode_normal,
                 };
+                let label = status.label;
                 d.child(
                     div()
                         .px_2()
@@ -3652,7 +3657,7 @@ impl Project {
                         .child(label),
                 )
             })
-            // While typing `:` or `/`, the status bar becomes vim's command line (in the code font).
+            // While typing `:` or `/`, the status bar becomes the command line (in the code font).
             .when_some(command_line.clone(), |d, line| {
                 d.child(
                     div()

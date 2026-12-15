@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 mod edit;
+mod object;
 pub use edit::{Register, cursor_at, offset, slice};
 
 /// A key press, already decoded from the UI toolkit.
@@ -486,6 +487,12 @@ impl Vim {
             Key::Escape => Effect::FocusFileList,
             Key::Enter | Key::Char('o') => Effect::OpenFile,
             Key::Tab => Effect::FocusOtherPane,
+            // A text object (`viw`, `vap`, `vi{`…).
+            Key::Char(c @ ('i' | 'a')) if visual => {
+                self.pending = Some(c);
+                self.count = count_given.then_some(count);
+                Effect::None
+            }
             Key::Char(c @ ('g' | 'z' | ']' | '[' | 'y' | 'f' | 't' | 'F' | 'T')) => {
                 self.pending = Some(c);
                 self.count = count_given.then_some(count);
@@ -511,6 +518,9 @@ impl Vim {
             }
             (GR, Key::Char('n')) => Effect::Rename,
             (GR, Key::Char('a')) => Effect::CodeActions,
+            (c @ ('i' | 'a'), Key::Char(object)) if matches!(self.mode, Mode::Visual(_)) => {
+                self.select_object(buf, c == 'i', object, count)
+            }
             ('g', Key::Char('g')) => {
                 let last = buf.line_count() - 1;
                 self.go_to_row(buf, if count_given { (count - 1).min(last) } else { 0 })
@@ -826,15 +836,8 @@ impl Vim {
             }
             Visual::Char => {}
         }
-        let mut parts = Vec::new();
-        for row in start.row..=end.row {
-            let Some(line) = buf.line(row) else { continue };
-            let from = if row == start.row { start.col.min(line.len()) } else { 0 };
-            let to = if row == end.row { next_char(line, end.col).min(line.len()) } else { line.len() };
-            parts.push(&line[from..to.max(from)]);
-        }
         let lines = end.row - start.row + 1;
-        Effect::Yank { text: parts.join("\n"), lines }
+        Effect::Yank { text: slice(buf, start, visual_end(buf, end)), lines }
     }
 
     /// The block's text, one line per row (empty for rows that end before it).
@@ -1019,6 +1022,27 @@ fn clamp_col(line: &str, col: usize) -> usize {
         col -= 1;
     }
     col
+}
+
+/// Just after the Visual selection's last position `p`: past the line break when `p` is on a
+/// line's end (Vim's selection can include it).
+fn visual_end<B: Buffer + ?Sized>(buf: &B, p: Cursor) -> Cursor {
+    let line = text(buf, p.row);
+    if p.col >= line.len() && p.row + 1 < buf.line_count() {
+        Cursor { row: p.row + 1, col: 0 }
+    } else {
+        Cursor { row: p.row, col: next_char(line, p.col) }
+    }
+}
+
+/// The Visual position of the last character before `end` (the reverse of [`visual_end`]): a
+/// line's end when `end` starts the next row.
+fn last_selected<B: Buffer + ?Sized>(buf: &B, end: Cursor) -> Cursor {
+    if end.col == 0 && end.row > 0 {
+        Cursor { row: end.row - 1, col: text(buf, end.row - 1).len() }
+    } else {
+        Cursor { row: end.row, col: prev_char(text(buf, end.row), end.col) }
+    }
 }
 
 fn ordered(a: Cursor, b: Cursor) -> (Cursor, Cursor) {

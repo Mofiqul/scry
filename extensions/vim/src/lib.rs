@@ -147,6 +147,10 @@ impl State {
         let caret = to_position(vim.cursor);
         let char_end = |p: Cursor| {
             let line = buf.line_text(p.row);
+            // On a line's end (`vi{` over whole rows): the line break is selected too.
+            if p.col >= line.len() && p.row + 1 < buf.line_count() {
+                return Position { row: p.row as u32 + 1, col: 0 };
+            }
             let col = p.col.min(line.len());
             Position { row: p.row as u32, col: (col + line[col..].chars().next().map_or(0, char::len_utf8)) as u32 }
         };

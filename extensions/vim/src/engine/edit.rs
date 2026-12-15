@@ -80,7 +80,7 @@ pub fn cursor_at(text: &str, offset: usize) -> Cursor {
 }
 
 /// A column kept inside a line, on a character boundary.
-fn col_in(line: &str, col: usize) -> usize {
+pub(super) fn col_in(line: &str, col: usize) -> usize {
     let mut col = col.min(line.len());
     while !line.is_char_boundary(col) {
         col -= 1;
@@ -146,11 +146,11 @@ fn rows_edit(buf: &impl Buffer, first: usize, last: usize, lines: Vec<String>) -
 }
 
 /// The end of a row.
-fn row_end(buf: &impl Buffer, row: usize) -> Cursor {
+pub(super) fn row_end(buf: &impl Buffer, row: usize) -> Cursor {
     Cursor { row, col: text(buf, row).len() }
 }
 
-fn first_non_blank(line: &str) -> usize {
+pub(super) fn first_non_blank(line: &str) -> usize {
     line.find(|c: char| !c.is_whitespace()).unwrap_or(0)
 }
 
@@ -501,7 +501,7 @@ impl Vim {
             (Cursor { row: start.row, col: 0 }, row_end(buf, end.row))
         } else {
             let start = Cursor { row: start.row, col: col_in(text(buf, start.row), start.col) };
-            (start, Cursor { row: end.row, col: next_char(text(buf, end.row), end.col) })
+            (start, visual_end(buf, end))
         }
     }
 
@@ -511,9 +511,11 @@ impl Vim {
         if let Some(prefix) = self.edit.motion_prefix.take() {
             let total = self.edit.op_count * self.count.take().unwrap_or(1).max(1);
             return match (prefix, key) {
-                ('i' | 'a', Key::Char(object)) => match self.text_object(buf, prefix == 'i', object) {
-                    Some((start, end)) => self.apply_operator(op, start, end, buf),
-                    None => self.cancel_operator(),
+                ('i' | 'a', Key::Char(object)) => match self.text_object(buf, prefix == 'i', object, total, false) {
+                    Some(found) if found.linewise => self.apply_lines(op, (found.start.row, found.end.row), buf),
+                    // An empty object (`di(` on `()`) changes nothing, but `ci(` types there.
+                    Some(found) if found.end > found.start || op == 'c' => self.apply_operator(op, found.start, found.end, buf),
+                    _ => self.cancel_operator(),
                 },
                 (_, Key::Escape) => self.cancel_operator(),
                 (prefix, key) => self.operator_motion(op, &[Key::Char(prefix), key], total, buf),
@@ -629,7 +631,7 @@ impl Vim {
         if linewise || matches!(op, '>' | '<') {
             return self.apply_lines(op, (start.row, end.row), buf);
         }
-        let end = Cursor { row: end.row, col: next_char(text(buf, end.row), end.col) };
+        let end = visual_end(buf, end);
         let start = Cursor { row: start.row, col: col_in(text(buf, start.row), start.col) };
         self.apply_operator(op, start, end, buf)
     }
@@ -745,100 +747,6 @@ impl Vim {
 
     pub fn register(&self, name: char) -> Option<&Register> {
         self.edit.registers.get(&name)
-    }
-
-    // MARK: Text objects
-
-    /// `iw aw`, quotes `" ' \``, brackets `( ) b [ ] { } B < >`: from a start to just after an
-    /// end. Brackets read rows outwards from the cursor until they match.
-    fn text_object(&self, buf: &impl Buffer, inner: bool, object: char) -> Option<(Cursor, Cursor)> {
-        let row = self.cursor.row;
-        let at = |col: usize| Cursor { row, col };
-        match object {
-            'w' | 'W' => {
-                let line = text(buf, row);
-                let col = self.cursor.col.min(line.len().saturating_sub(1));
-                let class = line[col..].chars().next().map_or(Class::Space, class_of);
-                let same = |c: char| class_of(c) == class;
-                let start = line[..col].char_indices().rev().take_while(|(_, c)| same(*c)).last().map_or(col, |(i, _)| i);
-                let mut end = line[col..].char_indices().find(|(_, c)| !same(*c)).map_or(line.len(), |(i, _)| col + i);
-                let mut start = start;
-                if !inner {
-                    // The word plus the blanks after it (or before it, at the end of a line).
-                    let after = line[end..].len() - line[end..].trim_start().len();
-                    if after > 0 && class != Class::Space {
-                        end += after;
-                    } else {
-                        let before = line[..start].len() - line[..start].trim_end().len();
-                        start -= before;
-                    }
-                }
-                Some((at(start), at(end)))
-            }
-            '"' | '\'' | '`' => {
-                let line = text(buf, row);
-                let quotes: Vec<usize> = line.match_indices(object).map(|(i, _)| i).collect();
-                let col = self.cursor.col;
-                // The pair around the cursor, else the first pair after it.
-                let pair = quotes.chunks(2).find(|p| p.len() == 2 && p[0] <= col && col <= p[1]).or_else(|| {
-                    quotes.windows(2).find(|p| p[0] <= col && col <= p[1]).or_else(|| quotes.chunks(2).find(|p| p.len() == 2 && p[0] > col))
-                })?;
-                let (open, close) = (pair[0], pair[1]);
-                Some(if inner { (at(open + 1), at(close)) } else { (at(open), at(close + 1)) })
-            }
-            _ => {
-                let (open, close) = match object {
-                    '(' | ')' | 'b' => ('(', ')'),
-                    '[' | ']' => ('[', ']'),
-                    '{' | '}' | 'B' => ('{', '}'),
-                    '<' | '>' => ('<', '>'),
-                    _ => return None,
-                };
-                // Search back for the unmatched opener, then forward for its closer.
-                let cursor = at(col_in(text(buf, row), self.cursor.col));
-                let on_open = text(buf, row)[cursor.col..].starts_with(open);
-                let back_from = if on_open { cursor.col + open.len_utf8() } else { cursor.col };
-                let mut depth = 0i32;
-                let mut start = None;
-                'back: for r in (0..=row).rev() {
-                    let line = text(buf, r);
-                    let limit = if r == row { back_from.min(line.len()) } else { line.len() };
-                    for (i, c) in line[..limit].char_indices().rev() {
-                        let here = Cursor { row: r, col: i };
-                        if c == close && here != cursor {
-                            depth += 1;
-                        } else if c == open {
-                            if depth == 0 {
-                                start = Some(here);
-                                break 'back;
-                            }
-                            depth -= 1;
-                        }
-                    }
-                }
-                let start = start?;
-                let mut depth = 0i32;
-                let mut end = None;
-                'forward: for r in start.row..buf.line_count() {
-                    let line = text(buf, r);
-                    let from = if r == start.row { start.col + open.len_utf8() } else { 0 };
-                    for (i, c) in line[from..].char_indices() {
-                        if c == open {
-                            depth += 1;
-                        } else if c == close {
-                            if depth == 0 {
-                                end = Some(Cursor { row: r, col: from + i });
-                                break 'forward;
-                            }
-                            depth -= 1;
-                        }
-                    }
-                }
-                let end = end?;
-                let after = |p: Cursor| Cursor { row: p.row, col: p.col + 1 };
-                Some(if inner { (after(start), end) } else { (start, after(end)) })
-            }
-        }
     }
 
     // MARK: Small edits
@@ -1245,11 +1153,117 @@ mod tests {
         assert_eq!(run("say |hello there", "daw"), "say |there");
         assert_eq!(run("x = \"ab|c\";", "di\""), "x = \"|\";");
         assert_eq!(run("x = \"ab|c\";", "ci\"q<esc>"), "x = \"|q\";");
-        assert_eq!(run("x = \"ab|c\";", "da\""), "x = |;");
+        assert_eq!(run("x = \"ab|c\";", "da\""), "x =|;", "no blanks after: the ones before");
         assert_eq!(run("f(a, (b|), c)", "di("), "f(a, (|), c)");
         assert_eq!(run("f(a, |(b), c)", "di("), "f(a, (|), c)", "on the opener");
-        assert_eq!(run("{\n  x|\n}", "di{"), "{|}");
         assert_eq!(run("f(a|b)", "da("), "|f");
+    }
+
+    /// Text objects as Vim has them (`:help text-objects`).
+    #[test]
+    fn word_objects() {
+        assert_eq!(run("say| hello", "daw"), "sa|y", "on blanks: the blanks and the word after");
+        assert_eq!(run("one |two", "daw"), "on|e", "no blanks after: the ones before");
+        assert_eq!(run("  |foo", "daw"), " | ", "but not an indent");
+        assert_eq!(run("|a b c", "d3iw"), "| c", "iw counts blanks too");
+        assert_eq!(run("|a b c", "d2aw"), "|c");
+        assert_eq!(run("a.b |c.d e", "diW"), "a.b | e");
+        assert_eq!(run("a.b |c.d e", "daW"), "a.b |e");
+        assert_eq!(run("say |hello there", "viwd"), "say | there");
+        assert_eq!(run("say |hello there", "vawd"), "say |there");
+        assert_eq!(run("|ab cd", "viwiwd"), "|cd", "iw again grows the selection");
+        assert_eq!(run("|ab cd", "v2iwd"), "|cd");
+    }
+
+    #[test]
+    fn sentence_objects() {
+        assert_eq!(run("One. |Two three. Four.", "dis"), "One. | Four.");
+        assert_eq!(run("One. |Two three. Four.", "das"), "One. |Four.");
+        assert_eq!(run("One. |Two.", "das"), "One|.", "the last one takes the blanks before it");
+        assert_eq!(run("A b.\nC |d. E.", "dis"), "A b.\n| E.", "across rows");
+        assert_eq!(run("|One! (Two.) Three?", "d2as"), "|Three?");
+        assert_eq!(run("One. |Two. Three.", "visd"), "One. | Three.");
+    }
+
+    #[test]
+    fn paragraph_objects() {
+        assert_eq!(run("a\n\n|b\nc\n\nd", "dip"), "a\n\n|\nd");
+        assert_eq!(run("a\n\n|b\nc\n\nd", "dap"), "a\n\n|d");
+        assert_eq!(run("a\n\n|b", "dap"), "|a", "no blanks after: the ones before");
+        assert_eq!(run("a\n|\n\nb", "dap"), "|a", "on blanks: them and the paragraph after");
+        assert_eq!(run("|a\n\nb\n\nc", "d2ap"), "|c");
+        assert_eq!(run("|a\n\nb", "d3ip"), "|", "ip counts blank rows too");
+        assert_eq!(run("|a\nb\n\nc", "yipP"), "|a\nb\na\nb\n\nc", "a linewise yank");
+        assert_eq!(run("a\n|b\nc\n\nd", "vipd"), "|\nd", "vip selects (no paste)");
+        assert_eq!(run("|a\n\nb", "v3ipd"), "|");
+        assert_eq!(run("|a\n\nb\n\nc", "vipipd"), "|b\n\nc", "ip again grows the selection");
+        assert_eq!(run("|a\n\nb\n\nc", "vapapd"), "|c");
+        assert_eq!(run("a\n\nb\n\n|c", "vapapd"), "a\n\n|b", "grows from the cursor: nothing below");
+        assert_eq!(run("a\n\nb\n\n|c", "vapoapd"), "|a", "upwards, the cursor at the top");
+    }
+
+    #[test]
+    fn quote_objects() {
+        assert_eq!(run("x = \"ab|c\";", "di\""), "x = \"|\";");
+        assert_eq!(run("x \"a|b\" y", "da\""), "x |y", "blanks after");
+        assert_eq!(run("x \"a|b\"", "da\""), "|x", "else blanks before");
+        assert_eq!(run("x \"a|b\" y", "d2i\""), "x | y", "a count of 2 takes the quotes, not blanks");
+        assert_eq!(run("|\"a\" \"b\"", "di\""), "\"|\" \"b\"", "on a quote: pairs from the line start");
+        assert_eq!(run("\"a\" \"|b\"", "di\""), "\"a\" \"|\"");
+        assert_eq!(run("\"a\" |x \"b\"", "di\""), "\"a\"|\"b\"", "Vim: the quote before the cursor opens");
+        assert_eq!(run("|x \"a\"", "di\""), "x \"|\"", "none before: the first after");
+        assert_eq!(run("\"a\\\"|b\"", "di\""), "\"|\"", "an escaped quote");
+        assert_eq!(run("f('a|b')", "di'"), "f('|')");
+        assert_eq!(run("x \"a|b\" y", "vi\"d"), "x \"|\" y");
+        assert_eq!(run("x \"|ab\" y", "vi\"i\"d"), "x | y", "i\" again takes the quotes");
+        assert_eq!(run("|\"\"", "ci\"z<esc>"), "\"|z\"", "an empty inside");
+    }
+
+    #[test]
+    fn bracket_objects() {
+        assert_eq!(run("{\n  x|\n}", "di{"), "{\n|}", "inside on their own rows: whole rows");
+        assert_eq!(run("{\n  x|\n}", "vi{d"), "{\n|}");
+        assert_eq!(run("{\n  |x\n}", "ci{z<esc>"), "{\n  |z\n}", "linewise, keeping the indent");
+        assert_eq!(run("f(a,\n  |b\n)", "di("), "f|(\n)", "starting after the opener: to the row's end");
+        assert_eq!(run("{|}", "ci{z<esc>"), "{|z}");
+        assert_eq!(run("{|}", "di{"), "{|}", "nothing inside");
+        assert_eq!(run("x {\n  |a\n} y", "va{d"), "x | y");
+        assert_eq!(run("f(a(b|))", "d2i("), "f(|)");
+        assert_eq!(run("f(a(b|))", "d2a("), "|f");
+        assert_eq!(run("f((ab|c))", "vi(d"), "f((|))");
+        assert_eq!(run("f((ab|c))", "vi(i(d"), "f(|)", "i( again: the block around");
+        assert_eq!(run("f((a|))", "va(a(d"), "|f");
+        assert_eq!(run("a[|1]", "di]"), "a[|]");
+        assert_eq!(run("<a|b>", "di>"), "<|>");
+        assert_eq!(run("  |  {\n    x\n  }", "di{"), "    {\n  |}", "from the indent before a {{");
+        assert_eq!(run("|x (y)", "di("), "|x (y)", "not inside a block");
+    }
+
+    #[test]
+    fn tag_objects() {
+        assert_eq!(run("<a><b>x|y</b></a>", "dit"), "<a><b>|</b></a>");
+        assert_eq!(run("<a><b>x|y</b></a>", "dat"), "<a>|</a>");
+        assert_eq!(run("<a><b>x|y</b></a>", "d2it"), "<a>|</a>");
+        assert_eq!(run("<a>|<b>x</b></a>", "dit"), "<a><b>|</b></a>", "on an opening tag");
+        assert_eq!(run("<a><b>x</|b></a>", "dit"), "<a><b>|</b></a>", "on a closing tag");
+        assert_eq!(run("<p><br>x|</p>", "dit"), "<p>|</p>", "an unclosed tag is skipped");
+        assert_eq!(run("<div class=\"c\">|x<img/></div>", "dit"), "<div class=\"c\">|</div>");
+        assert_eq!(run("<DIV>|x</div>", "dit"), "<DIV>|</div>", "names ignore case");
+        assert_eq!(run("<div>\n  |x\n</div>", "dit"), "<div|>\n</div>", "Vim keeps the rows");
+        assert_eq!(run("<div>\n  |x\n</div>", "vitd"), "<div>|</div>");
+        assert_eq!(run("<a><b>|xy</b></a>", "vititd"), "<a>|</a>", "it again: the tags too");
+        assert_eq!(run("<a><b>|xy</b></a>", "vatatd"), "|", "at again: the element around");
+    }
+
+    #[test]
+    fn text_objects_in_the_diff_view() {
+        let mut vim = Vim::default();
+        let buf = Text::new("say hello there");
+        vim.cursor = Cursor { row: 0, col: 5 };
+        for key in ['v', 'i', 'w'] {
+            vim.handle(Key::Char(key), &buf);
+        }
+        assert_eq!(vim.handle(Key::Char('y'), &buf), Effect::Yank { text: "hello".into(), lines: 1 });
     }
 
     #[test]

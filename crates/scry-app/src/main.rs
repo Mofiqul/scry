@@ -10,6 +10,7 @@ mod diff_view;
 mod editor_area;
 mod editor_groups;
 mod file_editor;
+mod find_bar;
 mod file_icons_table;
 mod hosts;
 mod link;
@@ -25,10 +26,12 @@ mod file_list;
 mod card_tabs;
 mod graph_view;
 mod icons;
+mod problems;
 mod project;
 mod native_menu;
 mod quick_open;
 mod server_picker;
+mod search_view;
 mod settings;
 mod motion;
 mod nerd_font;
@@ -362,6 +365,9 @@ fn set_menus(cx: &mut App) {
             disabled: false,
             items: vec![
                 MenuItem::action("Toggle File List", ToggleFileList),
+                MenuItem::action("Toggle Panel", TogglePanel),
+                MenuItem::action("Search", ShowSearch),
+                MenuItem::action("Problems", ShowProblems),
                 MenuItem::action("Focus Agent Terminal", FocusTerminal),
                 MenuItem::action("Clear Terminal", ClearTerminal),
                 MenuItem::action("Toggle Full Pane", ToggleZoomPane),

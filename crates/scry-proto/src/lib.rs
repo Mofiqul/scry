@@ -10,11 +10,12 @@ use std::path::PathBuf;
 use scry_core::lsp::ServerSpec;
 use scry_core::session::AgentThreadState;
 use scry_core::transcript::{self, ThreadStatus, Transcript};
+use scry_core::search::Query;
 use scry_core::{Change, CommitOptions, LspServerConfig, WatchEvent};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// Bumped whenever a message changes shape; client and server must agree (4.2).
-pub const PROTOCOL_VERSION: u32 = 8;
+pub const PROTOCOL_VERSION: u32 = 9;
 
 /// The build's version, sent in the handshake and shown when versions don't match.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -339,6 +340,11 @@ pub enum Request {
     ListDir { root: PathBuf, path: String, ignored: bool },
     /// → `Vec<String>`: files under a folder outside git, for Quick Open (scry.md 9.4)
     Walk { root: PathBuf, cap: usize },
+    /// → `SearchResult`: the query across the root's files (scry.md 6.8); `files` limits it to
+    /// those (relative paths), else they're listed as Quick Open lists them
+    Search { root: PathBuf, files: Option<Vec<String>>, query: Query, include: String, exclude: String, cap: usize },
+    /// → `usize`: replaces the matches at `ranges` in a file (an absolute path) that still match
+    ReplaceInFile { path: PathBuf, query: Query, ranges: Vec<std::ops::Range<usize>>, replacement: String },
     /// → `Vec<Commit>`
     Log { root: PathBuf },
     /// → `Vec<Change>`
@@ -566,6 +572,8 @@ mod tests {
             Request::TerminalSpawn { root: root.clone(), cwd: Some(root.join("src")), size: (80, 24), agent: Some("claude".into()) },
             Request::Discover { path: root.clone() },
             Request::Walk { root: root.clone(), cap: 20_000 },
+            Request::Search { root: root.clone(), files: None, query: Query { text: "x".into(), regex: true, ..Default::default() }, include: "*.rs".into(), exclude: String::new(), cap: 100 },
+            Request::ReplaceInFile { path: root.join("a"), query: Query::default(), ranges: vec![0..1], replacement: "y".into() },
             Request::TerminalAttach { id: 1 },
             Request::TerminalResize { id: 1, size: (100, 30) },
             Request::TerminalKill { id: 1 },

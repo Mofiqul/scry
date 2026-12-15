@@ -25,6 +25,8 @@ use crate::editor_groups::{Axis, Direction, DropZone, Edges, Floating, Group, Gr
 use crate::explorer::{Explorer, ExplorerEvent};
 use crate::file_editor::{FileEditor, FileEditorEvent};
 use crate::lsp::{LspEvent, LspManager};
+use crate::problems::{ProblemsEvent, ProblemsPanel};
+use crate::search_view::{SearchEvent, SearchView};
 use crate::quick_open::{QuickOpen, QuickOpenEvent};
 use crate::file_list::{CommitMode, FileList, FileListEvent, status_color};
 use crate::icons::{self, icon};
@@ -57,6 +59,8 @@ impl DiffMode {
 enum Divider {
     Files,
     Agent,
+    /// The line above the bottom panel (spec 5.4).
+    Panel,
 }
 
 /// The line between two panes (spec 4.3); a wider grab area over it resizes them (5.4).
@@ -66,6 +70,9 @@ const MAX_FILES: f32 = 600.0;
 const MIN_AGENT: f32 = 220.0;
 const MAX_AGENT: f32 = 900.0;
 const MIN_DIFF: f32 = 360.0;
+/// The bottom panel's height (spec 4.3), and the editor area it always leaves above it.
+const MIN_PANEL: f32 = 90.0;
+const MIN_EDITOR_HEIGHT: f32 = 150.0;
 const STATUS_BAR_HEIGHT: f32 = 24.0;
 /// Height of the title row under a side card's tab bar.
 const TITLE_ROW_HEIGHT: f32 = 30.0;
@@ -152,6 +159,28 @@ impl Render for DragPill {
 pub enum LeftView {
     Explorer,
     SourceControl,
+    /// Search across the project (spec 6.8).
+    Search,
+}
+
+impl LeftView {
+    /// Its place among the side pane's tabs (spec 6.1).
+    pub fn index(self) -> usize {
+        match self {
+            LeftView::Explorer => 0,
+            LeftView::SourceControl => 1,
+            LeftView::Search => 2,
+        }
+    }
+
+    /// Its name in the session.
+    fn key(self) -> &'static str {
+        match self {
+            LeftView::Explorer => "explorer",
+            LeftView::SourceControl => "source-control",
+            LeftView::Search => "search",
+        }
+    }
 }
 
 /// The file watcher's state, shown in the status bar.
@@ -184,10 +213,17 @@ pub struct Project {
     pub show_agent: bool,
     files_width: f32,
     agent_width: f32,
+    /// The bottom panel under the editor (Problems, spec 4.3, 11.9): shown, and its height.
+    pub show_panel: bool,
+    panel_height: f32,
+    pub problems: Entity<ProblemsPanel>,
     dragging: Option<Divider>,
     pub file_list: Entity<FileList>,
     pub explorer: Entity<Explorer>,
     pub left_view: LeftView,
+    /// The Search view (spec 6.8), and the search running for it.
+    pub search: Entity<SearchView>,
+    _search_task: Option<Task<()>>,
     /// The tabs (spec 9.8), each a split tree of panes, and the one on screen.
     pub spaces: Vec<Space>,
     pub active_space: usize,
@@ -256,6 +292,14 @@ pub struct Project {
 
 impl Project {
     pub fn new(backend: Backend, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let lsp = {
+            let watched = backend.git_root().is_some_and(|repo| backend.root().starts_with(repo));
+            cx.new(|_| LspManager::new(backend.clone(), watched))
+        };
+        let problems = {
+            let (lsp, root) = (lsp.clone(), backend.root().to_path_buf());
+            cx.new(|cx| ProblemsPanel::new(lsp, root, cx))
+        };
         let mut project = Self {
             backend: backend.clone(),
             repo: backend.git_root().map(|root| backend.at(root)),
@@ -272,10 +316,15 @@ impl Project {
             show_agent: false,
             files_width: 280.0,
             agent_width: 400.0,
+            show_panel: false,
+            panel_height: 200.0,
+            problems,
             dragging: None,
             file_list: cx.new(FileList::new),
             explorer: cx.new(|cx| Explorer::new(backend.clone(), cx)),
             left_view: LeftView::SourceControl,
+            search: cx.new(SearchView::new),
+            _search_task: None,
             spaces: Vec::new(),
             active_space: 0,
             next_space: 0,
@@ -297,10 +346,7 @@ impl Project {
             last_terminal: None,
             focus_seen: None,
             _cwd_task: None,
-            lsp: {
-                let watched = backend.git_root().is_some_and(|repo| backend.root().starts_with(repo));
-                cx.new(|_| LspManager::new(backend.clone(), watched))
-            },
+            lsp,
             window: window.window_handle(),
             refreshing: false,
             refresh_again: false,
@@ -376,6 +422,31 @@ impl Project {
                 let applied = this.apply_workspace_edit(edit, *encoding, window, cx);
                 if let Some((key, id)) = reply {
                     this.lsp.read(cx).respond(key, id.clone(), applied);
+                }
+            }
+        })
+        .detach();
+        cx.subscribe_in(&project.search, window, |this, _, event, window, cx| match event {
+            SearchEvent::Run { query, include, exclude } => this.run_search(query.clone(), include.clone(), exclude.clone(), cx),
+            SearchEvent::Open { path, range, focus } => {
+                this.open_file_tab(path.clone(), !*focus, None, *focus, window, cx);
+                if let Some(editor) = this.file_editor_at(path) {
+                    let range = range.clone();
+                    editor.update(cx, |e, cx| e.select_range(range, window, cx));
+                }
+            }
+            SearchEvent::Replace { files, query, replacement, confirm } => {
+                this.replace_search_matches(files.clone(), query.clone(), replacement.clone(), *confirm, window, cx)
+            }
+            SearchEvent::Leave => this.focus_editor_area(window, cx),
+        })
+        .detach();
+        cx.subscribe_in(&project.problems, window, |this, _, event, window, cx| match event {
+            ProblemsEvent::Open { path, line, character, focus } => this.open_problem(path, *line, *character, *focus, window, cx),
+            ProblemsEvent::Leave => this.focus_editor_area(window, cx),
+            ProblemsEvent::Close => {
+                if this.show_panel {
+                    this.toggle_panel(window, cx);
                 }
             }
         })
@@ -2377,9 +2448,13 @@ impl Project {
             show_files: self.show_files,
             show_agent: self.show_agent,
             files_width: self.files_width,
+            show_panel: self.show_panel,
+            panel_height: self.panel_height,
             agent_width: self.agent_width,
             tree: self.file_list.read(cx).is_tree(),
             explorer: self.left_view == LeftView::Explorer,
+            left_view: Some(self.left_view.key().to_string()),
+            search: self.search.read(cx).fields(cx),
             files: Vec::new(),
             active_file: None,
             recent: self.recent_files.clone(),
@@ -2436,11 +2511,21 @@ impl Project {
         // A panel set aside stays closed (spec Article 14).
         self.show_agent = state.show_agent && crate::agent_panel::AGENT_PANEL;
         self.files_width = state.files_width.clamp(MIN_FILES, MAX_FILES);
+        self.show_panel = state.show_panel;
+        self.panel_height = state.panel_height.max(MIN_PANEL);
         self.agent_width = state.agent_width.clamp(MIN_AGENT, MAX_AGENT);
         self.agent_panel.update(cx, |p, cx| p.restore_threads(&state.agent_thread_ids, &state.agent_threads, state.active_agent_thread, window, cx));
         self.set_diff_mode(if state.inline { DiffMode::Inline } else { DiffMode::SideBySide }, cx);
         self.file_list.update(cx, |list, cx| list.set_tree(state.tree, cx));
-        self.set_left_view(if state.explorer { LeftView::Explorer } else { LeftView::SourceControl }, cx);
+        let view = match state.left_view.as_deref() {
+            Some("search") => LeftView::Search,
+            Some("explorer") => LeftView::Explorer,
+            Some("source-control") => LeftView::SourceControl,
+            _ if state.explorer => LeftView::Explorer,
+            _ => LeftView::SourceControl,
+        };
+        self.set_left_view(view, cx);
+        self.search.update(cx, |search, cx| search.restore(&state.search, cx));
         let (spaces, active_space) = state.spaces_or_migrated();
         // Start over; terminals already open stay open, in the saved terminal panes in order, and
         // the rest each in a tab of its own.
@@ -2734,7 +2819,123 @@ impl Project {
         match self.left_view {
             LeftView::Explorer => self.explorer.update(cx, |v, cx| v.focus(window, cx)),
             LeftView::SourceControl => self.file_list.update(cx, |v, cx| v.focus_list(window, cx)),
+            LeftView::Search => self.search.update(cx, |v, cx| v.focus_query(None, window, cx)),
         }
+    }
+
+    /// ⇧⌘F: the Search view, its query filled with the active editor's selection (spec 6.8).
+    pub fn show_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let seed = self.active_file_editor().and_then(|e| e.read(cx).selected_line_text(cx));
+        self.set_left_view(LeftView::Search, cx);
+        self.show_files = true;
+        self.search.update(cx, |v, cx| v.focus_query(seed, window, cx));
+        cx.notify();
+    }
+
+    /// Runs the Search view's query on the project's files (on the server for a remote one); an
+    /// open file with unsaved changes is searched in its editor's text instead.
+    fn run_search(&mut self, query: scry_core::search::Query, include: String, exclude: String, cx: &mut Context<Self>) {
+        use scry_core::search;
+        if query.is_empty() {
+            self._search_task = None;
+            self.search.update(cx, |v, cx| v.set_result(&query, Ok(search::SearchResult::default()), cx));
+            return;
+        }
+        let unsaved: Vec<(String, String)> = self
+            .file_editors()
+            .filter(|e| e.read(cx).is_dirty())
+            .map(|e| (self.project_path(e.read(cx).abs_path()), e.read(cx).text(cx)))
+            .collect();
+        let task = self.backend.search(None, query.clone(), include.clone(), exclude.clone(), search::MAX_MATCHES);
+        self._search_task = Some(cx.spawn(async move |this, cx| {
+            let result = task.await.map(|mut result| {
+                if let Ok(re) = query.compile() {
+                    for (path, text) in &unsaved {
+                        result.files.retain(|f| f.path != *path);
+                        if search::path_included(path, &include, &exclude) {
+                            let matches = search::matches_in_text(&re, text, search::MAX_MATCHES);
+                            if !matches.is_empty() {
+                                result.files.push(search::FileMatches { path: path.clone(), matches });
+                            }
+                        }
+                    }
+                    result.files.sort_by(|a, b| a.path.cmp(&b.path));
+                }
+                result
+            });
+            this.update(cx, |this, cx| this.search.update(cx, |v, cx| v.set_result(&query, result, cx))).ok();
+        }));
+    }
+
+    /// Replaces Search matches (spec 6.8): Replace All asks first. Open files get the change
+    /// unsaved, one undo step each; the others are written to disk. Then it searches again.
+    fn replace_search_matches(
+        &mut self,
+        files: Vec<(String, Vec<std::ops::Range<usize>>)>,
+        query: scry_core::search::Query,
+        replacement: String,
+        confirm: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !confirm {
+            self.do_replace_search_matches(files, query, replacement, window, cx);
+            return;
+        }
+        let total: usize = files.iter().map(|(_, ranges)| ranges.len()).sum();
+        let plural = |n: usize, word: &str| if n == 1 { format!("1 {word}") } else { format!("{n} {word}s") };
+        let title = format!("Replace {} in {} with “{replacement}”?", plural(total, "match"), plural(files.len(), "file"));
+        let detail = "Files that aren’t open are saved; open files keep the change unsaved.";
+        let answer = window.prompt(gpui::PromptLevel::Warning, &title, Some(detail), &["Replace", "Cancel"], cx);
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await == Ok(0) {
+                this.update_in(cx, |this, window, cx| this.do_replace_search_matches(files, query, replacement, window, cx)).ok();
+            }
+        })
+        .detach();
+    }
+
+    fn do_replace_search_matches(
+        &mut self,
+        files: Vec<(String, Vec<std::ops::Range<usize>>)>,
+        query: scry_core::search::Query,
+        replacement: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (mut replaced, mut changed) = (0, 0);
+        let mut writes = Vec::new();
+        for (path, ranges) in files {
+            if let Some(editor) = self.file_editor_at(&path) {
+                let n = editor.update(cx, |e, cx| e.replace_matches(&query, &ranges, &replacement, window, cx));
+                replaced += n;
+                changed += usize::from(n > 0);
+            } else {
+                writes.push(self.backend.replace_in_file(self.abs_path(&path), query.clone(), ranges, replacement.clone()));
+            }
+        }
+        cx.spawn(async move |this, cx| {
+            let mut errors = Vec::new();
+            for write in writes {
+                match write.await {
+                    Ok(n) => {
+                        replaced += n;
+                        changed += usize::from(n > 0);
+                    }
+                    Err(e) => errors.push(e),
+                }
+            }
+            this.update(cx, |this, cx| {
+                let plural = |n: usize, word: &str| if n == 1 { format!("1 {word}") } else { format!("{n} {word}s") };
+                match errors.first() {
+                    Some(error) => this.show_message(format!("Replaced {} in {}; {error}", plural(replaced, "match"), plural(changed, "file")), true, cx),
+                    None => this.show_message(format!("Replaced {} in {}", plural(replaced, "match"), plural(changed, "file")), false, cx),
+                }
+                this.search.update(cx, |v, cx| v.run(cx));
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Switches the side pane (its tabs, ⇧⌘E / ⌃⇧G), showing it if hidden, and focuses its list.
@@ -2771,7 +2972,7 @@ impl Project {
     /// ⌘B: shows or hides the left pane. Hiding it while it has focus moves focus to the editor.
     pub fn toggle_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let had_focus = self.show_files
-            && (self.file_list.read(cx).contains_focus(window, cx) || self.explorer.read(cx).is_focused(window));
+            && (self.file_list.read(cx).contains_focus(window, cx) || self.explorer.read(cx).is_focused(window) || self.search.read(cx).contains_focus(window, cx));
         let width = f32::from(window.viewport_size().width);
         if crate::motion::enabled(cx) {
             self.files_motion = Some((self.files_drawn(width), crate::motion::Motion::new(crate::motion::PANE)));
@@ -2781,6 +2982,41 @@ impl Project {
             self.focus_editor_area(window, cx);
         }
         cx.notify();
+    }
+
+    /// ⌘J: shows or hides the bottom panel (spec 5.2). Hiding it while it has focus moves focus to
+    /// the editor.
+    pub fn toggle_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let had_focus = self.show_panel && self.problems.read(cx).contains_focus(window, cx);
+        self.show_panel = !self.show_panel;
+        if had_focus {
+            self.focus_editor_area(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// ⇧⌘M, or the status bar's counts: the panel with Problems focused (spec 11.9).
+    pub fn show_problems(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_panel = true;
+        self.problems.update(cx, |p, cx| p.focus_list(window, cx));
+        cx.notify();
+    }
+
+    /// A diagnostic from Problems: its file at its place; `focus` moves focus there too.
+    fn open_problem(&mut self, path: &std::path::Path, line: u32, character: u32, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let path = self.project_path(path);
+        self.open_file_tab(path.clone(), !focus, None, focus, window, cx);
+        if let Some(editor) = self.file_editor_at(&path) {
+            editor.update(cx, |e, cx| e.go_to(line as usize, character as usize, window, cx));
+        }
+    }
+
+    /// F8 / ⇧F8: the next / previous diagnostic in the active file (spec 11.3).
+    pub fn go_to_problem(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.active_file_editor() else { return };
+        if !editor.update(cx, |e, cx| e.go_to_diagnostic(forward, 1, window, cx)) {
+            self.show_message("No diagnostics in this file".into(), false, cx);
+        }
     }
 
     /// Whether the left pane is on screen in a window `width` wide: shown, and not collapsed
@@ -2944,6 +3180,13 @@ impl Project {
         let x = f32::from(event.position.x);
         let width = f32::from(window.viewport_size().width);
         match divider {
+            Divider::Panel => {
+                // The panel's bottom is the status bar's top.
+                let height = f32::from(window.viewport_size().height);
+                let bottom = height - STATUS_BAR_HEIGHT;
+                let max = (height - MIN_EDITOR_HEIGHT).max(MIN_PANEL);
+                self.panel_height = (bottom - f32::from(event.position.y) - DIVIDER).clamp(MIN_PANEL, max);
+            }
             Divider::Files => {
                 let agent = if self.show_agent { self.agent_width + DIVIDER } else { 0.0 };
                 // The side pane is at the window's right edge.
@@ -3004,7 +3247,23 @@ impl Render for Project {
         let dragging = self.dragging;
         // The editor area, the agent panel, then the side pane (Explorer / Source Control) at the
         // right edge (spec 6.1).
-        let mut cards = div().flex().flex_row().flex_1().min_h_0().child(self.render_editor_area(&theme, cx));
+        // The editor area, with the bottom panel under it (spec 4.3).
+        let height = f32::from(window.viewport_size().height);
+        let panel_height = self.panel_height.min((height - MIN_EDITOR_HEIGHT).max(MIN_PANEL));
+        let editor_column = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .child(self.render_editor_area(&theme, cx))
+            .when(self.show_panel, |d| {
+                d.child(hdivider("panel-divider", dragging == Some(Divider::Panel), &theme, cx.listener(|this, _: &MouseDownEvent, _, _| {
+                    this.dragging = Some(Divider::Panel)
+                })))
+                .child(div().flex().flex_col().flex_none().h(px(panel_height)).w_full().overflow_hidden().child(cached(self.problems.clone())))
+            });
+        let mut cards = div().flex().flex_row().flex_1().min_h_0().child(editor_column);
         if show_agent {
             cards = cards
                 .child(divider("agent-divider", dragging == Some(Divider::Agent), &theme, cx.listener(|this, _: &MouseDownEvent, _, _| {
@@ -3067,6 +3326,13 @@ impl Project {
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_tree_view(cx)));
                 card.child(title_row(theme, "Source Control", vec![toggle.into_any_element(), icon_button(theme, icons::ELLIPSIS, true)]))
                     .child(cached(self.file_list.clone()))
+            }
+            LeftView::Search => {
+                let refresh = div()
+                    .id("search-refresh")
+                    .child(icon_button(theme, icons::REFRESH, true))
+                    .on_click(cx.listener(|this, _, _, cx| this.search.update(cx, |v, cx| v.run(cx))));
+                card.child(title_row(theme, "Search", vec![refresh.into_any_element()])).child(cached(self.search.clone()))
             }
         }
     }
@@ -3690,17 +3956,25 @@ impl Project {
                 // A file tab: its path and the cursor, VS Code's `Ln, Col`.
                 Some(EditorItem::File(editor)) => {
                     let editor = editor.read(cx);
-                    let cursor = editor.cursor(cx).map(|(line, column)| format!("Ln {line}, Col {column}")).unwrap_or_default();
+                    // "3 of 12" while finding (spec 4.8, 9.9), else `Ln, Col`.
+                    let cursor = editor.find_label(cx).or_else(|| editor.cursor(cx).map(|(line, column)| format!("Ln {line}, Col {column}"))).unwrap_or_default();
                     let lsp = self.lsp.read(cx);
                     let server = lsp.status(&scry_core::lsp::file_uri(editor.abs_path()));
                     let (errors, warnings) = lsp.counts();
                     d.when(errors + warnings > 0, |d| {
+                        // Clicking the counts opens Problems (spec 4.8, 11.9).
                         d.child(
                             div()
+                                .id("problem-counts")
                                 .flex()
                                 .gap_1()
-                                .child(div().text_color(if errors > 0 { theme.git_deleted } else { theme.description }).child(format!("⊗ {errors}")))
-                                .child(div().text_color(if warnings > 0 { theme.git_modified } else { theme.description }).child(format!("⚠ {warnings}"))),
+                                .px_1()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.button_hover_bg))
+                                .child(div().text_color(if errors > 0 { theme.diagnostic_error } else { theme.description }).child(format!("⊗ {errors}")))
+                                .child(div().text_color(if warnings > 0 { theme.diagnostic_warning } else { theme.description }).child(format!("⚠ {warnings}")))
+                                .on_click(cx.listener(|this, _, window, cx| this.show_problems(window, cx))),
                         )
                     })
                     .child(editor.path.clone())
@@ -3829,6 +4103,35 @@ fn divider(
         .child(highlight)
         .on_mouse_down(MouseButton::Left, on_down);
     div().relative().flex_none().w(px(DIVIDER)).h_full().bg(theme.card_border).child(gpui::deferred(grab))
+}
+
+/// The line above the bottom panel (spec 4.3), its grab area resizing it (5.4).
+fn hdivider(
+    id: &'static str,
+    dragging: bool,
+    theme: &Theme,
+    on_down: impl Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    let highlight = div()
+        .h(px(1.))
+        .w_full()
+        .when(dragging, |d| d.bg(theme.focus_border))
+        .group_hover(id, |s| s.bg(theme.focus_border));
+    let grab = div()
+        .id(id)
+        .group(id)
+        .absolute()
+        .left_0()
+        .right_0()
+        .top(px(-(SASH - DIVIDER) / 2.))
+        .h(px(SASH))
+        .flex()
+        .flex_col()
+        .justify_center()
+        .cursor_row_resize()
+        .child(highlight)
+        .on_mouse_down(MouseButton::Left, on_down);
+    div().relative().flex_none().h(px(DIVIDER)).w_full().bg(theme.card_border).child(gpui::deferred(grab))
 }
 
 /// A child view that GPUI redraws only when it notifies (its previous layout and paint are reused
@@ -3982,6 +4285,48 @@ mod tests {
         let file = vcx.update(|_, cx| project.read(cx).space().layout.groups()[2]);
         vcx.update(|window, cx| project.update(cx, |p, cx| p.close_tab(file, 0, window, cx)));
         assert_eq!(pane_keys(&project, &mut vcx)[0].len(), 3);
+        drop(vcx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Search across the project (spec 6.8): an open file's unsaved text is searched, Replace All
+    /// leaves open files unsaved and writes the others.
+    #[gpui::test]
+    fn search_and_replace_across_files(cx: &mut TestAppContext) {
+        let (project, mut vcx, dir) = project(cx, "search");
+        std::fs::write(dir.join("a.rs"), "let foo = 1;\n").unwrap();
+        std::fs::write(dir.join("b.rs"), "foo(foo)\n").unwrap();
+        std::fs::write(dir.join("c.txt"), "nothing\n").unwrap();
+        vcx.update(|window, cx| project.update(cx, |p, cx| p.open_file_tab("a.rs".into(), false, None, false, window, cx)));
+        // a.rs, open with unsaved changes: its editor's text is what's searched.
+        let a = vcx.update(|_, cx| project.read(cx).file_editor_at("a.rs").unwrap());
+        vcx.update(|window, cx| {
+            a.update(cx, |e, cx| {
+                let state = e.state_entity().unwrap();
+                state.update(cx, |s, cx| s.set_value("let foo = foo;\n", window, cx));
+                e.set_dirty_for_test(true);
+            })
+        });
+        vcx.update(|window, cx| project.update(cx, |p, cx| p.show_search(window, cx)));
+        let search = vcx.update(|_, cx| project.read(cx).search.clone());
+        vcx.update(|window, cx| search.update(cx, |v, cx| {
+            v.focus_query(Some("foo".into()), window, cx);
+            v.run(cx);
+        }));
+        vcx.run_until_parked();
+        let found = |vcx: &mut VisualTestContext| {
+            vcx.update(|_, cx| search.read(cx).result_for_test().files.iter().map(|f| (f.path.clone(), f.matches.len())).collect::<Vec<_>>())
+        };
+        assert_eq!(found(&mut vcx), [("a.rs".to_string(), 2), ("b.rs".to_string(), 2)]);
+
+        let files = vcx.update(|_, cx| search.read(cx).all_matches_for_test());
+        let query = vcx.update(|_, cx| search.read(cx).query(cx));
+        vcx.update(|window, cx| project.update(cx, |p, cx| p.do_replace_search_matches(files, query, "bar".into(), window, cx)));
+        vcx.run_until_parked();
+        assert_eq!(std::fs::read_to_string(dir.join("b.rs")).unwrap(), "bar(bar)\n", "a file that isn't open is written");
+        assert_eq!(std::fs::read_to_string(dir.join("a.rs")).unwrap(), "let foo = 1;\n", "an open one isn't saved");
+        assert_eq!(vcx.update(|_, cx| a.read(cx).text(cx)), "let bar = bar;\n");
+        assert!(found(&mut vcx).is_empty(), "searched again");
         drop(vcx);
         let _ = std::fs::remove_dir_all(&dir);
     }

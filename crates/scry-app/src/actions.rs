@@ -50,8 +50,38 @@ actions!(
         FocusGroupUp,
         FocusGroupDown,
         SelectColorTheme,
+        TogglePanel,
+        ShowProblems,
+        NextProblem,
+        PreviousProblem,
+        ShowSearch,
     ]
 );
+
+// Find / replace in a file (key contexts "FileEditor", "FindBar"; spec 9.9).
+actions!(
+    find,
+    [
+        FindInFile,
+        FindReplaceInFile,
+        FindNext,
+        FindPrevious,
+        SelectAllMatches,
+        ReplaceMatch,
+        ReplaceAllMatches,
+        CloseFind,
+        ToggleMatchCase,
+        ToggleWholeWord,
+        ToggleRegex,
+        SwitchFindField,
+    ]
+);
+
+// The Search view (key contexts "SearchView", "Search" for its results; spec 6.8).
+actions!(search, [LeaveSearch, AcceptSearch]);
+
+// Problems (key context "Problems"; spec 11.9).
+actions!(problems, [LeaveProblems]);
 
 // Quick Open's box (key context "QuickOpen").
 actions!(quick_open, [SelectNextResult, SelectPreviousResult, ConfirmResult, DismissQuickOpen]);
@@ -166,6 +196,67 @@ pub fn bind_keys(cx: &mut App) {
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-b", ToggleFileList, Some("!Terminal")),
         KeyBinding::new("cmd-shift-e", ShowExplorer, None),
+        // The bottom panel and Problems (spec 5.2, 11.9); next / previous diagnostic (11.3).
+        KeyBinding::new("cmd-j", TogglePanel, None),
+        KeyBinding::new("cmd-shift-m", ShowProblems, None),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-j", TogglePanel, Some("!Terminal")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-m", ShowProblems, None),
+        KeyBinding::new("f8", NextProblem, None),
+        // Search (spec 6.8): over GPUI Kit's own ⌘⇧F (its replace panel) in its inputs too.
+        KeyBinding::new("cmd-shift-f", ShowSearch, None),
+        KeyBinding::new("cmd-shift-f", ShowSearch, Some("Input")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-f", ShowSearch, None),
+        // Find / replace in a file (spec 9.9): over the kit's ⌘F in the editor.
+        KeyBinding::new("cmd-f", FindInFile, Some("FileEditor > Input")),
+        KeyBinding::new("cmd-f", FindInFile, Some("FindBar")),
+        KeyBinding::new("alt-cmd-f", FindReplaceInFile, Some("FileEditor")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-h", FindReplaceInFile, Some("FileEditor")),
+        KeyBinding::new("f3", FindNext, Some("FileEditor")),
+        KeyBinding::new("shift-f3", FindPrevious, Some("FileEditor")),
+        KeyBinding::new("cmd-g", FindNext, Some("FileEditor")),
+        KeyBinding::new("cmd-shift-g", FindPrevious, Some("FileEditor")),
+        KeyBinding::new("enter", FindNext, Some("FindQuery")),
+        KeyBinding::new("shift-enter", FindPrevious, Some("FindQuery")),
+        KeyBinding::new("enter", ReplaceMatch, Some("FindReplaceField")),
+        KeyBinding::new("cmd-enter", ReplaceAllMatches, Some("FindBar")),
+        KeyBinding::new("alt-enter", SelectAllMatches, Some("FindBar")),
+        KeyBinding::new("escape", CloseFind, Some("FindBar")),
+        KeyBinding::new("tab", SwitchFindField, Some("FindBar")),
+        KeyBinding::new("shift-tab", SwitchFindField, Some("FindBar")),
+        KeyBinding::new("alt-cmd-c", ToggleMatchCase, Some("FindBar")),
+        KeyBinding::new("alt-cmd-w", ToggleWholeWord, Some("FindBar")),
+        KeyBinding::new("alt-cmd-r", ToggleRegex, Some("FindBar")),
+        // The Search view (spec 6.8).
+        KeyBinding::new("enter", AcceptSearch, Some("SearchQuery")),
+        KeyBinding::new("enter", AcceptSearch, Some("SearchField")),
+        KeyBinding::new("cmd-enter", ReplaceAllMatches, Some("SearchView")),
+        KeyBinding::new("escape", LeaveSearch, Some("SearchView")),
+        KeyBinding::new("alt-cmd-c", ToggleMatchCase, Some("SearchView")),
+        KeyBinding::new("alt-cmd-w", ToggleWholeWord, Some("SearchView")),
+        KeyBinding::new("alt-cmd-r", ToggleRegex, Some("SearchView")),
+        KeyBinding::new("down", SelectNext, Some("Search")),
+        KeyBinding::new("up", SelectPrevious, Some("Search")),
+        KeyBinding::new("home", SelectFirst, Some("Search")),
+        KeyBinding::new("end", SelectLast, Some("Search")),
+        KeyBinding::new("left", Collapse, Some("Search")),
+        KeyBinding::new("right", Expand, Some("Search")),
+        KeyBinding::new("space", ToggleGroup, Some("Search")),
+        KeyBinding::new("enter", OpenSelected, Some("Search")),
+        KeyBinding::new("shift-f8", PreviousProblem, None),
+        KeyBinding::new("down", SelectNext, Some("Problems")),
+        KeyBinding::new("up", SelectPrevious, Some("Problems")),
+        KeyBinding::new("home", SelectFirst, Some("Problems")),
+        KeyBinding::new("end", SelectLast, Some("Problems")),
+        KeyBinding::new("left", Collapse, Some("Problems")),
+        KeyBinding::new("right", Expand, Some("Problems")),
+        KeyBinding::new("space", ToggleGroup, Some("Problems")),
+        KeyBinding::new("enter", OpenSelected, Some("Problems")),
+        KeyBinding::new("/", FocusFilter, Some("Problems")),
+        KeyBinding::new("escape", LeaveProblems, Some("Problems")),
         KeyBinding::new("ctrl-shift-g", ShowSourceControl, None),
         KeyBinding::new("ctrl-cmd-1", ShowSideBySide, None),
         KeyBinding::new("ctrl-cmd-2", ShowInline, None),
@@ -239,7 +330,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("space", ToggleGroup, Some("FileList")),
         KeyBinding::new("enter", OpenSelected, Some("FileList")),
         KeyBinding::new("/", FocusFilter, Some("FileList")),
-        KeyBinding::new("cmd-f", FocusFilter, None),
+        // Not in a file editor: a context-free binding matches at the deepest depth and,
+        // added later, would beat the editor's ⌘F find above.
+        KeyBinding::new("cmd-f", FocusFilter, Some("!FileEditor && !FindBar")),
         // Diff: next/previous change (`]c` `[c`; VS Code's F7 / ⇧F7 from anywhere).
         KeyBinding::new("] c", NextChange, Some("DiffView && !ext_keys")),
         KeyBinding::new("[ c", PreviousChange, Some("DiffView && !ext_keys")),
@@ -261,5 +354,29 @@ pub fn bind_keys(cx: &mut App) {
             #[cfg(not(target_os = "macos"))]
             KeyBinding::new("ctrl-alt-b", ToggleAgentPanel, Some("!Terminal")),
         ]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{Action, KeyContext, Keystroke};
+
+    /// The action ⌘F runs first with focus inside the given contexts (outermost first).
+    fn cmd_f_in(cx: &mut gpui::TestAppContext, stack: &[&str]) -> &'static str {
+        cx.update(|cx| {
+            bind_keys(cx);
+            let contexts: Vec<KeyContext> = stack.iter().map(|c| KeyContext::parse(c).unwrap()).collect();
+            let (bindings, _) =
+                cx.key_bindings().borrow().bindings_for_input(&[Keystroke::parse("cmd-f").unwrap()], &contexts);
+            bindings.first().map(|b| b.action().name()).unwrap_or("")
+        })
+    }
+
+    #[gpui::test]
+    fn cmd_f_finds_in_the_editor_and_filters_elsewhere(cx: &mut gpui::TestAppContext) {
+        assert_eq!(cmd_f_in(cx, &["Workspace", "FileEditor", "Input"]), FindInFile.name());
+        assert_eq!(cmd_f_in(cx, &["Workspace", "FileEditor", "FindBar"]), FindInFile.name());
+        assert_eq!(cmd_f_in(cx, &["Workspace", "FileList"]), FocusFilter.name());
     }
 }

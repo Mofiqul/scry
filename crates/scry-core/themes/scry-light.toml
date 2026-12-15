@@ -53,6 +53,8 @@ cursor_line_bg = "#eaeaea66"
 live = "#388a34"
 link = "#006ab1"
 match_highlight = "#0066bf"
+find_match_bg = "#ea5c0055"
+find_match_current_bg = "#a8ac94"
 symbol_method = "#652d90"
 symbol_variable = "#007acc"
 symbol_class = "#d67e00"
@@ -123,6 +125,12 @@ modified = "#667309"
 added = "#587c0c"
 deleted = "#ad0707"
 conflict = "#ad0707"
+
+[diagnostics]
+error = "#e51400"
+warning = "#bf8803"
+info = "#1a85ff"
+hint = "#6c6c6c"
 
 [vim]
 normal = "#0069cc"

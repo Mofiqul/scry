@@ -291,6 +291,8 @@ impl State {
             Effect::Hover => host::execute("editor.hover", &[]),
             Effect::Rename => host::execute("editor.rename", &[]),
             Effect::CodeActions => host::execute("editor.code-actions", &[]),
+            Effect::NextDiagnostic(count) => host::execute("editor.next-diagnostic", &[count.to_string()]),
+            Effect::PreviousDiagnostic(count) => host::execute("editor.previous-diagnostic", &[count.to_string()]),
             // Diff-only effects.
             Effect::NextChange(_)
             | Effect::PreviousChange(_)
@@ -414,7 +416,9 @@ impl State {
             | Effect::GoToDefinition
             | Effect::Hover
             | Effect::Rename
-            | Effect::CodeActions => {}
+            | Effect::CodeActions
+            | Effect::NextDiagnostic(_)
+            | Effect::PreviousDiagnostic(_) => {}
         }
     }
 

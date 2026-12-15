@@ -440,6 +440,10 @@ other and the window's edges, square-cornered and separated only by 1 px lines i
 colour (`#2a2b2c` dark, `#e5e5e6` light), then a line and the status bar. The panes are still
 called cards elsewhere in this spec. The lines between panes are the resize handles (5.4).
 
+Under the editor area (only the editor: the side and agent panes stay full height) the **bottom
+panel** opens, like VS Code's panel, separated by a 1 px line: it holds Problems (11.9). Hidden
+until opened.
+
 ### 4.4 Title bar
 
 Scry's own title bar, like VS Code's custom title bar on macOS but 40 px tall: a transparent
@@ -532,7 +536,7 @@ one per project. From left to right:
 - Branch with ahead/behind counts against upstream (↑ ahead, ↓ behind); a detached HEAD shows the
   short SHA
 - Change counts by status (M / A / D / U / conflicts) in the status colors
-- Language server state and ⊗ errors ⚠ warnings (11.8)
+- Language server state and ⊗ errors ⚠ warnings (11.8); clicking the counts opens Problems (11.9)
 - The active file's path and position: `Ln 13` in a diff, `Ln, Col` in a file tab; "n of m"
   while searching
 - Diff mode: Side by Side / Inline; clicking it switches
@@ -587,6 +591,8 @@ while the panel is set aside, Article 14.)
 - Hiding the pane that has keyboard focus moves focus to the editor area (the active tab), so keys
   keep going somewhere visible; showing a pane doesn't take focus
 - Which panes are shown is kept per project in the session (3.4)
+- `⌘J` (`ctrl-j`) shows or hides the bottom panel (4.3), as in VS Code; `⇧⌘M` (`ctrl-shift-m`)
+  shows it and focuses Problems (11.9)
 - On Linux / Windows, `ctrl-b` typed in a vim-mode editor stays vim's (page up), and the terminal
   keeps it (tmux and shells use it): toggle from another pane or the title bar there
 
@@ -607,6 +613,7 @@ while the panel is set aside, Article 14.)
 - All three panes resize by dragging the lines between them (a 5 px grab area, the focus colour
   on hover and while dragging, like the sashes between panes, 9.8); sizes are saved per project
 - Panes in a tab resize by dragging the sashes between them (9.8)
+- The bottom panel resizes by dragging the line above it; its height is saved per project
 - Narrow windows: the agent panel collapses first, then the file list
 
 ---
@@ -621,11 +628,11 @@ close (they follow the live status).
 
 ### 6.1 Side pane tabs
 
-The side pane (Explorer / Source Control) is at the window's right. Its Explorer and Source
-Control tabs are a small pill group (4.6) of icons alone (Codicons `files` and `source-control`),
-in the title bar (4.4) above the pane while it's shown, fading with it as it grows or shrinks. The
-choice is kept per project (Source Control by default); `⇧⌘E` shows the Explorer, `⌃⇧G` Source
-Control, each focusing its list (and showing the pane when it's hidden).
+The side pane (Explorer / Source Control / Search) is at the window's right. Its tabs are a small
+pill group (4.6) of icons alone (Codicons `files`, `source-control` and `search`), in the title bar
+(4.4) above the pane while it's shown, fading with it as it grows or shrinks. The choice is kept
+per project (Source Control by default); `⇧⌘E` shows the Explorer, `⌃⇧G` Source Control, `⇧⌘F`
+Search (6.8), each focusing its list or field (and showing the pane when it's hidden).
 
 ### 6.2 Changes list
 
@@ -705,6 +712,32 @@ with them (its header stays when collapsed), titled "Graph" with a refresh butto
 - Clicking a commit expands it to the files it changed (against its first parent; icon, name,
   dimmed folder, status letter); clicking a file opens a read-only diff tab of it at that commit,
   titled `name (abc1234)`
+
+### 6.8 Search
+
+VS Code's Search view, the side pane's third tab: text across the project's files.
+- `⇧⌘F` (`ctrl-shift-f`) shows it and focuses the query, filled with the active editor's
+  selection (one line) when there is one
+- Fields: the query with three toggles, **Aa** match case (off: smart-case, as vim's search,
+  10.2), **ab** whole word and **.\*** regular expression; a chevron opens the replace field
+  (`$1` … in a replacement with regex on); "files to include" and "files to exclude", in the
+  Source Control filter's syntax (6.2: text in the path, or globs), several separated by commas
+- Searches as you type (a moment after the last key). The files are Quick Open's (9.4): git's
+  files without ignored ones, else the folder's, up to 20,000; binary files (a NUL in the first
+  8 KB) and large ones (over the read limit, client-server.md 6A.4) are skipped. An open file is
+  searched in its unsaved text. For a remote project the server searches (client-server.md 4.4)
+- Results: "N results in M files" (with "stopped at 20,000" when there are more, or the regular
+  expression's error), then grouped by file like Problems (11.9): a header (file icon, name, the
+  folder dimmed, a count; it folds), then a row per match with its line, the match highlighted;
+  with replace text the match is struck through and the replacement follows it
+- A click shows the match in the editor (selected) and keeps focus in the list; a double click or
+  Enter goes there. Arrows, Home / End, ←/→ fold; Esc goes to the editor; with vim on,
+  `j k gg G h l o` (10.2). Hovering a row shows **Replace** (that match, or the file's) and
+  **Dismiss** (drops it from the results)
+- **Replace All** asks first ("Replace 42 matches in 9 files?"). Files that aren't open are
+  written to disk; open files get the change unsaved, one undo step each. The status bar says
+  "Replaced 42 matches in 9 files" and the search runs again
+- The query, options and globs are kept per project in the session
 
 ---
 
@@ -839,7 +872,7 @@ Behaviour:
 
 ### 9.2 File tabs
 
-- GPUI Kit's editor, editable, with line numbers, folding, search / replace (⌘F), multiple
+- GPUI Kit's editor, editable, with line numbers, folding, find / replace (⌘F, 9.10), multiple
   cursors, soft wrap (3.5), the code font and size from config
 - A dot replaces the close button while there are unsaved changes; ⌘S saves (written
   atomically); closing an unsaved tab asks Save / Don't Save / Cancel
@@ -994,6 +1027,22 @@ diff (9.1) under a slim 24 px header.
   dragging. Dropped on a tab (4.5), it moves into that tab, right of its focused pane. A pane
   that leaves a tab empty closes it
 
+
+### 9.9 Find and replace in a file
+
+VS Code's find widget, over the file tab's top right. Scry's own, not GPUI Kit's.
+- ⌘F opens it with the selection (one line) or the word under the cursor; ⌥⌘F opens it with the
+  replace row too
+- The query has the Search view's toggles (6.8): **Aa**, **ab**, **.\***; the count shows
+  "3 of 12" (or "No results", or the regular expression's error), and the status bar shows it too
+- Every match is highlighted, the current one more strongly, and marked on the overview ruler.
+  Matches update as the file changes
+- Enter / ⇧Enter (and F3 / ⇧F3, ⌘G / ⇧⌘G) go to the next / previous match, wrapping; ⌥Enter
+  selects every match (multiple cursors). Esc closes it, the selection staying on the match
+- In the replace field Enter replaces the current match and goes to the next one, ⌘Enter
+  replaces all (one undo step); the buttons beside it do the same
+- With vim on it works the same, replacing outside Insert mode too; vim's own `/` search (10.2)
+  is separate
 ---
 
 ## Article 10 — Vim mode
@@ -1022,6 +1071,7 @@ Explorer's vim keys are its key bindings (13.4). Turning it off (`[extensions] v
   when the diff doesn't have focus
 - File list and Explorer: `j k gg G`, `h l` fold, Enter / `o` open; in the file list `/` focuses
   the filter and Tab switches focus between list and diff
+- Problems (11.9): the same list keys
 - Commands: `:inline`, `:split`, `:q`, `:tabnext` / `:tabprev`, `:{line}`
 
 ### 10.3 File tabs
@@ -1121,8 +1171,11 @@ reported in the status bar.
 ### 11.3 Diagnostics
 
 Squiggles, overview-ruler marks, the message in the hover card (11.5); error / warning counts in
-the status bar. The hover card is the only place the message shows: no separate popup over a
-squiggle.
+the status bar; every file's diagnostics listed in Problems (11.9). The hover card is the only
+place the message shows in the editor: no separate popup over a squiggle.
+- `]d` / `[d` (vim) and F8 / ⇧F8 go to the next / previous diagnostic in the file, wrapping
+- Squiggles, the counts and Problems use the theme's `[diagnostics]` colours: `error`,
+  `warning`, `info`, `hint` (VS Code themes: `editorError.foreground` and its siblings)
 
 ### 11.4 Completion
 
@@ -1183,6 +1236,21 @@ moves the cursor, others open a tab).
 
 The active file's server (name, or "starting…" / "indexing…" / the failure) and the project's ⊗
 errors ⚠ warnings.
+
+### 11.9 Problems
+
+VS Code's Problems view, in the bottom panel (4.3): every diagnostic the servers have sent for the
+project, files open or not.
+- Grouped by file: a header row (file icon, name, the folder dimmed, a count badge; the chevron or
+  ←/→ folds it), then a row per diagnostic: severity icon, the message's first line, then dimmed
+  `source(code)` and `[Ln, Col]`; hovering a row shows the whole message. Files by path, a file's
+  diagnostics by severity, then position
+- Its title row: "Problems" with the total, a filter box (matches the message, source, code or
+  path) and a toggle to show errors only
+- A click shows the place in the editor and keeps focus in the list; a double click or Enter goes
+  there and focuses the editor. Arrows, Home / End move; `/` focuses the filter; Esc goes to the
+  editor; with vim on, `j k gg G`, `h l` fold, `o` open (10.2)
+- With none: "No problems have been detected in the workspace."
 
 ---
 
@@ -1416,6 +1484,7 @@ Commands have ids like `editor.save`. The focused surface handles its own (`edit
 | `editor.save [close]`, `editor.reload` | `:w` (`:wq` closes after a successful save), `:e` (refused when there are unsaved changes) |
 | `editor.open-file <path>` | opens a file in a tab (`:e <file>`) |
 | `editor.go-to-definition`, `editor.hover`, `editor.code-actions`, `editor.rename [name]` | 11.5–11.7 |
+| `editor.next-diagnostic <n>`, `editor.previous-diagnostic <n>` | 11.3 |
 | `editor.undo <n>`, `editor.redo <n>` | the editor's own history |
 | `surface.close`, `surface.go-to-line <n>` | `:q`, `:N` |
 | `diff.next-change <n>`, `diff.previous-change <n>`, `diff.open-fold`, `diff.toggle-fold`, `diff.close-folds`, `diff.open-all-folds`, `diff.switch-side`, `diff.open-at-cursor`, `diff.inline`, `diff.side-by-side` | Article 8 |

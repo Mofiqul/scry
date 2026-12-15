@@ -107,6 +107,9 @@ tokens!(
         link,
         /// Matched letters in Quick Open (VS Code's `list.highlightForeground`).
         match_highlight,
+        /// Find matches in a file and in Search results (spec 6.8, 9.9): every match, and the
+        /// current one (VS Code's `editor.findMatchHighlightBackground` / `findMatchBackground`).
+        find_match_bg, find_match_current_bg,
         /// Symbol and completion kind icons: methods and functions, variables and fields,
         /// classes and the like.
         symbol_method, symbol_variable, symbol_class,
@@ -148,6 +151,11 @@ tokens!(
 tokens!(
     /// Git decorations.
     Git { modified, added, deleted, conflict }
+);
+
+tokens!(
+    /// Language server diagnostics: squiggles, counts and Problems (spec 11.3).
+    Diagnostics { error, warning, info, hint }
 );
 
 tokens!(
@@ -201,11 +209,12 @@ pub struct ColorTheme {
     pub terminal: TerminalColors,
     pub diff: Diff,
     pub git: Git,
+    pub diagnostics: Diagnostics,
     pub vim: Vim,
 }
 
 /// The table names, in file order.
-pub const TABLES: &[&str] = &["ui", "syntax", "terminal", "diff", "git", "vim"];
+pub const TABLES: &[&str] = &["ui", "syntax", "terminal", "diff", "git", "diagnostics", "vim"];
 
 impl ColorTheme {
     fn blank(name: &str, dark: bool) -> ColorTheme {
@@ -217,6 +226,7 @@ impl ColorTheme {
             terminal: TerminalColors::default(),
             diff: Diff::default(),
             git: Git::default(),
+            diagnostics: Diagnostics::default(),
             vim: Vim::default(),
         }
     }
@@ -231,6 +241,7 @@ impl ColorTheme {
             "terminal" => self.terminal.set(key, color),
             "diff" => self.diff.set(key, color),
             "git" => self.git.set(key, color),
+            "diagnostics" => self.diagnostics.set(key, color),
             "vim" => self.vim.set(key, color),
             _ => false,
         }
@@ -244,6 +255,7 @@ impl ColorTheme {
             "terminal" => TerminalColors::KEYS,
             "diff" => Diff::KEYS,
             "git" => Git::KEYS,
+            "diagnostics" => Diagnostics::KEYS,
             "vim" => Vim::KEYS,
             _ => &[],
         };

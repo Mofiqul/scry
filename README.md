@@ -18,9 +18,9 @@ unsaved edits, and the next window picks them up where you left them. The same s
 other machines too, so you can open a project over SSH or Tailscale and work on it as if it were
 local.
 
-![Scry: Explorer, a split panes terminal](docs/terminals.png)
-![Scry: Explorer, a code editor](docs/editor.png)
-![Scry: Git changes, a code diff](docs/vsc.png)
+![Scry: a tab split into three terminals (a dev server's log, a shell and nnn), with the Explorer](docs/split-terminal.png)
+![Scry: Claude Code working in a terminal tab, its diff shown inline](docs/claude.png)
+![Scry: a side-by-side diff of uncommitted changes, with Source Control and the commit graph](docs/changes.png)
 
 ### Coming from VS Code
 

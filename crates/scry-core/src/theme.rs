@@ -107,6 +107,9 @@ tokens!(
         link,
         /// Matched letters in Quick Open (VS Code's `list.highlightForeground`).
         match_highlight,
+        /// Find matches in a file and in Search results (spec 6.8, 9.9): every match, and the
+        /// current one (VS Code's `editor.findMatchHighlightBackground` / `findMatchBackground`).
+        find_match_bg, find_match_current_bg,
         /// Symbol and completion kind icons: methods and functions, variables and fields,
         /// classes and the like.
         symbol_method, symbol_variable, symbol_class,

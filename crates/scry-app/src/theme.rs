@@ -155,6 +155,9 @@ pub struct Theme {
     pub link: Rgba,
     /// Matched letters in Quick Open.
     pub match_highlight: Rgba,
+    /// Find matches (spec 6.8, 9.9): every match, and the current one.
+    pub find_match_bg: Rgba,
+    pub find_match_current_bg: Rgba,
     /// Symbol and completion kind icons.
     pub symbol_method: Rgba,
     pub symbol_variable: Rgba,
@@ -273,6 +276,8 @@ impl Theme {
             live: rgba(ui.live),
             link: rgba(ui.link),
             match_highlight: rgba(ui.match_highlight),
+            find_match_bg: rgba(ui.find_match_bg),
+            find_match_current_bg: rgba(ui.find_match_current_bg),
             symbol_method: rgba(ui.symbol_method),
             symbol_variable: rgba(ui.symbol_variable),
             symbol_class: rgba(ui.symbol_class),

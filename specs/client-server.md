@@ -173,6 +173,9 @@ existing `scry-core` function:
 - `log`, `commit_files` (`graph.rs`)
 - `stage`, `unstage`, `discard`, `commit`, `push` (`ops.rs`)
 - `commit_message` (`commit_message.rs`)
+- `search { query, include, exclude, cap }`: matches across the root's files (scry.md 6.8),
+  listed as Quick Open lists them; `replace_in_file { path, query, ranges, replacement }`:
+  Replace All in a file that isn't open (`search.rs`)
 
 Event: `RepoChanged(paths)`, from `RepoWatcher`. Outside a repository the watcher watches the
 folder itself without recursing (the Explorer may be at `~`), and every change counts.
@@ -310,7 +313,7 @@ speaks ACP.
 - **Without a daemon** (1.3) the app runs the server's code in-process (one `Server` for all its
   windows) and talks to it as to a daemon, so threads work the same and are kept in the same
   folder, but end when the app quits
-- Protocol version 7
+- Protocol version 9
 
 ---
 

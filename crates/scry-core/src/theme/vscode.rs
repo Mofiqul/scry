@@ -48,6 +48,8 @@ pub const COLORS: &[(&str, &[&str])] = &[
     ("list.dropBackground", &["ui.list_drop_bg"]),
     ("list.focusOutline", &["ui.list_focus_outline"]),
     ("list.highlightForeground", &["ui.match_highlight"]),
+    ("editor.findMatchHighlightBackground", &["ui.find_match_bg"]),
+    ("editor.findMatchBackground", &["ui.find_match_current_bg"]),
     ("editorLineNumber.foreground", &["ui.line_number"]),
     ("editorCursor.foreground", &["ui.cursor", "terminal.cursor"]),
     ("editor.selectionBackground", &["ui.selection_bg", "terminal.selection"]),

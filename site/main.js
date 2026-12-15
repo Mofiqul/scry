@@ -197,3 +197,31 @@
     tabs.forEach((t) => t.setAttribute("aria-selected", String(t === tab)));
   }));
 })();
+
+// Hero tabs: an editor tab and a split tab (editor | claude terminal).
+(() => {
+  const panes = document.getElementById("panes");
+  if (!panes) return;
+  const tabs = [...document.querySelectorAll(".app-tablist .tab")];
+  const editor = panes.querySelector(".ed-editor"), term = panes.querySelector(".ed-term");
+  function select(tab) {
+    const layout = tab.dataset.layout;
+    panes.dataset.layout = layout;
+    tabs.forEach((t) => {
+      t.setAttribute("aria-selected", String(t === tab));
+      t.tabIndex = t === tab ? 0 : -1;
+    });
+    editor.classList.toggle("focus", layout === "editor");
+    term.classList.toggle("focus", layout === "split");
+  }
+  tabs.forEach((tab, i) => {
+    tab.tabIndex = tab.getAttribute("aria-selected") === "true" ? 0 : -1;
+    tab.addEventListener("click", () => select(tab));
+    tab.addEventListener("keydown", (e) => {
+      if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
+      const next = tabs[(i + (e.key === "ArrowRight" ? 1 : tabs.length - 1)) % tabs.length];
+      select(next);
+      next.focus();
+    });
+  });
+})();

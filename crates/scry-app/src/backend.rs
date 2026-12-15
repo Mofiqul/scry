@@ -213,6 +213,26 @@ impl Backend {
         self.run_infallible(move |repo| scry_core::files::walk(repo.root(), cap), |root| Request::Walk { root, cap }, |_| Vec::new())
     }
 
+    /// The query across the project's files (spec 6.8), on the server for a remote project.
+    /// `files` limits it to those (relative paths).
+    pub fn search(&self, files: Option<Vec<String>>, query: scry_core::search::Query, include: String, exclude: String, cap: usize) -> Task<Result<scry_core::search::SearchResult, String>> {
+        let (q, i, e, f) = (query.clone(), include.clone(), exclude.clone(), files.clone());
+        self.run(
+            move |repo| scry_core::search::search_files(repo.root(), f, &q, &i, &e, cap),
+            move |root| Request::Search { root, files, query, include, exclude, cap },
+        )
+    }
+
+    /// Replace All in a file that isn't open (an absolute path): the matches at `ranges` that
+    /// still match. How many were replaced.
+    pub fn replace_in_file(&self, path: PathBuf, query: scry_core::search::Query, ranges: Vec<std::ops::Range<usize>>, replacement: String) -> Task<Result<usize, String>> {
+        let (p, q, r, t) = (path.clone(), query.clone(), ranges.clone(), replacement.clone());
+        self.run(
+            move |_| scry_core::search::replace_in_file(&p, &q, &r, &t),
+            move |_| Request::ReplaceInFile { path, query, ranges, replacement },
+        )
+    }
+
     /// An in-process backend for a repository already found (tests use any folder).
     pub fn new(repository: Repository, executor: BackgroundExecutor) -> Self {
         let root = repository.root().to_path_buf();

@@ -127,3 +127,39 @@ command = "list.expand"
 context = "Problems"
 key = "o"
 command = "list.open"
+
+# Search results (spec 6.8): the same list keys.
+[[keybindings]]
+context = "Search"
+key = "j"
+command = "list.next"
+
+[[keybindings]]
+context = "Search"
+key = "k"
+command = "list.previous"
+
+[[keybindings]]
+context = "Search"
+key = "g g"
+command = "list.first"
+
+[[keybindings]]
+context = "Search"
+key = "shift-g"
+command = "list.last"
+
+[[keybindings]]
+context = "Search"
+key = "h"
+command = "list.collapse"
+
+[[keybindings]]
+context = "Search"
+key = "l"
+command = "list.expand"
+
+[[keybindings]]
+context = "Search"
+key = "o"
+command = "list.open"

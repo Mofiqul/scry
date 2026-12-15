@@ -10,7 +10,8 @@ use gpui::{
 use gpui_kit::base::input::RopeExt as _;
 use gpui_kit::component::input::{Editor, EditorState, GoToDefinition, InputEvent, Position, Redo, Undo};
 
-use crate::actions::{AddToAgent, CancelRename, ConfirmRename, CopyLocation, RenameSymbol, TriggerSuggest};
+use crate::actions::{AddToAgent, CancelRename, ConfirmRename, CopyLocation, FindInFile, FindNext, FindPrevious, FindReplaceInFile, RenameSymbol, TriggerSuggest};
+use crate::find_bar::{FindBar, FindBarEvent, FindStatus};
 use crate::completion::CompletionMenu;
 use crate::text_input::TextInput;
 use crate::lsp::LspManager;
@@ -96,6 +97,13 @@ pub struct FileEditor {
     state: Option<Entity<EditorState>>,
     /// The server's diagnostics for this file, for `]d` / `[d` (spec 11.3).
     diagnostics: Vec<scry_core::lsp::lsp_types::Diagnostic>,
+    /// Find / replace (spec 9.9): the widget while open, its matches (bytes), the current one,
+    /// and their highlights (every match, the current one, the overview ruler).
+    find: Option<Entity<FindBar>>,
+    find_matches: Vec<std::ops::Range<usize>>,
+    find_current: Option<usize>,
+    find_marks: Option<FindMarks>,
+    _find_task: Option<gpui::Task<()>>,
     blocked: Option<Blocked>,
     /// The text as last loaded from or saved to disk.
     saved: String,
@@ -189,7 +197,7 @@ impl FileEditor {
         let abs = backend.root().join(&path);
         let language = scry_core::highlight::language_name(&path).unwrap_or("text");
         let path_for_language = path.clone();
-        let mut this = Self { path, abs, state: None, diagnostics: Vec::new(), blocked: None, saved: String::new(), dirty: false, deleted: false, applying: false, conflict: None, ext_owner: None, ext_id: cx.entity_id().as_u64(), typing: true, ext_status: None, applied_selection: None, click_count: 0, right_click_at: Default::default(), context_menu: None, _intercept: None, language: scry_core::highlight::language_name(&path_for_language), lsp, _lsp_sync: None, provider: None, rename: None, _rename_task: None, completion: None, completer: None, _completion_task: None, own_edit: None, hover: None, _hover_task: None, hover_pending: None, _hover_close: None, backend, git_base: None, gutter: None, _gutter_task: None, _git_base_task: None, git_repo: None, _buffer_sync: None, _disk_check: None, disk_generation: 0, preview: Preview::Off, focus_handle: cx.focus_handle(), after_cmd_k: false, md_preview: crate::markdown_preview::MarkdownPreview::new(), split: 0.5, split_dragging: false, split_bounds: Default::default(), last_editor_line: None, last_preview_line: None, editor_settle: 0, preview_settle: 0, preview_text_changed: false };
+        let mut this = Self { path, abs, state: None, diagnostics: Vec::new(), find: None, find_matches: Vec::new(), find_current: None, find_marks: None, _find_task: None, blocked: None, saved: String::new(), dirty: false, deleted: false, applying: false, conflict: None, ext_owner: None, ext_id: cx.entity_id().as_u64(), typing: true, ext_status: None, applied_selection: None, click_count: 0, right_click_at: Default::default(), context_menu: None, _intercept: None, language: scry_core::highlight::language_name(&path_for_language), lsp, _lsp_sync: None, provider: None, rename: None, _rename_task: None, completion: None, completer: None, _completion_task: None, own_edit: None, hover: None, _hover_task: None, hover_pending: None, _hover_close: None, backend, git_base: None, gutter: None, _gutter_task: None, _git_base_task: None, git_repo: None, _buffer_sync: None, _disk_check: None, disk_generation: 0, preview: Preview::Off, focus_handle: cx.focus_handle(), after_cmd_k: false, md_preview: crate::markdown_preview::MarkdownPreview::new(), split: 0.5, split_dragging: false, split_bounds: Default::default(), last_editor_line: None, last_preview_line: None, editor_settle: 0, preview_settle: 0, preview_text_changed: false };
         match this.backend.read_text(&this.abs) {
             Ok(text) => {
                 // Unsaved text the server kept from an earlier window (client-server.md 4.6).
@@ -199,7 +207,8 @@ impl FileEditor {
                 let order = [gpui_kit::base::input::GutterColumn::FoldIcons, gpui_kit::base::input::GutterColumn::Decorations, gpui_kit::base::input::GutterColumn::LineNumbers];
                 let state = cx.new(|cx| {
                     let wrap = cx.global::<Settings>().config.soft_wrap;
-                    let mut state = EditorState::new(window, cx).soft_wrap(wrap).language(language).gutter_order(order).default_value(initial);
+                    // Scry's own find widget (spec 9.9) instead of the kit's: its ⌘F reaches us.
+                    let mut state = EditorState::new(window, cx).searchable(false).soft_wrap(wrap).language(language).gutter_order(order).default_value(initial);
                     // Long Markdown files keep their inline styling (see markdown_highlight).
                     if language == "markdown" {
                         state.set_highlighter_factory(crate::markdown_highlight::factory(), cx);
@@ -217,6 +226,7 @@ impl FileEditor {
                         this.sync_buffer(cx);
                         this.sync_to_server(cx);
                         this.schedule_gutter(cx);
+                        this.schedule_find(cx);
                         let own = this.own_edit.take().is_some_and(|own| own.as_str() == state.read(cx).value().as_ref());
                         if !own {
                             this.after_typing(cx);
@@ -331,8 +341,7 @@ impl FileEditor {
         &self.abs
     }
 
-    /// The current text (empty for files that aren't shown).
-    #[cfg(test)]
+    /// The current text, unsaved changes included (empty for files that aren't shown).
     pub fn text(&self, cx: &gpui::App) -> String {
         self.state.as_ref().map(|s| s.read(cx).value().to_string()).unwrap_or_default()
     }
@@ -679,6 +688,329 @@ impl FileEditor {
         let Some((line, character)) = next_diagnostic(&starts, ((line - 1) as u32, (column - 1) as u32), forward, count) else { return false };
         self.go_to(line as usize, character as usize, window, cx);
         true
+    }
+
+    // MARK: Search (spec 6.8)
+
+    /// The selected text when it's on one line (⇧⌘F's query), not vim's block cursor.
+    pub fn selected_line_text(&self, cx: &gpui::App) -> Option<String> {
+        let state = self.state.as_ref()?.read(cx);
+        let text = state.value();
+        let range = state.selected_range();
+        let block_cursor = !self.typing && text[range.clone()].chars().count() <= 1;
+        let selected = &text[range];
+        (!block_cursor && !selected.is_empty() && !selected.contains('\n')).then(|| selected.to_string())
+    }
+
+    /// Selects a byte range and scrolls to it (a Search result); vim gets the cursor at its start.
+    pub fn select_range(&mut self, range: std::ops::Range<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.state.clone() else { return };
+        self.go_to_offset(range.start, window, cx);
+        if self.ext_owner.is_none() || self.typing {
+            state.update(cx, |s, cx| s.set_selected_range(range, cx));
+        }
+    }
+
+    /// Replace All from the Search view in this open file: the matches at `ranges` that still
+    /// match, as one undo step, left unsaved. How many were replaced.
+    pub fn replace_matches(&mut self, query: &scry_core::search::Query, ranges: &[std::ops::Range<usize>], replacement: &str, window: &mut Window, cx: &mut Context<Self>) -> usize {
+        let (Some(state), Ok(re)) = (self.state.clone(), query.compile()) else { return 0 };
+        let (Some(first), Some(last)) = (ranges.iter().map(|r| r.start).min(), ranges.iter().map(|r| r.end).max()) else { return 0 };
+        let text = state.read(cx).value().to_string();
+        if last > text.len() {
+            return 0;
+        }
+        let (new_text, count) = scry_core::search::replace_in_text(&re, &text, ranges, replacement, query.regex);
+        if count > 0 {
+            let span = new_text[first..new_text.len() - (text.len() - last)].to_string();
+            let caret = state.read(cx).cursor().min(first);
+            self.replace(first..last, span, window, cx);
+            state.update(cx, |s, cx| s.set_selected_range(caret..caret, cx));
+            self.cursor_moved(window, cx);
+        }
+        count
+    }
+
+    // MARK: Find and replace (spec 9.9)
+
+    /// ⌘F / ⌥⌘F: opens the find widget (or focuses it), with the selection or the word under the
+    /// cursor as the query.
+    pub fn open_find(&mut self, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.state.clone() else { return };
+        let seed = {
+            let s = state.read(cx);
+            let text = s.value();
+            let selected = s.selected_range();
+            // A selection on one line, except vim's block cursor (one character outside Insert mode).
+            let selection = (self.typing || selected.len() > text[selected.clone()].chars().next().map_or(0, char::len_utf8))
+                .then(|| &text[selected.clone()])
+                .filter(|t| !t.is_empty() && !t.contains('\n'));
+            selection.map(str::to_string).or_else(|| crate::lsp::word_at(&text, selected.start).map(|r| text[r].to_string())).filter(|t| !t.is_empty())
+        };
+        let bar = match &self.find {
+            Some(bar) => bar.clone(),
+            None => {
+                let bar = cx.new(FindBar::new);
+                cx.subscribe_in(&bar, window, |this, _, event: &FindBarEvent, window, cx| this.on_find_event(*event, window, cx)).detach();
+                self.find = Some(bar.clone());
+                bar
+            }
+        };
+        bar.update(cx, |bar, cx| bar.open(seed, replace, window, cx));
+        self.refresh_find(true, window, cx);
+        cx.notify();
+    }
+
+    /// "3 of 12" for the status bar while the widget is open (spec 4.8).
+    pub fn find_label(&self, cx: &gpui::App) -> Option<String> {
+        let bar = self.find.as_ref()?.read(cx);
+        match bar.status() {
+            FindStatus::Matches { total, .. } if *total > 0 => Some(bar.status().label()),
+            _ => None,
+        }
+    }
+
+    fn on_find_event(&mut self, event: FindBarEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            FindBarEvent::Changed => self.refresh_find(true, window, cx),
+            FindBarEvent::Next => self.find_step(true, window, cx),
+            FindBarEvent::Previous => self.find_step(false, window, cx),
+            FindBarEvent::SelectAll => self.select_all_matches(window, cx),
+            FindBarEvent::ReplaceOne => self.replace_match(window, cx),
+            FindBarEvent::ReplaceAll => self.replace_all_matches(window, cx),
+            FindBarEvent::Close => self.close_find(window, cx),
+        }
+    }
+
+    fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find = None;
+        self.find_matches.clear();
+        self.find_current = None;
+        self._find_task = None;
+        self.update_find_marks(cx);
+        self.focus(window, cx);
+        cx.notify();
+    }
+
+    /// The text changed: find again a moment later, keeping the current match's place.
+    fn schedule_find(&mut self, cx: &mut Context<Self>) {
+        if self.find.is_none() {
+            return;
+        }
+        self._find_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(100)).await;
+            this.update(cx, |this, cx| this.refresh_find_quietly(cx)).ok();
+        }));
+    }
+
+    /// The matches for the widget's query, without moving to one.
+    fn refresh_find_quietly(&mut self, cx: &mut Context<Self>) {
+        let (Some(state), Some(bar)) = (self.state.clone(), self.find.clone()) else { return };
+        let query = bar.read(cx).query(cx);
+        let status = if query.is_empty() {
+            self.find_matches.clear();
+            FindStatus::Empty
+        } else {
+            match query.compile() {
+                Err(error) => {
+                    self.find_matches.clear();
+                    FindStatus::Error(error)
+                }
+                Ok(re) => {
+                    let text = state.read(cx).value().to_string();
+                    let mut matches = scry_core::search::find_in_text(&re, &text, MAX_FIND + 1);
+                    let capped = matches.len() > MAX_FIND;
+                    matches.truncate(MAX_FIND);
+                    self.find_matches = matches;
+                    FindStatus::Matches { current: None, total: self.find_matches.len(), capped }
+                }
+            }
+        };
+        self.find_current = self.find_current.filter(|_| !self.find_matches.is_empty()).map(|i| i.min(self.find_matches.len() - 1));
+        let status = match status {
+            FindStatus::Matches { total, capped, .. } => FindStatus::Matches { current: self.find_current, total, capped },
+            other => other,
+        };
+        bar.update(cx, |bar, cx| bar.set_status(status, cx));
+        self.update_find_marks(cx);
+        cx.notify();
+    }
+
+    /// The query changed (or the widget opened): find, and show the first match from the cursor.
+    fn refresh_find(&mut self, reveal: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.state.clone() else { return };
+        self.refresh_find_quietly(cx);
+        let caret = state.read(cx).selected_range().start;
+        self.find_current = (!self.find_matches.is_empty()).then(|| self.find_matches.iter().position(|r| r.start >= caret).unwrap_or(0));
+        if reveal && let Some(index) = self.find_current {
+            self.reveal_match(index, window, cx);
+        } else {
+            self.after_current_changed(cx);
+        }
+    }
+
+    /// Enter / ⇧Enter, F3, ⌘G: the match after (before) the cursor, wrapping.
+    fn find_step(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.state.clone() else { return };
+        if self.find_matches.is_empty() {
+            return;
+        }
+        let at = state.read(cx).selected_range().start;
+        let n = self.find_matches.len();
+        let index = if forward {
+            self.find_matches.iter().position(|r| r.start > at).unwrap_or(0)
+        } else {
+            self.find_matches.iter().rposition(|r| r.start < at).unwrap_or(n - 1)
+        };
+        self.reveal_match(index, window, cx);
+    }
+
+    /// Makes a match the current one: selected (vim: the cursor at its start), scrolled into view.
+    fn reveal_match(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(state), Some(range)) = (self.state.clone(), self.find_matches.get(index).cloned()) else { return };
+        self.find_current = Some(index);
+        let vim = self.ext_owner.is_some() && !self.typing;
+        state.update(cx, |s, cx| s.set_selected_range(if vim { range.start..range.start } else { range.clone() }, cx));
+        self.cursor_moved(window, cx);
+        // Centre it when it's off screen.
+        let (row, line_height, height, scroll) = {
+            let s = state.read(cx);
+            let text = s.value();
+            let line = text[..range.start.min(text.len())].matches('\n').count();
+            (s.display_map().buffer_line_to_display_row(line), f32::from(s.line_height().unwrap_or(px(20.))), f32::from(s.input_bounds().size.height), -s.scroll_y_f64() as f32)
+        };
+        let y = line_height * row as f32;
+        if height > 0. && (y < scroll || y + line_height > scroll + height) {
+            let top = (y - (height - line_height) / 2.).max(0.);
+            state.update(cx, |s, cx| s.set_scroll_y_f64(-f64::from(top), cx));
+        }
+        self.after_current_changed(cx);
+    }
+
+    fn after_current_changed(&mut self, cx: &mut Context<Self>) {
+        if let Some(bar) = self.find.clone() {
+            let (current, total) = (self.find_current, self.find_matches.len());
+            bar.update(cx, |bar, cx| {
+                if let FindStatus::Matches { capped, .. } = *bar.status() {
+                    bar.set_status(FindStatus::Matches { current, total, capped }, cx);
+                }
+            });
+        }
+        self.update_find_marks(cx);
+        cx.notify();
+    }
+
+    /// Paints the matches: all faintly, the current one strongly, each on the overview ruler.
+    fn update_find_marks(&mut self, cx: &mut Context<Self>) {
+        use gpui_kit::base::input::{OverviewRulerDecoration, OverviewRulerLane, RangeDecoration, RangeDecorationStyle};
+        let Some(state) = self.state.clone() else { return };
+        if self.find_marks.is_none() {
+            if self.find_matches.is_empty() {
+                return;
+            }
+            self.find_marks = Some(state.update(cx, |s, cx| FindMarks {
+                all: s.create_range_decorations_collection(Vec::new(), cx),
+                current: s.create_range_decorations_collection(Vec::new(), cx),
+                ruler: s.create_overview_ruler_decorations_collection(Vec::new(), cx),
+            }));
+        }
+        let theme = Theme::get(cx);
+        let (all_color, current_color) = (gpui::Hsla::from(theme.find_match_bg), gpui::Hsla::from(theme.find_match_current_bg));
+        let current = self.find_current;
+        let fill = |range: &std::ops::Range<usize>, color| RangeDecoration::new(range.clone()).with_style(RangeDecorationStyle::Fill).with_color(color);
+        let all: Vec<_> = self.find_matches.iter().enumerate().filter(|(i, _)| Some(*i) != current).map(|(_, r)| fill(r, all_color)).collect();
+        let now: Vec<_> = current.and_then(|i| self.find_matches.get(i)).map(|r| fill(r, current_color)).into_iter().collect();
+        let ruler: Vec<_> = self.find_matches.iter().map(|r| OverviewRulerDecoration::new(r.clone()).with_lane(OverviewRulerLane::Center).with_color(current_color)).collect();
+        let marks = self.find_marks.as_ref().expect("made above");
+        marks.all.set(all, cx);
+        marks.current.set(now, cx);
+        marks.ruler.set(ruler, cx);
+    }
+
+    /// The replacement for the matches at `ranges` (expanded with a regular expression): the new
+    /// text from the first to the last, as one edit.
+    fn replaced_span(&self, ranges: &[std::ops::Range<usize>], cx: &gpui::App) -> Option<(std::ops::Range<usize>, String, usize)> {
+        let (state, bar) = (self.state.as_ref()?, self.find.as_ref()?);
+        let (first, last) = (ranges.first()?.start, ranges.last()?.end);
+        let bar = bar.read(cx);
+        let query = bar.query(cx);
+        let re = query.compile().ok()?;
+        let text = state.read(cx).value().to_string();
+        let (new_text, count) = scry_core::search::replace_in_text(&re, &text, ranges, &bar.replacement(cx), query.regex);
+        if count == 0 {
+            return None;
+        }
+        let span = new_text[first..new_text.len() - (text.len() - last)].to_string();
+        Some((first..last, span, count))
+    }
+
+    /// Enter in the replace field: the current match, then on to the next.
+    fn replace_match(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.find_current else {
+            self.find_step(true, window, cx);
+            return;
+        };
+        let Some(range) = self.find_matches.get(index).cloned() else { return };
+        let Some((span_range, span, _)) = self.replaced_span(std::slice::from_ref(&range), cx) else { return };
+        let after = span_range.start + span.len();
+        self.replace(span_range, span, window, cx);
+        self.refresh_find_quietly(cx);
+        if let Some(next) = self.find_matches.iter().position(|r| r.start >= after).or((!self.find_matches.is_empty()).then_some(0)) {
+            self.reveal_match(next, window, cx);
+        } else {
+            self.find_current = None;
+            self.after_current_changed(cx);
+        }
+    }
+
+    /// ⌘Enter: every match (not only the first 10,000 shown), as one undo step.
+    fn replace_all_matches(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(state), Some(bar)) = (self.state.clone(), self.find.clone()) else { return };
+        let Ok(re) = bar.read(cx).query(cx).compile() else { return };
+        let all = scry_core::search::find_in_text(&re, &state.read(cx).value(), usize::MAX);
+        let Some((range, span, count)) = self.replaced_span(&all, cx) else { return };
+        self.replace(range.clone(), span, window, cx);
+        state.update(cx, |s, cx| s.set_selected_range(range.start..range.start, cx));
+        self.cursor_moved(window, cx);
+        self.refresh_find_quietly(cx);
+        cx.emit(FileEditorEvent::Message(format!("Replaced {count} {}", if count == 1 { "occurrence" } else { "occurrences" }), false));
+    }
+
+    /// ⌥Enter: a cursor on every match.
+    fn select_all_matches(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.state.clone() else { return };
+        let Some((first, rest)) = self.find_matches.split_first() else { return };
+        let (first, rest) = (first.clone(), rest.to_vec());
+        state.update(cx, |s, cx| {
+            s.set_selected_range(first, cx);
+            for range in rest {
+                s.add_selection(range, cx);
+            }
+        });
+        self.focus(window, cx);
+        cx.notify();
+    }
+
+    fn on_find_in_file(&mut self, _: &FindInFile, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_find(false, window, cx);
+    }
+    fn on_find_replace_in_file(&mut self, _: &FindReplaceInFile, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_find(true, window, cx);
+    }
+    /// F3 / ⌘G in the editor: the next match, opening the widget when it's closed.
+    fn on_find_next(&mut self, _: &FindNext, window: &mut Window, cx: &mut Context<Self>) {
+        if self.find.is_none() {
+            self.open_find(false, window, cx);
+        } else {
+            self.find_step(true, window, cx);
+        }
+    }
+    fn on_find_previous(&mut self, _: &FindPrevious, window: &mut Window, cx: &mut Context<Self>) {
+        if self.find.is_none() {
+            self.open_find(false, window, cx);
+        } else {
+            self.find_step(false, window, cx);
+        }
     }
 
     /// Moves the cursor to a 0-based line and character (a definition in this file).
@@ -1962,8 +2294,13 @@ impl Render for FileEditor {
             .size_full()
             .min_h_0()
             .bg(theme.editor)
+            .key_context("FileEditor")
             .track_focus(&self.focus_handle)
             .when(self.ext_owner.is_some(), |root| Self::guard_text(root, cx))
+            .on_action(cx.listener(Self::on_find_in_file))
+            .on_action(cx.listener(Self::on_find_replace_in_file))
+            .on_action(cx.listener(Self::on_find_next))
+            .on_action(cx.listener(Self::on_find_previous))
             .on_action(cx.listener(Self::on_rename_symbol))
             .on_action(cx.listener(Self::on_trigger_suggest))
             .on_action(cx.listener(Self::on_copy_location))
@@ -2026,7 +2363,10 @@ impl Render for FileEditor {
         let completion_list = self.render_completion(&theme, window, cx);
         let body = self.state.clone().map(|state| self.render_body(&state, &theme, cx));
         match (&self.state, &self.blocked) {
-            (Some(state), _) => root.children(body).children(completion_list).children(hover_card).children(context_menu).when_some(self.rename.clone(), |d, (input, _)| {
+            (Some(state), _) => root.children(body).when_some(self.find.clone(), |d, bar| {
+                // VS Code's find widget: over the top right, clear of the scrollbar.
+                d.child(div().absolute().top(px(4.)).right(px(18.)).child(bar))
+            }).children(completion_list).children(hover_card).children(context_menu).when_some(self.rename.clone(), |d, (input, _)| {
                 // The rename box, just below the symbol like VS Code's rename widget: placed from
                 // where the editor drew the caret (window coordinates, as its completion menu does).
                 let anchor = state.read(cx).prepaint_caret_geometry().map(|g| {
@@ -2083,6 +2423,16 @@ impl Render for FileEditor {
             (None, None) => root,
         }
     }
+}
+
+/// The most matches the find widget shows in a file (spec 9.9).
+const MAX_FIND: usize = 10_000;
+
+/// The find widget's highlights in the editor.
+struct FindMarks {
+    all: gpui_kit::base::input::RangeDecorationCollection,
+    current: gpui_kit::base::input::RangeDecorationCollection,
+    ruler: gpui_kit::base::input::OverviewRulerDecorationCollection,
 }
 
 /// The diagnostic start `count` steps from `cursor` (after it going forward, before it going
@@ -2180,6 +2530,60 @@ mod tests {
         vcx.update(|window, cx| editor.update(cx, |e, cx| e.focus(window, cx)));
         vcx.run_until_parked();
         (editor, vcx)
+    }
+
+    /// The find widget's count (spec 9.9).
+    fn find_count(editor: &Entity<FileEditor>, vcx: &mut gpui::VisualTestContext) -> String {
+        vcx.update(|_, cx| editor.read(cx).find.as_ref().map(|b| b.read(cx).status().label()).unwrap_or_default())
+    }
+
+    #[gpui::test]
+    fn find_and_replace_in_a_file_with_vim_on(cx: &mut gpui::TestAppContext) {
+        let (editor, mut vcx) = vim_editor(cx, "foo bar foo\nFoo food");
+        vcx.update(|_, cx| crate::text_input::bind_keys(cx));
+        // ⌘F takes the word under the cursor; smart-case finds every case of it.
+        vcx.simulate_keystrokes("cmd-f");
+        vcx.run_until_parked();
+        assert_eq!(find_count(&editor, &mut vcx), "1 of 4");
+        vcx.simulate_keystrokes("enter");
+        assert_eq!(find_count(&editor, &mut vcx), "2 of 4");
+        vcx.simulate_keystrokes("shift-enter shift-enter");
+        assert_eq!(find_count(&editor, &mut vcx), "4 of 4", "wraps back");
+        // Whole word: `food` no longer matches.
+        vcx.simulate_keystrokes("alt-cmd-w");
+        vcx.run_until_parked();
+        assert_eq!(find_count(&editor, &mut vcx), "1 of 3");
+        // Replace all outside Insert mode, as one undo step.
+        vcx.simulate_keystrokes("alt-cmd-f");
+        vcx.simulate_input("x");
+        vcx.simulate_keystrokes("cmd-enter");
+        vcx.run_until_parked();
+        assert_eq!(text_of(&editor, &mut vcx), "x bar x\nx food");
+        assert_eq!(find_count(&editor, &mut vcx), "No results");
+        vcx.simulate_keystrokes("escape");
+        assert!(vcx.update(|_, cx| editor.read(cx).find.is_none()), "Esc closes it");
+        vcx.simulate_keystrokes("u");
+        vcx.run_until_parked();
+        assert_eq!(text_of(&editor, &mut vcx), "foo bar foo\nFoo food", "one undo step");
+    }
+
+    #[gpui::test]
+    fn replace_one_moves_to_the_next_match(cx: &mut gpui::TestAppContext) {
+        let (editor, mut vcx) = vim_editor(cx, "a1 a2 a3");
+        vcx.update(|_, cx| crate::text_input::bind_keys(cx));
+        vcx.simulate_keystrokes("alt-cmd-f");
+        // Into the query (filled with the word under the cursor), replacing it.
+        vcx.simulate_keystrokes("shift-tab cmd-a");
+        vcx.simulate_input(r"a(\d)");
+        vcx.simulate_keystrokes("alt-cmd-r tab");
+        vcx.simulate_input("b$1");
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        assert_eq!(text_of(&editor, &mut vcx), "b1 a2 a3", "a regular expression with a capture");
+        assert_eq!(find_count(&editor, &mut vcx), "1 of 2");
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        assert_eq!(text_of(&editor, &mut vcx), "b1 b2 a3");
     }
 
     /// The extension's mode badge (vim's NORMAL, INSERT…).

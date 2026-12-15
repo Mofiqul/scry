@@ -6691,6 +6691,7 @@ dependencies = [
  "lsp-types",
  "notify-debouncer-full",
  "portable-pty",
+ "regex",
  "serde",
  "serde_json",
  "shlex",

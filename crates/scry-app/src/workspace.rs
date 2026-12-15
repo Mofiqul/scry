@@ -836,6 +836,11 @@ impl Workspace {
             project.update(cx, |p, cx| p.go_to_problem(false, window, cx));
         }
     }
+    fn on_show_search(&mut self, _: &ShowSearch, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(project) = self.active_project().cloned() {
+            project.update(cx, |p, cx| p.show_search(window, cx));
+        }
+    }
     fn on_show_explorer(&mut self, _: &ShowExplorer, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(project) = self.active_project().cloned() {
             project.update(cx, |p, cx| p.show_left_view(crate::project::LeftView::Explorer, window, cx));
@@ -890,7 +895,7 @@ impl Render for Workspace {
         // follows a side pane growing or shrinking (spec 4.9).
         if let Some(project) = self.active_project() {
             let project = project.read(cx);
-            let at = if project.left_view == LeftView::Explorer { 0 } else { 1 };
+            let at = project.left_view.index();
             if self.side_tab_glide.as_ref().is_some_and(|(_, motion)| motion.done()) {
                 self.side_tab_glide = None;
             }
@@ -949,6 +954,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_focus_agent))
             .on_action(cx.listener(Self::on_show_explorer))
             .on_action(cx.listener(Self::on_toggle_panel))
+            .on_action(cx.listener(Self::on_show_search))
             .on_action(cx.listener(Self::on_show_problems))
             .on_action(cx.listener(Self::on_next_problem))
             .on_action(cx.listener(Self::on_previous_problem))
@@ -1315,7 +1321,7 @@ impl Workspace {
             .into_any_element())
     }
 
-    /// The side pane's Explorer / Source Control tabs (spec 6.1): a small pill group of icons.
+    /// The side pane's Explorer / Source Control / Search tabs (spec 6.1): a small pill group of icons.
     fn render_side_tabs(&self, view: LeftView, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let tab = |index: usize, glyph: &'static str, tab_view: LeftView, cx: &mut Context<Self>| {
             let active = view == tab_view;
@@ -1332,7 +1338,7 @@ impl Workspace {
                 }))
         };
         // The raised background, drawn once behind the pills so it slides between them (4.9).
-        let at = if view == LeftView::Explorer { 0. } else { 1. } + side_glide_left(self.side_tab_glide.as_ref());
+        let at = view.index() as f32 + side_glide_left(self.side_tab_glide.as_ref());
         let raised = div()
             .absolute()
             .top(px(crate::card_tabs::TRACK_PAD))
@@ -1349,6 +1355,7 @@ impl Workspace {
             .child(raised)
             .child(tab(0, icons::FILES, LeftView::Explorer, cx))
             .child(tab(1, icons::SOURCE_CONTROL, LeftView::SourceControl, cx))
+            .child(tab(2, icons::SEARCH, LeftView::Search, cx))
     }
 
     /// VS Code-style welcome when no project is open.
@@ -1430,7 +1437,7 @@ const SIDE_PILL: f32 = 32.0;
 /// The part of the title bar above the side pane, at its narrowest while the pane slides: the
 /// tabs' track (two pills, 2 px apart, in its padding) and the toggle, with their spacing.
 const SIDE_PART_MIN: f32 =
-    1.0 + crate::card_tabs::END_PADDING + 2.0 * crate::card_tabs::TRACK_PAD + 2.0 * SIDE_PILL + 2.0 + TITLE_BUTTON + 8.0;
+    1.0 + crate::card_tabs::END_PADDING + 2.0 * crate::card_tabs::TRACK_PAD + 3.0 * SIDE_PILL + 2.0 * 2.0 + TITLE_BUTTON + 8.0;
 
 /// What's left of the side tabs' slide: its offset (in pills) scaled by the part still to go.
 fn side_glide_left(glide: Option<&(f32, crate::motion::Motion)>) -> f32 {

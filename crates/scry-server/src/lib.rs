@@ -538,6 +538,8 @@ impl Connection {
                 .and_then(|folder| ok(Opened { root: folder.root, name: folder.name, git_root: folder.git_root })),
             Request::Discover { path } => ok(Repository::discover_root(&path)),
             Request::Walk { root, cap } => ok(scry_core::files::walk(&root, cap)),
+            Request::Search { root, files, query, include, exclude, cap } => scry_core::search::search_files(&root, files, &query, &include, &exclude, cap).and_then(ok),
+            Request::ReplaceInFile { path, query, ranges, replacement } => scry_core::search::replace_in_file(&path, &query, &ranges, &replacement).and_then(ok),
             Request::LayoutSet { toml } => {
                 if let Some(path) = &self.shared.layout_path {
                     let _ = write_file(path, &toml);

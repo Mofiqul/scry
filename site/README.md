@@ -20,7 +20,7 @@ python3 -m http.server -d site 8000   # then open http://localhost:8000
 
 ```sh
 swift scripts/make-icon.swift /tmp/icon.png && sips -Z 256 /tmp/icon.png --out site/assets/icon.png
-sips -Z 1200 docs/terminals.png --out site/assets/og.png
+sips -Z 1200 docs/split-terminal.png --out site/assets/og.png
 ```
 
 ## Deploy

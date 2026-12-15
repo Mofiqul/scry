@@ -15,6 +15,8 @@ lsp-types = "0.97"
 libc = "0.2"
 portable-pty = "0.9.0"
 notify-debouncer-full = "0.8.0"
+# Search and replace (spec 6.8, 9.9): regular expressions, and literal text escaped into one.
+regex = "1.13"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1"
 shlex = "2.0.1"

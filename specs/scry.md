@@ -440,6 +440,10 @@ other and the window's edges, square-cornered and separated only by 1 px lines i
 colour (`#2a2b2c` dark, `#e5e5e6` light), then a line and the status bar. The panes are still
 called cards elsewhere in this spec. The lines between panes are the resize handles (5.4).
 
+Under the editor area (only the editor: the side and agent panes stay full height) the **bottom
+panel** opens, like VS Code's panel, separated by a 1 px line: it holds Problems (11.9). Hidden
+until opened.
+
 ### 4.4 Title bar
 
 Scry's own title bar, like VS Code's custom title bar on macOS but 40 px tall: a transparent
@@ -532,7 +536,7 @@ one per project. From left to right:
 - Branch with ahead/behind counts against upstream (↑ ahead, ↓ behind); a detached HEAD shows the
   short SHA
 - Change counts by status (M / A / D / U / conflicts) in the status colors
-- Language server state and ⊗ errors ⚠ warnings (11.8)
+- Language server state and ⊗ errors ⚠ warnings (11.8); clicking the counts opens Problems (11.9)
 - The active file's path and position: `Ln 13` in a diff, `Ln, Col` in a file tab; "n of m"
   while searching
 - Diff mode: Side by Side / Inline; clicking it switches
@@ -587,6 +591,8 @@ while the panel is set aside, Article 14.)
 - Hiding the pane that has keyboard focus moves focus to the editor area (the active tab), so keys
   keep going somewhere visible; showing a pane doesn't take focus
 - Which panes are shown is kept per project in the session (3.4)
+- `⌘J` (`ctrl-j`) shows or hides the bottom panel (4.3), as in VS Code; `⇧⌘M` (`ctrl-shift-m`)
+  shows it and focuses Problems (11.9)
 - On Linux / Windows, `ctrl-b` typed in a vim-mode editor stays vim's (page up), and the terminal
   keeps it (tmux and shells use it): toggle from another pane or the title bar there
 
@@ -607,6 +613,7 @@ while the panel is set aside, Article 14.)
 - All three panes resize by dragging the lines between them (a 5 px grab area, the focus colour
   on hover and while dragging, like the sashes between panes, 9.8); sizes are saved per project
 - Panes in a tab resize by dragging the sashes between them (9.8)
+- The bottom panel resizes by dragging the line above it; its height is saved per project
 - Narrow windows: the agent panel collapses first, then the file list
 
 ---
@@ -1022,6 +1029,7 @@ Explorer's vim keys are its key bindings (13.4). Turning it off (`[extensions] v
   when the diff doesn't have focus
 - File list and Explorer: `j k gg G`, `h l` fold, Enter / `o` open; in the file list `/` focuses
   the filter and Tab switches focus between list and diff
+- Problems (11.9): the same list keys
 - Commands: `:inline`, `:split`, `:q`, `:tabnext` / `:tabprev`, `:{line}`
 
 ### 10.3 File tabs
@@ -1121,8 +1129,11 @@ reported in the status bar.
 ### 11.3 Diagnostics
 
 Squiggles, overview-ruler marks, the message in the hover card (11.5); error / warning counts in
-the status bar. The hover card is the only place the message shows: no separate popup over a
-squiggle.
+the status bar; every file's diagnostics listed in Problems (11.9). The hover card is the only
+place the message shows in the editor: no separate popup over a squiggle.
+- `]d` / `[d` (vim) and F8 / ⇧F8 go to the next / previous diagnostic in the file, wrapping
+- Squiggles, the counts and Problems use the theme's `[diagnostics]` colours: `error`,
+  `warning`, `info`, `hint` (VS Code themes: `editorError.foreground` and its siblings)
 
 ### 11.4 Completion
 
@@ -1183,6 +1194,21 @@ moves the cursor, others open a tab).
 
 The active file's server (name, or "starting…" / "indexing…" / the failure) and the project's ⊗
 errors ⚠ warnings.
+
+### 11.9 Problems
+
+VS Code's Problems view, in the bottom panel (4.3): every diagnostic the servers have sent for the
+project, files open or not.
+- Grouped by file: a header row (file icon, name, the folder dimmed, a count badge; the chevron or
+  ←/→ folds it), then a row per diagnostic: severity icon, the message's first line, then dimmed
+  `source(code)` and `[Ln, Col]`; hovering a row shows the whole message. Files by path, a file's
+  diagnostics by severity, then position
+- Its title row: "Problems" with the total, a filter box (matches the message, source, code or
+  path) and a toggle to show errors only
+- A click shows the place in the editor and keeps focus in the list; a double click or Enter goes
+  there and focuses the editor. Arrows, Home / End move; `/` focuses the filter; Esc goes to the
+  editor; with vim on, `j k gg G`, `h l` fold, `o` open (10.2)
+- With none: "No problems have been detected in the workspace."
 
 ---
 
@@ -1416,6 +1442,7 @@ Commands have ids like `editor.save`. The focused surface handles its own (`edit
 | `editor.save [close]`, `editor.reload` | `:w` (`:wq` closes after a successful save), `:e` (refused when there are unsaved changes) |
 | `editor.open-file <path>` | opens a file in a tab (`:e <file>`) |
 | `editor.go-to-definition`, `editor.hover`, `editor.code-actions`, `editor.rename [name]` | 11.5–11.7 |
+| `editor.next-diagnostic <n>`, `editor.previous-diagnostic <n>` | 11.3 |
 | `editor.undo <n>`, `editor.redo <n>` | the editor's own history |
 | `surface.close`, `surface.go-to-line <n>` | `:q`, `:N` |
 | `diff.next-change <n>`, `diff.previous-change <n>`, `diff.open-fold`, `diff.toggle-fold`, `diff.close-folds`, `diff.open-all-folds`, `diff.switch-side`, `diff.open-at-cursor`, `diff.inline`, `diff.side-by-side` | Article 8 |

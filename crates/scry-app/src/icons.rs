@@ -58,6 +58,11 @@ macro_rules! icons {
 
 icons! {
     ADD => "add",
+    ERROR => "error",
+    WARNING => "warning",
+    INFO => "info",
+    LIGHTBULB => "lightbulb",
+    FILTER => "filter",
     SYMBOL_CLASS => "symbol-class",
     SYMBOL_CONSTANT => "symbol-constant",
     SYMBOL_ENUM => "symbol-enum",

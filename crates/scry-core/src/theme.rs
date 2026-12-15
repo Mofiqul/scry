@@ -151,6 +151,11 @@ tokens!(
 );
 
 tokens!(
+    /// Language server diagnostics: squiggles, counts and Problems (spec 11.3).
+    Diagnostics { error, warning, info, hint }
+);
+
+tokens!(
     /// Vim mode colours.
     Vim { normal, visual, search, command }
 );
@@ -201,11 +206,12 @@ pub struct ColorTheme {
     pub terminal: TerminalColors,
     pub diff: Diff,
     pub git: Git,
+    pub diagnostics: Diagnostics,
     pub vim: Vim,
 }
 
 /// The table names, in file order.
-pub const TABLES: &[&str] = &["ui", "syntax", "terminal", "diff", "git", "vim"];
+pub const TABLES: &[&str] = &["ui", "syntax", "terminal", "diff", "git", "diagnostics", "vim"];
 
 impl ColorTheme {
     fn blank(name: &str, dark: bool) -> ColorTheme {
@@ -217,6 +223,7 @@ impl ColorTheme {
             terminal: TerminalColors::default(),
             diff: Diff::default(),
             git: Git::default(),
+            diagnostics: Diagnostics::default(),
             vim: Vim::default(),
         }
     }
@@ -231,6 +238,7 @@ impl ColorTheme {
             "terminal" => self.terminal.set(key, color),
             "diff" => self.diff.set(key, color),
             "git" => self.git.set(key, color),
+            "diagnostics" => self.diagnostics.set(key, color),
             "vim" => self.vim.set(key, color),
             _ => false,
         }
@@ -244,6 +252,7 @@ impl ColorTheme {
             "terminal" => TerminalColors::KEYS,
             "diff" => Diff::KEYS,
             "git" => Git::KEYS,
+            "diagnostics" => Diagnostics::KEYS,
             "vim" => Vim::KEYS,
             _ => &[],
         };

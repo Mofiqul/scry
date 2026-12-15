@@ -815,6 +815,27 @@ impl Workspace {
     fn on_toggle_files(&mut self, _: &ToggleFileList, window: &mut Window, cx: &mut Context<Self>) {
         self.with_active(cx, |p, cx| p.toggle_files(window, cx));
     }
+    // The bottom panel and Problems (spec 5.2, 11.9), and F8 / ⇧F8 (11.3).
+    fn on_toggle_panel(&mut self, _: &TogglePanel, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(project) = self.active_project().cloned() {
+            project.update(cx, |p, cx| p.toggle_panel(window, cx));
+        }
+    }
+    fn on_show_problems(&mut self, _: &ShowProblems, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(project) = self.active_project().cloned() {
+            project.update(cx, |p, cx| p.show_problems(window, cx));
+        }
+    }
+    fn on_next_problem(&mut self, _: &NextProblem, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(project) = self.active_project().cloned() {
+            project.update(cx, |p, cx| p.go_to_problem(true, window, cx));
+        }
+    }
+    fn on_previous_problem(&mut self, _: &PreviousProblem, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(project) = self.active_project().cloned() {
+            project.update(cx, |p, cx| p.go_to_problem(false, window, cx));
+        }
+    }
     fn on_show_explorer(&mut self, _: &ShowExplorer, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(project) = self.active_project().cloned() {
             project.update(cx, |p, cx| p.show_left_view(crate::project::LeftView::Explorer, window, cx));
@@ -927,6 +948,10 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_toggle_agent))
             .on_action(cx.listener(Self::on_focus_agent))
             .on_action(cx.listener(Self::on_show_explorer))
+            .on_action(cx.listener(Self::on_toggle_panel))
+            .on_action(cx.listener(Self::on_show_problems))
+            .on_action(cx.listener(Self::on_next_problem))
+            .on_action(cx.listener(Self::on_previous_problem))
             .on_action(cx.listener(Self::on_save_file))
             .on_action(cx.listener(Self::on_show_source_control))
             .on_action(cx.listener(Self::on_side_by_side))

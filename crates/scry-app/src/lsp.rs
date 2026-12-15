@@ -191,6 +191,11 @@ impl LspManager {
         self.diagnostics.get(uri).map(Vec::as_slice).unwrap_or(&[])
     }
 
+    /// Every file's diagnostics, by URI (Problems, spec 11.9).
+    pub fn all_diagnostics(&self) -> impl Iterator<Item = (&str, &[lsp_types::Diagnostic])> {
+        self.diagnostics.iter().filter(|(_, list)| !list.is_empty()).map(|(uri, list)| (uri.as_str(), list.as_slice()))
+    }
+
     /// Errors and warnings across the project (status bar).
     pub fn counts(&self) -> (usize, usize) {
         use lsp_types::DiagnosticSeverity as S;

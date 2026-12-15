@@ -25,6 +25,7 @@ use crate::editor_groups::{Axis, Direction, DropZone, Edges, Floating, Group, Gr
 use crate::explorer::{Explorer, ExplorerEvent};
 use crate::file_editor::{FileEditor, FileEditorEvent};
 use crate::lsp::{LspEvent, LspManager};
+use crate::problems::{ProblemsEvent, ProblemsPanel};
 use crate::quick_open::{QuickOpen, QuickOpenEvent};
 use crate::file_list::{CommitMode, FileList, FileListEvent, status_color};
 use crate::icons::{self, icon};
@@ -57,6 +58,8 @@ impl DiffMode {
 enum Divider {
     Files,
     Agent,
+    /// The line above the bottom panel (spec 5.4).
+    Panel,
 }
 
 /// The line between two panes (spec 4.3); a wider grab area over it resizes them (5.4).
@@ -66,6 +69,9 @@ const MAX_FILES: f32 = 600.0;
 const MIN_AGENT: f32 = 220.0;
 const MAX_AGENT: f32 = 900.0;
 const MIN_DIFF: f32 = 360.0;
+/// The bottom panel's height (spec 4.3), and the editor area it always leaves above it.
+const MIN_PANEL: f32 = 90.0;
+const MIN_EDITOR_HEIGHT: f32 = 150.0;
 const STATUS_BAR_HEIGHT: f32 = 24.0;
 /// Height of the title row under a side card's tab bar.
 const TITLE_ROW_HEIGHT: f32 = 30.0;
@@ -184,6 +190,10 @@ pub struct Project {
     pub show_agent: bool,
     files_width: f32,
     agent_width: f32,
+    /// The bottom panel under the editor (Problems, spec 4.3, 11.9): shown, and its height.
+    pub show_panel: bool,
+    panel_height: f32,
+    pub problems: Entity<ProblemsPanel>,
     dragging: Option<Divider>,
     pub file_list: Entity<FileList>,
     pub explorer: Entity<Explorer>,
@@ -256,6 +266,14 @@ pub struct Project {
 
 impl Project {
     pub fn new(backend: Backend, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let lsp = {
+            let watched = backend.git_root().is_some_and(|repo| backend.root().starts_with(repo));
+            cx.new(|_| LspManager::new(backend.clone(), watched))
+        };
+        let problems = {
+            let (lsp, root) = (lsp.clone(), backend.root().to_path_buf());
+            cx.new(|cx| ProblemsPanel::new(lsp, root, cx))
+        };
         let mut project = Self {
             backend: backend.clone(),
             repo: backend.git_root().map(|root| backend.at(root)),
@@ -272,6 +290,9 @@ impl Project {
             show_agent: false,
             files_width: 280.0,
             agent_width: 400.0,
+            show_panel: false,
+            panel_height: 200.0,
+            problems,
             dragging: None,
             file_list: cx.new(FileList::new),
             explorer: cx.new(|cx| Explorer::new(backend.clone(), cx)),
@@ -297,10 +318,7 @@ impl Project {
             last_terminal: None,
             focus_seen: None,
             _cwd_task: None,
-            lsp: {
-                let watched = backend.git_root().is_some_and(|repo| backend.root().starts_with(repo));
-                cx.new(|_| LspManager::new(backend.clone(), watched))
-            },
+            lsp,
             window: window.window_handle(),
             refreshing: false,
             refresh_again: false,
@@ -376,6 +394,16 @@ impl Project {
                 let applied = this.apply_workspace_edit(edit, *encoding, window, cx);
                 if let Some((key, id)) = reply {
                     this.lsp.read(cx).respond(key, id.clone(), applied);
+                }
+            }
+        })
+        .detach();
+        cx.subscribe_in(&project.problems, window, |this, _, event, window, cx| match event {
+            ProblemsEvent::Open { path, line, character, focus } => this.open_problem(path, *line, *character, *focus, window, cx),
+            ProblemsEvent::Leave => this.focus_editor_area(window, cx),
+            ProblemsEvent::Close => {
+                if this.show_panel {
+                    this.toggle_panel(window, cx);
                 }
             }
         })
@@ -2377,6 +2405,8 @@ impl Project {
             show_files: self.show_files,
             show_agent: self.show_agent,
             files_width: self.files_width,
+            show_panel: self.show_panel,
+            panel_height: self.panel_height,
             agent_width: self.agent_width,
             tree: self.file_list.read(cx).is_tree(),
             explorer: self.left_view == LeftView::Explorer,
@@ -2436,6 +2466,8 @@ impl Project {
         // A panel set aside stays closed (spec Article 14).
         self.show_agent = state.show_agent && crate::agent_panel::AGENT_PANEL;
         self.files_width = state.files_width.clamp(MIN_FILES, MAX_FILES);
+        self.show_panel = state.show_panel;
+        self.panel_height = state.panel_height.max(MIN_PANEL);
         self.agent_width = state.agent_width.clamp(MIN_AGENT, MAX_AGENT);
         self.agent_panel.update(cx, |p, cx| p.restore_threads(&state.agent_thread_ids, &state.agent_threads, state.active_agent_thread, window, cx));
         self.set_diff_mode(if state.inline { DiffMode::Inline } else { DiffMode::SideBySide }, cx);
@@ -2783,6 +2815,41 @@ impl Project {
         cx.notify();
     }
 
+    /// ⌘J: shows or hides the bottom panel (spec 5.2). Hiding it while it has focus moves focus to
+    /// the editor.
+    pub fn toggle_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let had_focus = self.show_panel && self.problems.read(cx).contains_focus(window, cx);
+        self.show_panel = !self.show_panel;
+        if had_focus {
+            self.focus_editor_area(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// ⇧⌘M, or the status bar's counts: the panel with Problems focused (spec 11.9).
+    pub fn show_problems(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_panel = true;
+        self.problems.update(cx, |p, cx| p.focus_list(window, cx));
+        cx.notify();
+    }
+
+    /// A diagnostic from Problems: its file at its place; `focus` moves focus there too.
+    fn open_problem(&mut self, path: &std::path::Path, line: u32, character: u32, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let path = self.project_path(path);
+        self.open_file_tab(path.clone(), !focus, None, focus, window, cx);
+        if let Some(editor) = self.file_editor_at(&path) {
+            editor.update(cx, |e, cx| e.go_to(line as usize, character as usize, window, cx));
+        }
+    }
+
+    /// F8 / ⇧F8: the next / previous diagnostic in the active file (spec 11.3).
+    pub fn go_to_problem(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.active_file_editor() else { return };
+        if !editor.update(cx, |e, cx| e.go_to_diagnostic(forward, 1, window, cx)) {
+            self.show_message("No diagnostics in this file".into(), false, cx);
+        }
+    }
+
     /// Whether the left pane is on screen in a window `width` wide: shown, and not collapsed
     /// for a narrow window (spec 5.4).
     pub fn files_visible(&self, width: f32) -> bool {
@@ -2944,6 +3011,13 @@ impl Project {
         let x = f32::from(event.position.x);
         let width = f32::from(window.viewport_size().width);
         match divider {
+            Divider::Panel => {
+                // The panel's bottom is the status bar's top.
+                let height = f32::from(window.viewport_size().height);
+                let bottom = height - STATUS_BAR_HEIGHT;
+                let max = (height - MIN_EDITOR_HEIGHT).max(MIN_PANEL);
+                self.panel_height = (bottom - f32::from(event.position.y) - DIVIDER).clamp(MIN_PANEL, max);
+            }
             Divider::Files => {
                 let agent = if self.show_agent { self.agent_width + DIVIDER } else { 0.0 };
                 // The side pane is at the window's right edge.
@@ -3004,7 +3078,23 @@ impl Render for Project {
         let dragging = self.dragging;
         // The editor area, the agent panel, then the side pane (Explorer / Source Control) at the
         // right edge (spec 6.1).
-        let mut cards = div().flex().flex_row().flex_1().min_h_0().child(self.render_editor_area(&theme, cx));
+        // The editor area, with the bottom panel under it (spec 4.3).
+        let height = f32::from(window.viewport_size().height);
+        let panel_height = self.panel_height.min((height - MIN_EDITOR_HEIGHT).max(MIN_PANEL));
+        let editor_column = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .child(self.render_editor_area(&theme, cx))
+            .when(self.show_panel, |d| {
+                d.child(hdivider("panel-divider", dragging == Some(Divider::Panel), &theme, cx.listener(|this, _: &MouseDownEvent, _, _| {
+                    this.dragging = Some(Divider::Panel)
+                })))
+                .child(div().flex().flex_col().flex_none().h(px(panel_height)).w_full().overflow_hidden().child(cached(self.problems.clone())))
+            });
+        let mut cards = div().flex().flex_row().flex_1().min_h_0().child(editor_column);
         if show_agent {
             cards = cards
                 .child(divider("agent-divider", dragging == Some(Divider::Agent), &theme, cx.listener(|this, _: &MouseDownEvent, _, _| {
@@ -3695,12 +3785,19 @@ impl Project {
                     let server = lsp.status(&scry_core::lsp::file_uri(editor.abs_path()));
                     let (errors, warnings) = lsp.counts();
                     d.when(errors + warnings > 0, |d| {
+                        // Clicking the counts opens Problems (spec 4.8, 11.9).
                         d.child(
                             div()
+                                .id("problem-counts")
                                 .flex()
                                 .gap_1()
-                                .child(div().text_color(if errors > 0 { theme.git_deleted } else { theme.description }).child(format!("⊗ {errors}")))
-                                .child(div().text_color(if warnings > 0 { theme.git_modified } else { theme.description }).child(format!("⚠ {warnings}"))),
+                                .px_1()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.button_hover_bg))
+                                .child(div().text_color(if errors > 0 { theme.diagnostic_error } else { theme.description }).child(format!("⊗ {errors}")))
+                                .child(div().text_color(if warnings > 0 { theme.diagnostic_warning } else { theme.description }).child(format!("⚠ {warnings}")))
+                                .on_click(cx.listener(|this, _, window, cx| this.show_problems(window, cx))),
                         )
                     })
                     .child(editor.path.clone())
@@ -3829,6 +3926,35 @@ fn divider(
         .child(highlight)
         .on_mouse_down(MouseButton::Left, on_down);
     div().relative().flex_none().w(px(DIVIDER)).h_full().bg(theme.card_border).child(gpui::deferred(grab))
+}
+
+/// The line above the bottom panel (spec 4.3), its grab area resizing it (5.4).
+fn hdivider(
+    id: &'static str,
+    dragging: bool,
+    theme: &Theme,
+    on_down: impl Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    let highlight = div()
+        .h(px(1.))
+        .w_full()
+        .when(dragging, |d| d.bg(theme.focus_border))
+        .group_hover(id, |s| s.bg(theme.focus_border));
+    let grab = div()
+        .id(id)
+        .group(id)
+        .absolute()
+        .left_0()
+        .right_0()
+        .top(px(-(SASH - DIVIDER) / 2.))
+        .h(px(SASH))
+        .flex()
+        .flex_col()
+        .justify_center()
+        .cursor_row_resize()
+        .child(highlight)
+        .on_mouse_down(MouseButton::Left, on_down);
+    div().relative().flex_none().h(px(DIVIDER)).w_full().bg(theme.card_border).child(gpui::deferred(grab))
 }
 
 /// A child view that GPUI redraws only when it notifies (its previous layout and paint are reused

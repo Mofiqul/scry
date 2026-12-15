@@ -124,6 +124,12 @@ added = "#587c0c"
 deleted = "#ad0707"
 conflict = "#ad0707"
 
+[diagnostics]
+error = "#e51400"
+warning = "#bf8803"
+info = "#1a85ff"
+hint = "#6c6c6c"
+
 [vim]
 normal = "#0069cc"
 visual = "#b36b00"

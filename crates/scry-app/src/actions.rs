@@ -50,8 +50,15 @@ actions!(
         FocusGroupUp,
         FocusGroupDown,
         SelectColorTheme,
+        TogglePanel,
+        ShowProblems,
+        NextProblem,
+        PreviousProblem,
     ]
 );
+
+// Problems (key context "Problems"; spec 11.9).
+actions!(problems, [LeaveProblems]);
 
 // Quick Open's box (key context "QuickOpen").
 actions!(quick_open, [SelectNextResult, SelectPreviousResult, ConfirmResult, DismissQuickOpen]);
@@ -166,6 +173,25 @@ pub fn bind_keys(cx: &mut App) {
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-b", ToggleFileList, Some("!Terminal")),
         KeyBinding::new("cmd-shift-e", ShowExplorer, None),
+        // The bottom panel and Problems (spec 5.2, 11.9); next / previous diagnostic (11.3).
+        KeyBinding::new("cmd-j", TogglePanel, None),
+        KeyBinding::new("cmd-shift-m", ShowProblems, None),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-j", TogglePanel, Some("!Terminal")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-m", ShowProblems, None),
+        KeyBinding::new("f8", NextProblem, None),
+        KeyBinding::new("shift-f8", PreviousProblem, None),
+        KeyBinding::new("down", SelectNext, Some("Problems")),
+        KeyBinding::new("up", SelectPrevious, Some("Problems")),
+        KeyBinding::new("home", SelectFirst, Some("Problems")),
+        KeyBinding::new("end", SelectLast, Some("Problems")),
+        KeyBinding::new("left", Collapse, Some("Problems")),
+        KeyBinding::new("right", Expand, Some("Problems")),
+        KeyBinding::new("space", ToggleGroup, Some("Problems")),
+        KeyBinding::new("enter", OpenSelected, Some("Problems")),
+        KeyBinding::new("/", FocusFilter, Some("Problems")),
+        KeyBinding::new("escape", LeaveProblems, Some("Problems")),
         KeyBinding::new("ctrl-shift-g", ShowSourceControl, None),
         KeyBinding::new("ctrl-cmd-1", ShowSideBySide, None),
         KeyBinding::new("ctrl-cmd-2", ShowInline, None),

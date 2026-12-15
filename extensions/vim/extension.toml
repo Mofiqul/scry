@@ -91,3 +91,39 @@ command = "list.expand"
 context = "Explorer"
 key = "o"
 command = "list.open"
+
+# Problems (spec 11.9): the same list keys.
+[[keybindings]]
+context = "Problems"
+key = "j"
+command = "list.next"
+
+[[keybindings]]
+context = "Problems"
+key = "k"
+command = "list.previous"
+
+[[keybindings]]
+context = "Problems"
+key = "g g"
+command = "list.first"
+
+[[keybindings]]
+context = "Problems"
+key = "shift-g"
+command = "list.last"
+
+[[keybindings]]
+context = "Problems"
+key = "h"
+command = "list.collapse"
+
+[[keybindings]]
+context = "Problems"
+key = "l"
+command = "list.expand"
+
+[[keybindings]]
+context = "Problems"
+key = "o"
+command = "list.open"

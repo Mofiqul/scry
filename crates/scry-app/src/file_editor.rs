@@ -94,6 +94,8 @@ pub struct FileEditor {
     pub path: String,
     abs: PathBuf,
     state: Option<Entity<EditorState>>,
+    /// The server's diagnostics for this file, for `]d` / `[d` (spec 11.3).
+    diagnostics: Vec<scry_core::lsp::lsp_types::Diagnostic>,
     blocked: Option<Blocked>,
     /// The text as last loaded from or saved to disk.
     saved: String,
@@ -187,7 +189,7 @@ impl FileEditor {
         let abs = backend.root().join(&path);
         let language = scry_core::highlight::language_name(&path).unwrap_or("text");
         let path_for_language = path.clone();
-        let mut this = Self { path, abs, state: None, blocked: None, saved: String::new(), dirty: false, deleted: false, applying: false, conflict: None, ext_owner: None, ext_id: cx.entity_id().as_u64(), typing: true, ext_status: None, applied_selection: None, click_count: 0, right_click_at: Default::default(), context_menu: None, _intercept: None, language: scry_core::highlight::language_name(&path_for_language), lsp, _lsp_sync: None, provider: None, rename: None, _rename_task: None, completion: None, completer: None, _completion_task: None, own_edit: None, hover: None, _hover_task: None, hover_pending: None, _hover_close: None, backend, git_base: None, gutter: None, _gutter_task: None, _git_base_task: None, git_repo: None, _buffer_sync: None, _disk_check: None, disk_generation: 0, preview: Preview::Off, focus_handle: cx.focus_handle(), after_cmd_k: false, md_preview: crate::markdown_preview::MarkdownPreview::new(), split: 0.5, split_dragging: false, split_bounds: Default::default(), last_editor_line: None, last_preview_line: None, editor_settle: 0, preview_settle: 0, preview_text_changed: false };
+        let mut this = Self { path, abs, state: None, diagnostics: Vec::new(), blocked: None, saved: String::new(), dirty: false, deleted: false, applying: false, conflict: None, ext_owner: None, ext_id: cx.entity_id().as_u64(), typing: true, ext_status: None, applied_selection: None, click_count: 0, right_click_at: Default::default(), context_menu: None, _intercept: None, language: scry_core::highlight::language_name(&path_for_language), lsp, _lsp_sync: None, provider: None, rename: None, _rename_task: None, completion: None, completer: None, _completion_task: None, own_edit: None, hover: None, _hover_task: None, hover_pending: None, _hover_close: None, backend, git_base: None, gutter: None, _gutter_task: None, _git_base_task: None, git_repo: None, _buffer_sync: None, _disk_check: None, disk_generation: 0, preview: Preview::Off, focus_handle: cx.focus_handle(), after_cmd_k: false, md_preview: crate::markdown_preview::MarkdownPreview::new(), split: 0.5, split_dragging: false, split_bounds: Default::default(), last_editor_line: None, last_preview_line: None, editor_settle: 0, preview_settle: 0, preview_text_changed: false };
         match this.backend.read_text(&this.abs) {
             Ok(text) => {
                 // Unsaved text the server kept from an earlier window (client-server.md 4.6).
@@ -658,6 +660,7 @@ impl FileEditor {
 
     /// Diagnostics from the server, shown as squiggles.
     pub fn set_diagnostics(&mut self, diagnostics: &[scry_core::lsp::lsp_types::Diagnostic], cx: &mut Context<Self>) {
+        self.diagnostics = diagnostics.to_vec();
         let Some(state) = self.state.clone() else { return };
         state.update(cx, |s, cx| {
             if let Some(set) = s.diagnostics_mut() {
@@ -666,6 +669,16 @@ impl FileEditor {
             }
             cx.notify();
         });
+    }
+
+    /// `]d` / `[d`, F8 / ⇧F8 (spec 11.3): `count` diagnostics on from the cursor, wrapping around
+    /// the file. False when the file has none.
+    pub fn go_to_diagnostic(&mut self, forward: bool, count: usize, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some((line, column)) = self.cursor(cx) else { return false };
+        let starts: Vec<(u32, u32)> = self.diagnostics.iter().map(|d| (d.range.start.line, d.range.start.character)).collect();
+        let Some((line, character)) = next_diagnostic(&starts, ((line - 1) as u32, (column - 1) as u32), forward, count) else { return false };
+        self.go_to(line as usize, character as usize, window, cx);
+        true
     }
 
     /// Moves the cursor to a 0-based line and character (a definition in this file).
@@ -826,6 +839,11 @@ impl FileEditor {
                 }
             }
             "editor.go-to-definition" => window.dispatch_action(Box::new(GoToDefinition), cx),
+            "editor.next-diagnostic" | "editor.previous-diagnostic" => {
+                if !self.go_to_diagnostic(command.id == "editor.next-diagnostic", command.count(), window, cx) {
+                    cx.emit(FileEditorEvent::Message("No diagnostics in this file".into(), false));
+                }
+            }
             "editor.hover" => self.hover_at_cursor(window, cx),
             "editor.rename" => self.start_rename(command.args.first().cloned(), window, cx),
             "editor.code-actions" => window.dispatch_action(Box::new(gpui_kit::component::input::ToggleCodeActions), cx),
@@ -2067,9 +2085,44 @@ impl Render for FileEditor {
     }
 }
 
+/// The diagnostic start `count` steps from `cursor` (after it going forward, before it going
+/// back), wrapping around; `None` without any.
+fn next_diagnostic(starts: &[(u32, u32)], cursor: (u32, u32), forward: bool, count: usize) -> Option<(u32, u32)> {
+    let mut starts = starts.to_vec();
+    starts.sort();
+    starts.dedup();
+    if starts.is_empty() {
+        return None;
+    }
+    let n = starts.len();
+    // The first index past the cursor in the direction of travel, then `count - 1` more.
+    let steps = count.max(1) - 1;
+    let index = if forward {
+        let first = starts.iter().position(|&s| s > cursor).unwrap_or(0);
+        (first + steps) % n
+    } else {
+        let first = starts.iter().rposition(|&s| s < cursor).unwrap_or(n - 1);
+        (first + n - steps % n) % n
+    };
+    Some(starts[index])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn next_and_previous_diagnostic_wrap_around() {
+        let starts = [(9, 0), (2, 4), (5, 1)];
+        assert_eq!(next_diagnostic(&starts, (3, 0), true, 1), Some((5, 1)));
+        assert_eq!(next_diagnostic(&starts, (5, 1), true, 1), Some((9, 0)), "not the one under the cursor");
+        assert_eq!(next_diagnostic(&starts, (9, 0), true, 1), Some((2, 4)), "wraps");
+        assert_eq!(next_diagnostic(&starts, (3, 0), true, 2), Some((9, 0)), "a count");
+        assert_eq!(next_diagnostic(&starts, (3, 0), false, 1), Some((2, 4)));
+        assert_eq!(next_diagnostic(&starts, (2, 4), false, 1), Some((9, 0)), "wraps back");
+        assert_eq!(next_diagnostic(&starts, (9, 0), false, 2), Some((2, 4)));
+        assert_eq!(next_diagnostic(&[], (0, 0), true, 1), None);
+    }
 
     #[gpui::test]
     fn source_files_open_with_their_language(cx: &mut gpui::TestAppContext) {

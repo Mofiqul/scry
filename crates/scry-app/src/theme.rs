@@ -135,6 +135,12 @@ pub struct Theme {
     pub git_deleted: Rgba,
     pub git_conflict: Rgba,
 
+    /// Diagnostics (spec 11.3): squiggles, the status bar's counts, Problems.
+    pub diagnostic_error: Rgba,
+    pub diagnostic_warning: Rgba,
+    pub diagnostic_info: Rgba,
+    pub diagnostic_hint: Rgba,
+
     pub mode_normal: Rgba,
     pub mode_visual: Rgba,
     pub mode_search: Rgba,
@@ -198,7 +204,7 @@ impl Theme {
 
     /// A resolved theme, for drawing.
     pub fn from_colors(t: &ColorTheme) -> Self {
-        let (ui, diff, git, vim) = (&t.ui, &t.diff, &t.git, &t.vim);
+        let (ui, diff, git, vim, diagnostics) = (&t.ui, &t.diff, &t.git, &t.vim, &t.diagnostics);
         Self {
             name: t.name.clone(),
             is_dark: t.dark,
@@ -253,6 +259,10 @@ impl Theme {
             git_added: rgba(git.added),
             git_deleted: rgba(git.deleted),
             git_conflict: rgba(git.conflict),
+            diagnostic_error: rgba(diagnostics.error),
+            diagnostic_warning: rgba(diagnostics.warning),
+            diagnostic_info: rgba(diagnostics.info),
+            diagnostic_hint: rgba(diagnostics.hint),
             mode_normal: rgba(vim.normal),
             mode_visual: rgba(vim.visual),
             mode_search: rgba(vim.search),
@@ -360,6 +370,11 @@ mod before_themes_were_data {
             git_deleted: rgb(0xf48771),
             git_conflict: rgb(0xf48771),
 
+            diagnostic_error: rgb(0xf14c4c),
+            diagnostic_warning: rgb(0xcca700),
+            diagnostic_info: rgb(0x3794ff),
+            diagnostic_hint: rgba(0xeeeeeeb3),
+
             mode_normal: rgb(0x297aa0),
             mode_visual: rgb(0xb5772a),
             mode_search: rgb(0x3f8f4f),
@@ -437,6 +452,11 @@ mod before_themes_were_data {
             git_added: rgb(0x587c0c),
             git_deleted: rgb(0xad0707),
             git_conflict: rgb(0xad0707),
+
+            diagnostic_error: rgb(0xe51400),
+            diagnostic_warning: rgb(0xbf8803),
+            diagnostic_info: rgb(0x1a85ff),
+            diagnostic_hint: rgb(0x6c6c6c),
 
             mode_normal: rgb(0x0069cc),
             mode_visual: rgb(0xb36b00),
@@ -526,7 +546,7 @@ impl Theme {
     pub(crate) fn kit_highlight(&self) -> serde_json::Value {
         let token = |t: scry_core::Token| serde_json::json!({ "color": hex(self.token_color(t)) });
         use scry_core::Token::*;
-        serde_json::json!({
+        let mut theme = serde_json::json!({
             "name": "Scry",
             "appearance": if self.is_dark { "dark" } else { "light" },
             "style": {
@@ -555,7 +575,13 @@ impl Theme {
                     "emphasis": { "font_style": "italic" }, "emphasis.strong": { "font_weight": 700 }
                 }
             }
-        })
+        });
+        // Squiggles (spec 11.3).
+        let style = &mut theme["style"];
+        for (key, color) in [("error", self.diagnostic_error), ("warning", self.diagnostic_warning), ("info", self.diagnostic_info), ("hint", self.diagnostic_hint)] {
+            style[key] = hex(color).into();
+        }
+        theme
     }
 
     /// Sets this theme as the global and makes GPUI Kit's components (the code editor) follow

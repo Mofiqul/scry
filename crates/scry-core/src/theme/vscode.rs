@@ -91,6 +91,10 @@ pub const COLORS: &[(&str, &[&str])] = &[
     ("gitDecoration.addedResourceForeground", &["git.added", "ui.live"]),
     ("gitDecoration.deletedResourceForeground", &["git.deleted"]),
     ("gitDecoration.conflictingResourceForeground", &["git.conflict"]),
+    ("editorError.foreground", &["diagnostics.error"]),
+    ("editorWarning.foreground", &["diagnostics.warning"]),
+    ("editorInfo.foreground", &["diagnostics.info"]),
+    ("editorHint.foreground", &["diagnostics.hint"]),
 ];
 
 /// Each syntax kind and the TextMate scope standing for it: a `tokenColors` rule colours the
@@ -336,6 +340,16 @@ mod tests {
         let base = ColorTheme::scry_dark();
         assert_eq!(theme.ui.status_bar, base.ui.status_bar);
         assert_eq!(theme.syntax.number, base.syntax.number);
+    }
+
+    #[test]
+    fn diagnostic_colors_come_from_the_editor_keys() {
+        let text = r##"{ "type": "dark", "colors": { "editorError.foreground": "#ff0000", "editorHint.foreground": "#00ff00" } }"##;
+        let (theme, problems) = parse(text, "x").unwrap().resolve_over(None);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(theme.diagnostics.error, Color::parse("#ff0000").unwrap());
+        assert_eq!(theme.diagnostics.hint, Color::parse("#00ff00").unwrap());
+        assert_eq!(theme.diagnostics.warning, ColorTheme::scry_dark().diagnostics.warning, "the rest from the built-in");
     }
 
     #[test]

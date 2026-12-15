@@ -32,6 +32,9 @@ pub struct TabState {
     pub show_files: bool,
     pub show_agent: bool,
     pub files_width: f32,
+    /// The bottom panel under the editor (Problems, spec 4.3): shown, and its height.
+    pub show_panel: bool,
+    pub panel_height: f32,
     pub agent_width: f32,
     /// File list shown as a folder tree rather than a flat list.
     pub tree: bool,
@@ -144,7 +147,7 @@ pub enum SavedTab {
 
 impl Default for TabState {
     fn default() -> Self {
-        Self { host: None, path: PathBuf::new(), inline: false, show_files: true, show_agent: true, files_width: 280.0, agent_width: 400.0, tree: false, explorer: false, files: Vec::new(), active_file: None, recent: Vec::new(), groups: None, active_group: 0, spaces: Vec::new(), active_space: 0, explorer_root: None, agent_thread_ids: Vec::new(), active_agent_thread: None, agent_threads: Vec::new() }
+        Self { host: None, path: PathBuf::new(), inline: false, show_files: true, show_agent: true, files_width: 280.0, show_panel: false, panel_height: 200.0, agent_width: 400.0, tree: false, explorer: false, files: Vec::new(), active_file: None, recent: Vec::new(), groups: None, active_group: 0, spaces: Vec::new(), active_space: 0, explorer_root: None, agent_thread_ids: Vec::new(), active_agent_thread: None, agent_threads: Vec::new() }
     }
 }
 
@@ -365,6 +368,7 @@ mod tests {
         let session: Session = toml::from_str("active = 0\n[[tabs]]\npath = \"/tmp\"\n").unwrap();
         assert_eq!(session.tabs[0].files_width, 280.0);
         assert!(session.tabs[0].show_files);
+        assert_eq!((session.tabs[0].show_panel, session.tabs[0].panel_height), (false, 200.0), "the bottom panel");
     }
 
     #[test]

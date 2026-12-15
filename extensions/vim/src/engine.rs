@@ -152,6 +152,9 @@ pub enum Effect {
     Run(Command),
     NextChange(usize),
     PreviousChange(usize),
+    /// `]d` / `[d` in a file tab: the next / previous diagnostic (spec 11.3).
+    NextDiagnostic(usize),
+    PreviousDiagnostic(usize),
     OpenFold,
     CloseFolds,
     ToggleFold,
@@ -531,6 +534,8 @@ impl Vim {
             ('z', Key::Char('R')) => Effect::OpenAllFolds,
             (']', Key::Char('c')) => Effect::NextChange(count),
             ('[', Key::Char('c')) => Effect::PreviousChange(count),
+            (']', Key::Char('d')) if self.editable => Effect::NextDiagnostic(count),
+            ('[', Key::Char('d')) if self.editable => Effect::PreviousDiagnostic(count),
             (kind @ ('f' | 't' | 'F' | 'T'), Key::Char(target)) => {
                 self.last_find = Some((kind, target));
                 self.find_char(buf, kind, target, count, false)
@@ -1309,6 +1314,10 @@ mod tests {
         let mut v = Vim::default();
         assert_eq!(keys(&mut v, &b, "]c").last(), Some(&Effect::NextChange(1)));
         assert_eq!(keys(&mut v, &b, "3[c").last(), Some(&Effect::PreviousChange(3)));
+        assert_eq!(keys(&mut v, &b, "]d").last(), Some(&Effect::None), "no diagnostics in a diff");
+        let mut e = Vim::editable();
+        assert_eq!(keys(&mut e, &b, "]d").last(), Some(&Effect::NextDiagnostic(1)));
+        assert_eq!(keys(&mut e, &b, "2[d").last(), Some(&Effect::PreviousDiagnostic(2)));
         assert_eq!(keys(&mut v, &b, "zo").last(), Some(&Effect::OpenFold));
         assert_eq!(keys(&mut v, &b, "zc").last(), Some(&Effect::CloseFolds));
         assert_eq!(keys(&mut v, &b, "zR").last(), Some(&Effect::OpenAllFolds));

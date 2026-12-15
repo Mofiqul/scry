@@ -99,7 +99,9 @@ pub fn launch(transport: &Transport, find_binary: impl Fn(&str) -> Option<PathBu
     let path = format!("\"$HOME/.scry/bin/{}\"", binary_name());
 
     progress(&format!("Connecting to {host}…"));
-    let probe = format!("if [ -x {path} ]; then echo present; else echo missing; uname -sm; fi");
+    // The leading newline ends anything the host's shell startup printed without one (like the
+    // OSC 133 prompt marks of some distros' vte.sh), so the answer starts a line of its own.
+    let probe = format!("echo; if [ -x {path} ]; then echo present; else echo missing; uname -sm; fi");
     let output = transport.command(&probe).stdin(Stdio::null()).output().map_err(|e| format!("Couldn't run ssh: {e}"))?;
     if !output.status.success() {
         return Err(format!("Couldn't connect to {host}: {}", String::from_utf8_lossy(&output.stderr).trim()));
@@ -147,7 +149,8 @@ pub fn launch(transport: &Transport, find_binary: impl Fn(&str) -> Option<PathBu
             let errors = errors.lock().unwrap().trim().to_string();
             return Err(format!("The Scry server on {host} didn't start{}", if errors.is_empty() { String::new() } else { format!(": {errors}") }));
         }
-        if line == STDIO_GREETING {
+        // Shell startup output may come before it on the same line (see the probe above).
+        if line.ends_with(STDIO_GREETING) {
             break;
         }
         skipped += n;

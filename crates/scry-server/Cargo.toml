@@ -9,10 +9,12 @@ name = "scry-server"
 path = "src/main.rs"
 
 [dependencies]
+# ACP agents run here, on the server (client-server.md 4.9).
+agent-client-protocol = "5.9"
 scry-core.workspace = true
 scry-proto.workspace = true
 futures = "0.3"
 ghostty-vt = { version = "=0.9.0", default-features = false }
 libc = "0.2"
-serde = "1"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"

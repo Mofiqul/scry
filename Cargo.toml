@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/scry-core", "crates/scry-proto", "crates/scry-server", "crates/scry-app"]
+members = ["crates/scry-core", "crates/scry-proto", "crates/scry-server", "crates/scry-app", "crates/scry-ext", "crates/scry-ext-api", "extensions/vim"]
 
 [workspace.package]
 version = "0.1.0"
@@ -29,13 +29,23 @@ gpui-kit = { version = "=0.12.0", default-features = false, features = [
 # Debug builds: optimize dependencies (GPUI's layout, text shaping and rendering run every frame and
 # are 10-30x slower unoptimized, which makes scrolling choppy), and lightly optimize Scry itself.
 # Incremental rebuilds of Scry stay fast; dependencies are only compiled once.
+# Debug info is trimmed to keep target/ small: Scry keeps file:line for backtraces, dependencies
+# carry none. For full lldb variable inspection, set `debug = true` locally.
 [profile.dev]
 opt-level = 1
+debug = "line-tables-only"
 
 [profile.dev.package."*"]
 opt-level = 3
+debug = false
 
 [profile.release]
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# Release with symbols, for `sample` / Instruments (e.g. idle-energy hunts).
+[profile.profiling]
+inherits = "release"
+strip = false
+debug = "line-tables-only"

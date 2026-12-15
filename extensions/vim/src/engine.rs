@@ -1,5 +1,6 @@
-//! Vim keys for the read-only diff view (spec 10.2). UI-free: the view feeds keys in and
-//! applies the returned [`Effect`]s; the text comes from a [`Buffer`] (one side of the diff).
+//! Vim keys (spec Article 10). UI-free: the extension's glue (`lib.rs`) feeds keys in and turns
+//! the returned [`Effect`]s into extension API calls; the text comes from a [`Buffer`] (a file
+//! tab's lines, or one side of a diff).
 //!
 //! Normal: counts, `h j k l`, `w b e`, `0 ^ $`, `gg G`, `{ }`, `Ctrl-d/u/f/b`, `/ ? n N * #`,
 //! `v V ⌃v`, `yy`, `]c [c`, `zo zc za zR zM`, `Enter`/`o` (open the file in a tab), `:` commands,
@@ -14,7 +15,8 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 mod edit;
-pub use edit::{Register, cursor_at, offset};
+mod object;
+pub use edit::{Register, cursor_at, offset, slice};
 
 /// A key press, already decoded from the UI toolkit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,7 +45,8 @@ pub trait Buffer {
     fn line(&self, row: usize) -> Option<&str>;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// Ordered by row, then column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub struct Cursor {
     pub row: usize,
     /// Byte offset in the line.
@@ -160,11 +163,12 @@ pub enum Effect {
     FocusFileList,
     /// Show a message (e.g. "Pattern not found").
     Message(String),
-    /// Replace the bytes in `range` (offsets in the whole text, `\n` between lines) with `text`,
-    /// then put the cursor at byte offset `cursor` of the new text. One undo step.
-    Edit { range: Range<usize>, text: String, cursor: usize },
-    /// Enter Insert mode with the cursor at `cursor` (after applying `edit`, if any).
-    Insert { edit: Option<(Range<usize>, String)>, cursor: usize },
+    /// Replace the text from `start` to `end` (exclusive; `\n` between lines) with `text`, then
+    /// put the cursor at `cursor` in the new text. One undo step. Positions, not offsets, so an
+    /// edit costs the rows it touches, not the whole text.
+    Edit { start: Cursor, end: Cursor, text: String, cursor: Cursor },
+    /// Enter Insert mode with the cursor at `cursor` (after applying `edit`: start, end, text).
+    Insert { edit: Option<(Cursor, Cursor, String)>, cursor: Cursor },
     Undo(usize),
     Redo(usize),
     /// `"+p` / `"+P`: the view reads the clipboard and calls [`Vim::paste_text`].
@@ -483,6 +487,12 @@ impl Vim {
             Key::Escape => Effect::FocusFileList,
             Key::Enter | Key::Char('o') => Effect::OpenFile,
             Key::Tab => Effect::FocusOtherPane,
+            // A text object (`viw`, `vap`, `vi{`…).
+            Key::Char(c @ ('i' | 'a')) if visual => {
+                self.pending = Some(c);
+                self.count = count_given.then_some(count);
+                Effect::None
+            }
             Key::Char(c @ ('g' | 'z' | ']' | '[' | 'y' | 'f' | 't' | 'F' | 'T')) => {
                 self.pending = Some(c);
                 self.count = count_given.then_some(count);
@@ -508,6 +518,9 @@ impl Vim {
             }
             (GR, Key::Char('n')) => Effect::Rename,
             (GR, Key::Char('a')) => Effect::CodeActions,
+            (c @ ('i' | 'a'), Key::Char(object)) if matches!(self.mode, Mode::Visual(_)) => {
+                self.select_object(buf, c == 'i', object, count)
+            }
             ('g', Key::Char('g')) => {
                 let last = buf.line_count() - 1;
                 self.go_to_row(buf, if count_given { (count - 1).min(last) } else { 0 })
@@ -722,12 +735,13 @@ impl Vim {
         Effect::Moved
     }
 
-    /// `%`: the bracket matching the one under (or after) the cursor on this line.
+    /// `%`: the bracket matching the one under (or after) the cursor on this line. Reads rows
+    /// only until the match.
     fn match_bracket(&mut self, buf: &impl Buffer) -> Effect {
-        let all = edit::joined(buf);
-        let at = edit::offset(buf, self.cursor);
-        let line_end = at - self.cursor.col.min(text(buf, self.cursor.row).len()) + text(buf, self.cursor.row).len();
-        let Some((start, open)) = all[at..line_end].char_indices().find(|(_, c)| "()[]{}".contains(*c)).map(|(i, c)| (at + i, c))
+        let row = self.cursor.row;
+        let line = text(buf, row);
+        let from = self.cursor.col.min(line.len());
+        let Some((col, open)) = line[from..].char_indices().find(|(_, c)| "()[]{}".contains(*c)).map(|(i, c)| (from + i, c))
         else {
             return Effect::None;
         };
@@ -741,33 +755,41 @@ impl Vim {
         };
         let mut depth = 0usize;
         let mut found = None;
-        let mut visit = |i: usize, c: char| {
+        let mut visit = |at: Cursor, c: char| {
             if c == open {
                 depth += 1;
             } else if c == pair {
                 depth -= 1;
                 if depth == 0 {
-                    found = Some(i);
+                    found = Some(at);
                     return true;
                 }
             }
             false
         };
         if forward {
-            for (i, c) in all[start..].char_indices() {
-                if visit(start + i, c) {
-                    break;
+            'scan: for r in row..buf.line_count() {
+                let l = text(buf, r);
+                let first = if r == row { col } else { 0 };
+                for (i, c) in l[first..].char_indices() {
+                    if visit(Cursor { row: r, col: first + i }, c) {
+                        break 'scan;
+                    }
                 }
             }
         } else {
-            for (i, c) in all[..start + open.len_utf8()].char_indices().rev() {
-                if visit(i, c) {
-                    break;
+            'scan: for r in (0..=row).rev() {
+                let l = text(buf, r);
+                let last = if r == row { col + open.len_utf8() } else { l.len() };
+                for (i, c) in l[..last].char_indices().rev() {
+                    if visit(Cursor { row: r, col: i }, c) {
+                        break 'scan;
+                    }
                 }
             }
         }
         let Some(found) = found else { return Effect::None };
-        self.cursor = edit::cursor_at(&all, found);
+        self.cursor = found;
         self.want_col = self.char_col(buf);
         Effect::Moved
     }
@@ -814,15 +836,8 @@ impl Vim {
             }
             Visual::Char => {}
         }
-        let mut parts = Vec::new();
-        for row in start.row..=end.row {
-            let Some(line) = buf.line(row) else { continue };
-            let from = if row == start.row { start.col.min(line.len()) } else { 0 };
-            let to = if row == end.row { next_char(line, end.col).min(line.len()) } else { line.len() };
-            parts.push(&line[from..to.max(from)]);
-        }
         let lines = end.row - start.row + 1;
-        Effect::Yank { text: parts.join("\n"), lines }
+        Effect::Yank { text: slice(buf, start, visual_end(buf, end)), lines }
     }
 
     /// The block's text, one line per row (empty for rows that end before it).
@@ -1007,6 +1022,27 @@ fn clamp_col(line: &str, col: usize) -> usize {
         col -= 1;
     }
     col
+}
+
+/// Just after the Visual selection's last position `p`: past the line break when `p` is on a
+/// line's end (Vim's selection can include it).
+fn visual_end<B: Buffer + ?Sized>(buf: &B, p: Cursor) -> Cursor {
+    let line = text(buf, p.row);
+    if p.col >= line.len() && p.row + 1 < buf.line_count() {
+        Cursor { row: p.row + 1, col: 0 }
+    } else {
+        Cursor { row: p.row, col: next_char(line, p.col) }
+    }
+}
+
+/// The Visual position of the last character before `end` (the reverse of [`visual_end`]): a
+/// line's end when `end` starts the next row.
+fn last_selected<B: Buffer + ?Sized>(buf: &B, end: Cursor) -> Cursor {
+    if end.col == 0 && end.row > 0 {
+        Cursor { row: end.row - 1, col: text(buf, end.row - 1).len() }
+    } else {
+        Cursor { row: end.row, col: prev_char(text(buf, end.row), end.col) }
+    }
 }
 
 fn ordered(a: Cursor, b: Cursor) -> (Cursor, Cursor) {

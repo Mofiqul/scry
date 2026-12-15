@@ -1,152 +1,14 @@
 //! Drives a server over an in-memory socket pair (client-server.md 9).
 
-use std::io::BufReader;
-use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+mod common;
+
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use common::{Client, TempDir};
 use scry_core::{CommitOptions, Group, Status, WatchEvent};
-use scry_proto::{ClientMessage, Event, Frame, Opened, PROTOCOL_VERSION, Request, ServerMessage, VERSION, Welcome};
+use scry_proto::{Event, Frame, Opened, PROTOCOL_VERSION, Request};
 use scry_server::Server;
-use serde::de::DeserializeOwned;
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new() -> TempDir {
-        static COUNT: AtomicUsize = AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!("scry-server-test-{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed)));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        TempDir(dir.canonicalize().unwrap())
-    }
-
-    fn repo() -> TempDir {
-        let dir = TempDir::new();
-        git(&dir.0, &["init", "--quiet", "--initial-branch=main"]);
-        git(&dir.0, &["config", "user.email", "test@example.com"]);
-        git(&dir.0, &["config", "user.name", "Test"]);
-        git(&dir.0, &["config", "commit.gpgsign", "false"]);
-        std::fs::write(dir.0.join("a.txt"), "one\n").unwrap();
-        git(&dir.0, &["add", "."]);
-        git(&dir.0, &["commit", "--quiet", "-m", "first"]);
-        dir
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn git(dir: &Path, args: &[&str]) {
-    assert!(Command::new("git").args(args).current_dir(dir).status().unwrap().success());
-}
-
-/// A connected test client.
-struct Client {
-    reader: BufReader<UnixStream>,
-    writer: UnixStream,
-    next_id: u64,
-    /// Frames that arrived while waiting for something else.
-    backlog: Vec<Frame>,
-    welcome: Welcome,
-}
-
-impl Client {
-    fn connect(server: &Server) -> Client {
-        Self::try_connect(server, PROTOCOL_VERSION).unwrap()
-    }
-
-    fn try_connect(server: &Server, protocol_version: u32) -> Result<Client, String> {
-        let (ours, theirs) = UnixStream::pair().unwrap();
-        let server = server.clone();
-        std::thread::spawn(move || {
-            let reader = theirs.try_clone().unwrap();
-            server.serve(reader, theirs);
-        });
-        let mut writer = ours.try_clone().unwrap();
-        ours.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-        let mut reader = BufReader::new(ours);
-        Frame::message(&ClientMessage::Hello { protocol_version, client_version: VERSION.into() }).write_to(&mut writer).unwrap();
-        let Some(Frame::Message(body)) = Frame::read_from(&mut reader).unwrap() else { panic!("no handshake reply") };
-        match scry_proto::decode::<ServerMessage>(&body).unwrap() {
-            ServerMessage::Welcome(welcome) => Ok(Client { reader, writer, next_id: 1, backlog: Vec::new(), welcome }),
-            ServerMessage::Refused { reason } => Err(reason),
-            other => panic!("unexpected {other:?}"),
-        }
-    }
-
-    fn send(&mut self, request: Request) -> u64 {
-        let id = self.next_id;
-        self.next_id += 1;
-        Frame::message(&ClientMessage::Request { id, request }).write_to(&mut self.writer).unwrap();
-        id
-    }
-
-    fn read(&mut self) -> Frame {
-        Frame::read_from(&mut self.reader).unwrap().expect("the server closed the connection")
-    }
-
-    /// Sends a request and waits for its response, keeping other frames for later.
-    fn call<T: DeserializeOwned>(&mut self, request: Request) -> Result<T, String> {
-        let id = self.send(request);
-        loop {
-            let frame = self.read();
-            if let Frame::Message(body) = &frame
-                && let ServerMessage::Response { id: got, result } = scry_proto::decode(body).unwrap()
-                && got == id
-            {
-                return result.map(|value| serde_json::from_value(value).unwrap());
-            }
-            self.backlog.push(frame);
-        }
-    }
-
-    /// The next event matching `want`, from the backlog first.
-    fn event(&mut self, want: impl Fn(&Event) -> bool) -> Event {
-        let is_match = |frame: &Frame| match frame {
-            Frame::Message(body) => match scry_proto::decode::<ServerMessage>(body).unwrap() {
-                ServerMessage::Event(event) if want(&event) => Some(event),
-                _ => None,
-            },
-            _ => None,
-        };
-        if let Some(i) = self.backlog.iter().position(|f| is_match(f).is_some()) {
-            return is_match(&self.backlog.remove(i)).unwrap();
-        }
-        loop {
-            let frame = self.read();
-            if let Some(event) = is_match(&frame) {
-                return event;
-            }
-            self.backlog.push(frame);
-        }
-    }
-
-    /// Terminal output for `id` until it contains `needle`.
-    fn terminal_output_until(&mut self, id: u64, needle: &str) -> String {
-        let mut seen = Vec::new();
-        for frame in std::mem::take(&mut self.backlog) {
-            match frame {
-                Frame::Terminal { id: got, data } if got == id => seen.extend(data),
-                other => self.backlog.push(other),
-            }
-        }
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while !String::from_utf8_lossy(&seen).contains(needle) {
-            assert!(Instant::now() < deadline, "no {needle:?} in {:?}", String::from_utf8_lossy(&seen));
-            match self.read() {
-                Frame::Terminal { id: got, data } if got == id => seen.extend(data),
-                other => self.backlog.push(other),
-            }
-        }
-        String::from_utf8_lossy(&seen).into_owned()
-    }
-}
 
 #[test]
 fn refuses_a_client_with_another_protocol_version() {
@@ -243,7 +105,7 @@ fn a_terminal_keeps_running_and_its_screen_comes_back_on_attach() {
     let id: u64 = client
         .call(Request::TerminalSpawn { root: dir.0.clone(), cwd: None, size: (80, 24), agent: Some("echo before_$((40+2)); sleep 30".into()) })
         .unwrap();
-    let () = client.call(Request::TerminalAttach { id }).unwrap();
+    let _size: Option<(u16, u16)> = client.call(Request::TerminalAttach { id }).unwrap();
     client.terminal_output_until(id, "before_42");
     let name = client.event(|e| matches!(e, Event::TerminalProcess { id: got, name: Some(_), .. } if *got == id));
     assert!(matches!(name, Event::TerminalProcess { .. }));
@@ -253,14 +115,14 @@ fn a_terminal_keeps_running_and_its_screen_comes_back_on_attach() {
     let mut client = Client::connect(&server);
     assert_eq!(client.welcome.terminals.iter().map(|t| t.id).collect::<Vec<_>>(), [id]);
     assert_eq!(client.welcome.terminals[0].root, dir.0);
-    let () = client.call(Request::TerminalAttach { id }).unwrap();
+    let _size: Option<(u16, u16)> = client.call(Request::TerminalAttach { id }).unwrap();
     let snapshot = client.terminal_output_until(id, "before_42");
     assert!(snapshot.contains("before_42"), "{snapshot}");
 
     let () = client.call(Request::TerminalResize { id, size: (100, 30) }).unwrap();
     let () = client.call(Request::TerminalKill { id }).unwrap();
     client.event(|e| matches!(e, Event::TerminalExited { id: got } if *got == id));
-    assert!(client.call::<()>(Request::TerminalAttach { id }).is_err());
+    assert!(client.call::<Option<(u16, u16)>>(Request::TerminalAttach { id }).is_err());
     assert!(Client::connect(&server).welcome.terminals.is_empty());
 }
 
@@ -270,7 +132,7 @@ fn terminal_input_reaches_the_shell() {
     let server = Server::new(None);
     let mut client = Client::connect(&server);
     let id: u64 = client.call(Request::TerminalSpawn { root: dir.0.clone(), cwd: None, size: (80, 24), agent: Some("cat".into()) }).unwrap();
-    let () = client.call(Request::TerminalAttach { id }).unwrap();
+    let _size: Option<(u16, u16)> = client.call(Request::TerminalAttach { id }).unwrap();
     Frame::Terminal { id, data: b"typed_input\r".to_vec() }.write_to(&mut client.writer).unwrap();
     client.terminal_output_until(id, "typed_input");
     let () = client.call(Request::TerminalKill { id }).unwrap();
@@ -295,36 +157,6 @@ fn language_server_bytes_tunnel_both_ways() {
     assert_eq!(echoed, b"Content-Length: 2\r\n\r\n{}");
     let () = client.call(Request::LspStop { id }).unwrap();
     client.event(|e| matches!(e, Event::LspExited { id: got } if *got == id));
-}
-
-#[test]
-fn agents_get_their_environment_and_say_why_they_ended() {
-    let dir = TempDir::new();
-    let server = Server::new(None);
-    let mut client = Client::connect(&server);
-    // A configured agent is listed; an agent runs in the project with its own variables and its
-    // stderr comes back with its exit (client-server.md 4.9).
-    let config = vec![scry_core::AgentConfig { name: "Echo".into(), command: "/bin/sh".into(), args: vec![], env: Default::default() }];
-    let agents: Vec<scry_core::agents::AgentSpec> = client.call(Request::ResolveAgents { config }).unwrap();
-    assert!(agents.iter().any(|a| a.name == "Echo" && a.command == "/bin/sh"));
-    let spec = scry_core::agents::AgentSpec {
-        name: "Echo".into(),
-        command: "/bin/sh".into(),
-        args: vec!["-c".into(), "read line; echo \"$GREETING $line $(pwd)\"; echo bye >&2".into()],
-        env: vec![("GREETING".into(), "hi".into())],
-    };
-    let id: u64 = client.call(Request::AgentStart { root: dir.0.clone(), spec }).unwrap();
-    Frame::Lsp { id, data: b"there\n".to_vec() }.write_to(&mut client.writer).unwrap();
-    let mut out = Vec::new();
-    while !out.ends_with(b"\n") {
-        match client.read() {
-            Frame::Lsp { id: got, data } if got == id => out.extend(data),
-            other => client.backlog.push(other),
-        }
-    }
-    assert_eq!(String::from_utf8(out).unwrap(), format!("hi there {}\n", dir.0.display()));
-    let Event::AgentExited { stderr, .. } = client.event(|e| matches!(e, Event::AgentExited { id: got, .. } if *got == id)) else { unreachable!() };
-    assert_eq!(stderr, "bye\n");
 }
 
 #[test]

@@ -21,7 +21,9 @@ pub mod repository;
 pub mod servers;
 pub mod session;
 pub mod status;
-pub mod vim;
+pub mod theme;
+pub mod transcript;
+pub mod process_tree;
 pub mod watcher;
 
 pub use config::{AgentConfig, Config, ConfigWatcher, LspServerConfig};

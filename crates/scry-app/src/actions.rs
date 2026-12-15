@@ -43,11 +43,13 @@ actions!(
         SplitRight,
         SplitDown,
         ToggleZoomPane,
+        ToggleFloatPane,
         ClearTerminal,
         FocusGroupLeft,
         FocusGroupRight,
         FocusGroupUp,
         FocusGroupDown,
+        SelectColorTheme,
     ]
 );
 
@@ -78,13 +80,16 @@ actions!(rename, [RenameSymbol, ConfirmRename, CancelRename]);
 actions!(completion, [TriggerSuggest]);
 
 // ⌥⌘C in a file tab: copy `name.rs:10` / `name.rs:10-14`.
-actions!(file_editor, [CopyLocation]);
+actions!(file_editor, [CopyLocation, AddToAgent]);
 
 // Commit message field (key context "CommitBox").
 actions!(commit_box, [CommitChanges, LeaveCommitBox]);
 
 // Source control keys in the file list.
 actions!(file_list_scm, [DiscardSelected]);
+
+// The terminal's copy, paste and select all (key context "Terminal"; its context menu, spec 12.1).
+actions!(terminal, [TerminalCopy, TerminalPaste, TerminalSelectAll]);
 
 // Explorer context-menu operations (spec 7.2), plus the inline name row's keys.
 actions!(
@@ -123,6 +128,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-.", gpui_kit::component::input::ToggleCodeActions, Some("Input")),
         KeyBinding::new("f2", RenameSymbol, Some("Input")),
         KeyBinding::new("cmd-alt-c", CopyLocation, Some("Input")),
+        // A mention of the file (and selected lines) typed into the agent's terminal (spec 12.7).
+        KeyBinding::new("cmd-alt-k", AddToAgent, Some("Input")),
         KeyBinding::new("enter", ConfirmRename, Some("RenameBox")),
         KeyBinding::new("escape", CancelRename, Some("RenameBox")),
         KeyBinding::new("cmd-shift-]", NextTab, None),
@@ -137,8 +144,6 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-8", ActivateTab8, None),
         KeyBinding::new("cmd-9", ActivateLastTab, None),
         KeyBinding::new("cmd-b", ToggleFileList, None),
-        KeyBinding::new("cmd-alt-b", ToggleAgentPanel, None),
-        KeyBinding::new("cmd-l", FocusAgentPrompt, None),
         KeyBinding::new("escape", CancelAgentTurn, Some("AgentPanel")),
         KeyBinding::new("cmd-n", NewAgentThread, Some("AgentPanel")),
         KeyBinding::new("cmd-e", EditAgentPlan, Some("AgentPanel")),
@@ -160,8 +165,6 @@ pub fn bind_keys(cx: &mut App) {
         // VS Code's keys elsewhere; the terminal keeps ⌃B (tmux, shells).
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-b", ToggleFileList, Some("!Terminal")),
-        #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-alt-b", ToggleAgentPanel, Some("!Terminal")),
         KeyBinding::new("cmd-shift-e", ShowExplorer, None),
         KeyBinding::new("ctrl-shift-g", ShowSourceControl, None),
         KeyBinding::new("ctrl-cmd-1", ShowSideBySide, None),
@@ -176,10 +179,16 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-k cmd-\\", SplitDown, None),
         // Full: the focused pane fills its tab (spec 9.8).
         KeyBinding::new("cmd-shift-enter", ToggleZoomPane, None),
+        // The terminal's ⌘C / ⌘V / ⌘A (its context menu shows them; spec 12.1).
+        KeyBinding::new("cmd-c", TerminalCopy, Some("Terminal")),
+        KeyBinding::new("cmd-v", TerminalPaste, Some("Terminal")),
+        KeyBinding::new("cmd-a", TerminalSelectAll, Some("Terminal")),
         KeyBinding::new("cmd-k cmd-left", FocusGroupLeft, None),
         KeyBinding::new("cmd-k cmd-right", FocusGroupRight, None),
         KeyBinding::new("cmd-k cmd-up", FocusGroupUp, None),
         KeyBinding::new("cmd-k cmd-down", FocusGroupDown, None),
+        // The colour theme picker, as in VS Code (spec 4.2).
+        KeyBinding::new("cmd-k cmd-t", SelectColorTheme, None),
         KeyBinding::new("cmd-p", GoToFile, None),
         KeyBinding::new("down", SelectNextResult, Some("QuickOpen")),
         KeyBinding::new("ctrl-n", SelectNextResult, Some("QuickOpen")),
@@ -189,28 +198,20 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", DismissQuickOpen, Some("QuickOpen")),
         // Tab switches between the file list and the diff; Esc in the diff goes back to the list.
         KeyBinding::new("tab", FocusOtherPane, Some("FileList")),
-        KeyBinding::new("tab", FocusOtherPane, Some("DiffView && !vim")),
-        KeyBinding::new("escape", FocusFileList, Some("DiffView && !vim")),
-        KeyBinding::new("enter", OpenFile, Some("DiffView && !vim")),
-        KeyBinding::new("o", OpenFile, Some("DiffView && !vim")),
-        // File list: arrows plus vim keys.
-        // The Explorer uses the same list keys as the file list.
+        KeyBinding::new("tab", FocusOtherPane, Some("DiffView && !ext_keys")),
+        KeyBinding::new("escape", FocusFileList, Some("DiffView && !ext_keys")),
+        KeyBinding::new("enter", OpenFile, Some("DiffView && !ext_keys")),
+        KeyBinding::new("o", OpenFile, Some("DiffView && !ext_keys")),
+        // File list and Explorer: arrows (an extension adds letters: vim's j / k / g g …, spec 13.4).
         KeyBinding::new("tab", FocusOtherPane, Some("Explorer")),
         KeyBinding::new("down", SelectNext, Some("Explorer")),
-        KeyBinding::new("j", SelectNext, Some("Explorer && vim")),
         KeyBinding::new("up", SelectPrevious, Some("Explorer")),
-        KeyBinding::new("k", SelectPrevious, Some("Explorer && vim")),
-        KeyBinding::new("g g", SelectFirst, Some("Explorer && vim")),
         KeyBinding::new("home", SelectFirst, Some("Explorer")),
-        KeyBinding::new("shift-g", SelectLast, Some("Explorer && vim")),
         KeyBinding::new("end", SelectLast, Some("Explorer")),
         KeyBinding::new("left", Collapse, Some("Explorer")),
-        KeyBinding::new("h", Collapse, Some("Explorer && vim")),
         KeyBinding::new("right", Expand, Some("Explorer")),
-        KeyBinding::new("l", Expand, Some("Explorer && vim")),
         KeyBinding::new("space", ToggleGroup, Some("Explorer")),
         KeyBinding::new("enter", OpenSelected, Some("Explorer")),
-        KeyBinding::new("o", OpenSelected, Some("Explorer && vim")),
         // Explorer context-menu operations (spec 7.2). While the inline name row is open the tree
         // uses the "ExplorerEditing" context instead, so these letters reach the text field.
         KeyBinding::new("a", NewFile, Some("Explorer")),
@@ -230,36 +231,35 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("enter", ConfirmName, Some("ExplorerInput")),
         KeyBinding::new("escape", CancelName, Some("ExplorerInput")),
         KeyBinding::new("down", SelectNext, Some("FileList")),
-        KeyBinding::new("j", SelectNext, Some("FileList && vim")),
         KeyBinding::new("up", SelectPrevious, Some("FileList")),
-        KeyBinding::new("k", SelectPrevious, Some("FileList && vim")),
-        KeyBinding::new("g g", SelectFirst, Some("FileList && vim")),
         KeyBinding::new("home", SelectFirst, Some("FileList")),
-        KeyBinding::new("shift-g", SelectLast, Some("FileList && vim")),
         KeyBinding::new("end", SelectLast, Some("FileList")),
         KeyBinding::new("left", Collapse, Some("FileList")),
-        KeyBinding::new("h", Collapse, Some("FileList && vim")),
         KeyBinding::new("right", Expand, Some("FileList")),
-        KeyBinding::new("l", Expand, Some("FileList && vim")),
         KeyBinding::new("space", ToggleGroup, Some("FileList")),
         KeyBinding::new("enter", OpenSelected, Some("FileList")),
-        KeyBinding::new("o", OpenSelected, Some("FileList && vim")),
         KeyBinding::new("/", FocusFilter, Some("FileList")),
         KeyBinding::new("cmd-f", FocusFilter, None),
-        // Diff: next/previous change (vim's ]c [c, VS Code's F7 / ⇧F7), from anywhere.
-        KeyBinding::new("] c", NextChange, Some("DiffView && !vim")),
-        KeyBinding::new("[ c", PreviousChange, Some("DiffView && !vim")),
-        KeyBinding::new("] c", NextChange, Some("FileList && vim")),
-        KeyBinding::new("[ c", PreviousChange, Some("FileList && vim")),
+        // Diff: next/previous change (`]c` `[c`; VS Code's F7 / ⇧F7 from anywhere).
+        KeyBinding::new("] c", NextChange, Some("DiffView && !ext_keys")),
+        KeyBinding::new("[ c", PreviousChange, Some("DiffView && !ext_keys")),
         KeyBinding::new("f7", NextChange, None),
         KeyBinding::new("shift-f7", PreviousChange, None),
         KeyBinding::new("cmd-enter", CommitChanges, Some("CommitBox")),
         KeyBinding::new("cmd-enter", CommitChanges, Some("FileList")),
         KeyBinding::new("cmd-backspace", DiscardSelected, Some("FileList")),
-        KeyBinding::new("d", DiscardSelected, Some("FileList && vim")),
         KeyBinding::new("escape", LeaveCommitBox, Some("CommitBox")),
         KeyBinding::new("escape", ClearFilter, Some("FileFilter")),
         KeyBinding::new("enter", AcceptFilter, Some("FileFilter")),
         KeyBinding::new("down", AcceptFilter, Some("FileFilter")),
     ]);
+    // The agent panel's own keys, while it can be opened (spec Article 14).
+    if crate::agent_panel::AGENT_PANEL {
+        cx.bind_keys([
+            KeyBinding::new("cmd-alt-b", ToggleAgentPanel, None),
+            KeyBinding::new("cmd-l", FocusAgentPrompt, None),
+            #[cfg(not(target_os = "macos"))]
+            KeyBinding::new("ctrl-alt-b", ToggleAgentPanel, Some("!Terminal")),
+        ]);
+    }
 }

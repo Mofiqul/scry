@@ -106,10 +106,86 @@ impl Hosts {
     }
 }
 
-/// The link to the local daemon at `socket`, starting it if needed (5.1).
-pub fn connect_local(socket: PathBuf) -> Result<Arc<Link>, String> {
-    let connection = Connection::connect_or_start(&socket)?;
-    Ok(Link::new(connection, move || Connection::connect_or_start(&socket)))
+/// The link to the local daemon at `socket`, starting it if needed (5.1). A daemon from
+/// another build of Scry (it outlives the app) is replaced when nothing runs on it; else it's
+/// kept, and what runs there comes back so the app can ask.
+pub fn connect_local(socket: PathBuf) -> Result<(Arc<Link>, Option<OutdatedServer>), String> {
+    let mut connection = Connection::connect_or_start(&socket)?;
+    let mut outdated = OutdatedServer::of(&connection.welcome, scry_server::build_id());
+    if outdated.as_ref().is_some_and(OutdatedServer::is_idle) {
+        let _ = connection.request_blocking(scry_proto::Request::Shutdown);
+        drop(connection);
+        wait_until_gone(&socket);
+        connection = Connection::connect_or_start(&socket)?;
+        outdated = OutdatedServer::of(&connection.welcome, scry_server::build_id());
+    }
+    Ok((Link::new(connection, move || Connection::connect_or_start(&socket)), outdated))
+}
+
+/// Waits (a few seconds at most) for a daemon told to shut down to stop answering at `socket`.
+fn wait_until_gone(socket: &Path) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::os::unix::net::UnixStream::connect(socket).is_ok() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// A local daemon from another build of Scry than this app, and what runs on it (what
+/// restarting it would end).
+#[derive(Debug, Clone, PartialEq)]
+pub struct OutdatedServer {
+    pub terminals: usize,
+    pub buffers: usize,
+    /// Agents in the middle of a turn.
+    pub working: usize,
+}
+
+impl OutdatedServer {
+    /// `None` when the server runs `build` (servers older than the build check don't say,
+    /// so they count as outdated).
+    pub fn of(welcome: &scry_proto::Welcome, build: &str) -> Option<Self> {
+        if welcome.server_build.as_deref() == Some(build) {
+            return None;
+        }
+        Some(Self {
+            // Agents' terminals belong to their threads (counted below when working).
+            terminals: welcome.terminals.iter().filter(|t| t.thread.is_none()).count(),
+            buffers: welcome.buffers.len(),
+            working: welcome.threads.iter().filter(|t| t.status.is_busy()).count(),
+        })
+    }
+
+    /// Nothing would be lost by restarting it (saved agent threads come back by themselves).
+    pub fn is_idle(&self) -> bool {
+        self.terminals == 0 && self.buffers == 0 && self.working == 0
+    }
+
+    /// What restarting it ends, for the prompt.
+    pub fn consequences(&self) -> String {
+        let count = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+        let mut parts = Vec::new();
+        if self.terminals > 0 {
+            parts.push(format!("{} {}", count(self.terminals, "terminal", "terminals"), if self.terminals == 1 { "stops" } else { "stop" }));
+        }
+        if self.working > 0 {
+            parts.push(format!("{} working now {}", count(self.working, "agent", "agents"), if self.working == 1 { "stops" } else { "stop" }));
+        }
+        if self.buffers > 0 {
+            parts.push(format!("unsaved changes in {} are lost", count(self.buffers, "file", "files")));
+        }
+        let mut text = match parts.len() {
+            0 => String::new(),
+            1 => parts.remove(0),
+            _ => {
+                let last = parts.pop().unwrap();
+                format!("{}, and {last}", parts.join(", "))
+            }
+        };
+        if let Some(first) = text.get(..1) {
+            text = format!("{}{}.", first.to_uppercase(), &text[1..]);
+        }
+        text
+    }
 }
 
 /// Connects to a remote host and keeps it connected. Blocks: run it off the UI thread.
@@ -181,7 +257,7 @@ fn keep_alive(stream: &std::net::TcpStream) {
 /// bundle's `Contents/Resources/servers/<target>/scry-server`, or, in development,
 /// `target/<target>/release/scry-server` or the `scry-server` built beside the app (6.2).
 pub fn find_server_binary(target: &str) -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
+    let exe = scry_server::app_executable().ok()?;
     let dir = exe.parent()?;
     let mut candidates = Vec::new();
     if let Some(root) = std::env::var_os("SCRY_SERVER_BINARIES") {
@@ -198,6 +274,49 @@ pub fn find_server_binary(target: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_server_from_another_build_is_outdated_with_what_runs_on_it() {
+        use scry_core::transcript::ThreadStatus;
+        use scry_proto::{Buffer, TerminalInfo, ThreadInfo, Welcome};
+        let root = PathBuf::from("/tmp/p");
+        let thread = |id, status| ThreadInfo { id, root: root.clone(), agent: "Claude".into(), title: "t".into(), status };
+        let mut welcome = Welcome {
+            server_version: scry_proto::VERSION.into(),
+            server_build: Some("this".into()),
+            layout: None,
+            buffers: Vec::new(),
+            terminals: Vec::new(),
+            threads: vec![thread(1, ThreadStatus::Saved)],
+        };
+        assert_eq!(OutdatedServer::of(&welcome, "this"), None, "the same build");
+
+        // Older daemons don't say their build: outdated. Saved threads come back by themselves.
+        welcome.server_build = None;
+        let idle = OutdatedServer::of(&welcome, "this").unwrap();
+        assert!(idle.is_idle());
+
+        welcome.terminals = vec![
+            TerminalInfo { id: 1, root: root.clone(), thread: None },
+            TerminalInfo { id: 2, root: root.clone(), thread: None },
+            TerminalInfo { id: 3, root: root.clone(), thread: Some(5) }, // an agent's command
+        ];
+        welcome.buffers = vec![Buffer { path: root.join("a"), text: "x".into() }];
+        welcome.threads.push(thread(5, ThreadStatus::Working));
+        let busy = OutdatedServer::of(&welcome, "this").unwrap();
+        assert_eq!(busy, OutdatedServer { terminals: 2, buffers: 1, working: 1 });
+        assert!(!busy.is_idle());
+        assert_eq!(busy.consequences(), "2 terminals stop, 1 agent working now stops, and unsaved changes in 1 file are lost.");
+        assert_eq!(OutdatedServer { terminals: 1, buffers: 0, working: 0 }.consequences(), "1 terminal stops.");
+    }
+
+    #[test]
+    fn a_server_says_its_build() {
+        let server = scry_server::Server::new(None);
+        let welcome = &crate::backend::test_connection(&server).welcome;
+        assert_eq!(welcome.server_build.as_deref(), Some(scry_server::build_id()));
+        assert_eq!(OutdatedServer::of(welcome, scry_server::build_id()), None);
+    }
 
     #[test]
     fn connects_over_tailscale_and_reports_a_refusal() {

@@ -1,0 +1,12 @@
+[package]
+name = "scry-vim"
+description = "Scry's vim mode (spec Article 10), as a built-in extension (spec Article 13)."
+version.workspace = true
+edition.workspace = true
+
+[lib]
+# `cdylib` is the component (wasm32-wasip2); `rlib` lets the engine's tests run natively.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+scry-ext-api = { path = "../../crates/scry-ext-api" }

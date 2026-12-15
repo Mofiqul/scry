@@ -1,11 +1,67 @@
-//! VS Code's "2026 Dark" / "2026 Light" theme colors (spec 4.2), chosen from the
-//! OS appearance and kept as a GPUI global.
+//! The colour theme as GPUI colours (spec 4.2), kept as a GPUI global. Themes are data
+//! (`scry_core::theme`, TOML files); this is one resolved for drawing, plus the mapping onto
+//! GPUI Kit's theme.
 
-use gpui::{App, Global, Rgba, WindowAppearance, rgb, rgba};
+use gpui::{App, Global, Rgba, WindowAppearance};
+use scry_core::theme::{Color, ColorTheme, Syntax, TerminalColors, ThemeSet};
+
+/// Every theme found (spec 4.2: the built-ins and `themes/` next to `config.toml`), and what
+/// was wrong with the one in use.
+pub struct Themes {
+    pub set: ThemeSet,
+    pub problems: Vec<String>,
+}
+
+impl Global for Themes {}
+
+impl Themes {
+    /// Reads the theme folders again.
+    pub fn load() -> Self {
+        let dirs: Vec<_> = scry_core::config::Config::themes_dir().into_iter().collect();
+        Self { set: ThemeSet::load(&dirs), problems: Vec::new() }
+    }
+
+    /// What's wrong with the theme in use, in a line for the status bar.
+    pub fn summary(cx: &App) -> Option<String> {
+        let problems = &cx.try_global::<Themes>()?.problems;
+        let first = problems.first()?;
+        Some(match problems.len() {
+            1 => format!("theme: {first}"),
+            n => format!("theme: {first} (and {} more)", n - 1),
+        })
+    }
+}
+
+/// Installs the theme `config.toml` chooses for the window's appearance (spec 4.2).
+pub fn install_chosen(appearance: WindowAppearance, cx: &mut App) {
+    if !cx.has_global::<Themes>() {
+        cx.set_global(Themes::load());
+    }
+    let dark = matches!(appearance, WindowAppearance::Dark | WindowAppearance::VibrantDark);
+    let choice = cx.try_global::<crate::settings::Settings>().map(|s| s.config.theme.clone()).unwrap_or_default();
+    let (colors, problems) = cx.global::<Themes>().set.pick(&choice, dark);
+    for problem in &problems {
+        eprintln!("scry: theme: {problem}");
+    }
+    cx.global_mut::<Themes>().problems = problems;
+    Theme::from_colors(&colors).install(cx);
+}
+
+/// Installs the theme called `name` (the theme picker's preview), if there is one.
+pub fn install_named(name: &str, cx: &mut App) -> bool {
+    if !cx.has_global::<Themes>() {
+        cx.set_global(Themes::load());
+    }
+    let Some((colors, _)) = cx.global::<Themes>().set.resolve(name) else { return false };
+    Theme::from_colors(&colors).install(cx);
+    true
+}
 
 #[derive(Clone, Debug)]
 #[allow(dead_code)] // some colors are used by later milestones (conflicts, live state)
 pub struct Theme {
+    /// The theme's name: what the terminal's palette and the like are kept for.
+    pub name: String,
     pub is_dark: bool,
 
     pub foreground: Rgba,
@@ -28,8 +84,6 @@ pub struct Theme {
     pub tab_track_bg: Rgba,
     /// The active pill tab.
     pub tab_pill_bg: Rgba,
-    /// Headers of panes that aren't focused (spec 9.8).
-    pub pane_header_muted_bg: Rgba,
 
     pub side_bar: Rgba,
     pub side_bar_title: Rgba,
@@ -90,24 +144,156 @@ pub struct Theme {
     pub selection_bg: Rgba,
     pub cursor_line_bg: Rgba,
     pub live: Rgba,
+
+    /// Links in hovers and replies.
+    pub link: Rgba,
+    /// Matched letters in Quick Open.
+    pub match_highlight: Rgba,
+    /// Symbol and completion kind icons.
+    pub symbol_method: Rgba,
+    pub symbol_variable: Rgba,
+    pub symbol_class: Rgba,
+    /// Text on an accent-coloured badge or button.
+    pub on_accent: Rgba,
+    /// The editor's change gutter.
+    pub gutter_added: Rgba,
+    pub gutter_modified: Rgba,
+    pub gutter_deleted: Rgba,
+    /// The agent panel (spec 14.2).
+    pub inline_code: Rgba,
+    pub agent_accent: Rgba,
+    pub agent_running_bg: Rgba,
+    pub agent_running_border: Rgba,
+    pub badge_added_fg: Rgba,
+    pub badge_added_bg: Rgba,
+    pub badge_removed_fg: Rgba,
+    pub badge_removed_bg: Rgba,
+
+    pub syntax: Syntax,
+    pub terminal: TerminalColors,
 }
 
 impl Global for Theme {}
 
-impl Theme {
-    pub fn for_appearance(appearance: WindowAppearance) -> Self {
-        match appearance {
-            WindowAppearance::Dark | WindowAppearance::VibrantDark => Self::dark_2026(),
-            WindowAppearance::Light | WindowAppearance::VibrantLight => Self::light_2026(),
-        }
-    }
+/// A theme colour as a GPUI one.
+pub fn rgba(color: Color) -> Rgba {
+    Rgba { r: color.r as f32 / 255.0, g: color.g as f32 / 255.0, b: color.b as f32 / 255.0, a: color.a as f32 / 255.0 }
+}
 
+impl Theme {
     pub fn get(cx: &App) -> &Self {
         cx.global::<Self>()
     }
 
-    /// VS Code's "2026 Dark" (extensions/theme-defaults/themes/2026-dark.json).
+    /// Scry Dark (VS Code's 2026 Dark).
     pub fn dark_2026() -> Self {
+        Self::from_colors(&ColorTheme::scry_dark())
+    }
+
+    /// Scry Light (VS Code's 2026 Light).
+    #[cfg(test)]
+    pub fn light_2026() -> Self {
+        Self::from_colors(&ColorTheme::scry_light())
+    }
+
+    /// A resolved theme, for drawing.
+    pub fn from_colors(t: &ColorTheme) -> Self {
+        let (ui, diff, git, vim) = (&t.ui, &t.diff, &t.git, &t.vim);
+        Self {
+            name: t.name.clone(),
+            is_dark: t.dark,
+            foreground: rgba(ui.foreground),
+            description: rgba(ui.description),
+            disabled: rgba(ui.disabled),
+            border: rgba(ui.border),
+            focus_border: rgba(ui.focus_border),
+            title_bar: rgba(ui.title_bar),
+            tab_active_bg: rgba(ui.tab_active_bg),
+            tab_inactive_bg: rgba(ui.tab_inactive_bg),
+            tab_active_fg: rgba(ui.tab_active_fg),
+            tab_inactive_fg: rgba(ui.tab_inactive_fg),
+            tab_active_border_top: rgba(ui.tab_active_border_top),
+            tab_hover_bg: rgba(ui.tab_hover_bg),
+            tab_bar_bg: rgba(ui.tab_bar_bg),
+            tab_track_bg: rgba(ui.tab_track_bg),
+            tab_pill_bg: rgba(ui.tab_pill_bg),
+            side_bar: rgba(ui.side_bar),
+            side_bar_title: rgba(ui.side_bar_title),
+            editor: rgba(ui.editor),
+            panel: rgba(ui.panel),
+            input_bg: rgba(ui.input_bg),
+            input_border: rgba(ui.input_border),
+            input_placeholder: rgba(ui.input_placeholder),
+            badge_bg: rgba(ui.badge_bg),
+            badge_fg: rgba(ui.badge_fg),
+            button_bg: rgba(ui.button_bg),
+            button_hover: rgba(ui.button_hover),
+            button_fg: rgba(ui.button_fg),
+            button_hover_bg: rgba(ui.button_hover_bg),
+            status_bar: rgba(ui.status_bar),
+            status_bar_fg: rgba(ui.status_bar_fg),
+            diff_inserted_line: rgba(diff.inserted_line),
+            diff_removed_line: rgba(diff.removed_line),
+            diff_inserted_text: rgba(diff.inserted_text),
+            diff_removed_text: rgba(diff.removed_text),
+            diff_filler: rgba(diff.filler),
+            diff_fold_bg: rgba(diff.fold_bg),
+            line_number: rgba(ui.line_number),
+            code_fg: rgba(ui.code_fg),
+            list_hover_bg: rgba(ui.list_hover_bg),
+            list_active_bg: rgba(ui.list_active_bg),
+            list_drop_bg: rgba(ui.list_drop_bg),
+            tab_separator: rgba(ui.tab_separator),
+            list_inactive_bg: rgba(ui.list_inactive_bg),
+            list_focus_outline: rgba(ui.list_focus_outline),
+            window_bg: rgba(ui.window_bg),
+            card_bg: rgba(ui.card_bg),
+            card_border: rgba(ui.card_border),
+            git_modified: rgba(git.modified),
+            git_added: rgba(git.added),
+            git_deleted: rgba(git.deleted),
+            git_conflict: rgba(git.conflict),
+            mode_normal: rgba(vim.normal),
+            mode_visual: rgba(vim.visual),
+            mode_search: rgba(vim.search),
+            mode_command: rgba(vim.command),
+            cursor: rgba(ui.cursor),
+            selection_bg: rgba(ui.selection_bg),
+            cursor_line_bg: rgba(ui.cursor_line_bg),
+            live: rgba(ui.live),
+            link: rgba(ui.link),
+            match_highlight: rgba(ui.match_highlight),
+            symbol_method: rgba(ui.symbol_method),
+            symbol_variable: rgba(ui.symbol_variable),
+            symbol_class: rgba(ui.symbol_class),
+            on_accent: rgba(ui.on_accent),
+            gutter_added: rgba(diff.gutter_added),
+            gutter_modified: rgba(diff.gutter_modified),
+            gutter_deleted: rgba(diff.gutter_deleted),
+            inline_code: rgba(ui.inline_code),
+            agent_accent: rgba(ui.agent_accent),
+            agent_running_bg: rgba(ui.agent_running_bg),
+            agent_running_border: rgba(ui.agent_running_border),
+            badge_added_fg: rgba(diff.badge_added_fg),
+            badge_added_bg: rgba(diff.badge_added_bg),
+            badge_removed_fg: rgba(diff.badge_removed_fg),
+            badge_removed_bg: rgba(diff.badge_removed_bg),
+            syntax: t.syntax.clone(),
+            terminal: t.terminal.clone(),
+        }
+    }
+}
+
+/// The colours as they were written in Rust before themes became data, kept to check the
+/// built-in theme files against.
+#[cfg(test)]
+mod before_themes_were_data {
+    use gpui::{rgb, rgba};
+    pub use super::*;
+
+    impl Theme {
+    /// VS Code's "2026 Dark" (extensions/theme-defaults/themes/2026-dark.json).
+    pub fn literal_dark() -> Self {
         Self {
             is_dark: true,
             foreground: rgb(0xbfbfbf),
@@ -128,7 +314,6 @@ impl Theme {
             tab_bar_bg: rgb(0x202122),
             tab_track_bg: rgb(0x18191a),
             tab_pill_bg: rgb(0x313233),
-            pane_header_muted_bg: rgb(0x1a1b1c),
 
             side_bar: rgb(0x191a1b),
             side_bar_title: rgb(0xbfbfbf),
@@ -183,11 +368,12 @@ impl Theme {
             selection_bg: rgba(0x276782dd),
             cursor_line_bg: rgb(0x242526),
             live: rgb(0x73c991),
+            ..Theme::dark_2026()
         }
     }
 
     /// VS Code's "2026 Light" (extensions/theme-defaults/themes/2026-light.json).
-    pub fn light_2026() -> Self {
+    pub fn literal_light() -> Self {
         Self {
             is_dark: false,
             foreground: rgb(0x202020),
@@ -207,7 +393,6 @@ impl Theme {
             tab_bar_bg: rgb(0xf0f0f3),
             tab_track_bg: rgb(0xe4e4e8),
             tab_pill_bg: rgb(0xffffff),
-            pane_header_muted_bg: rgb(0xf5f5f7),
 
             side_bar: rgb(0xfafafd),
             side_bar_title: rgb(0x202020),
@@ -261,6 +446,7 @@ impl Theme {
             selection_bg: rgba(0x0069cc40),
             cursor_line_bg: rgba(0xeaeaea66),
             live: rgb(0x388a34),
+            ..Theme::light_2026()
         }
     }
 }
@@ -268,7 +454,7 @@ impl Theme {
 impl Theme {
     /// VS Code's integrated-terminal ANSI colors (black, red, green, yellow, blue, magenta, cyan,
     /// white, then the bright variants).
-    pub fn terminal_ansi(&self) -> [u32; 16] {
+    pub fn literal_terminal_ansi(&self) -> [u32; 16] {
         if self.is_dark {
             // The 2026 palette (as in the matching Ghostty / iTerm2 themes, spec 12.4).
             [
@@ -284,7 +470,7 @@ impl Theme {
     }
 
     /// The 2026 themes' syntax colours (GitHub-style palette).
-    pub fn token_color(&self, token: scry_core::Token) -> Rgba {
+    pub fn literal_token_color(&self, token: scry_core::Token) -> Rgba {
         use scry_core::Token::*;
         let hex = if self.is_dark {
             match token {
@@ -312,6 +498,20 @@ impl Theme {
             }
         };
         rgb(hex)
+    }
+}
+
+}
+
+impl Theme {
+    /// The terminal's 16 ANSI colours (black … bright white), as `0xrrggbb`.
+    pub fn terminal_ansi(&self) -> [u32; 16] {
+        self.terminal.ansi().map(Color::rgb_u32)
+    }
+
+    /// A token kind's colour in code.
+    pub fn token_color(&self, token: scry_core::Token) -> Rgba {
+        rgba(self.syntax.color(token))
     }
 }
 
@@ -407,6 +607,62 @@ impl Theme {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The built-in theme files hold exactly the colours that were written in Rust before
+    /// themes became data (spec 4.2).
+    #[test]
+    fn the_builtin_theme_files_match_the_colours_they_replaced() {
+        for (theme, literal) in [(Theme::dark_2026(), Theme::literal_dark()), (Theme::light_2026(), Theme::literal_light())] {
+            assert_eq!(format!("{theme:?}"), format!("{literal:?}"));
+            assert_eq!(theme.terminal_ansi(), literal.literal_terminal_ansi());
+            use scry_core::Token::*;
+            for token in [Keyword, Control, String, Escape, Comment, Function, Type, Number, Constant, Variable, VariableBuiltin, Property, Operator, Punctuation, Tag, Attribute, Label] {
+                assert_eq!(theme.token_color(token), literal.literal_token_color(token), "{token:?}");
+            }
+        }
+    }
+
+    /// `theme` in config.toml picks what's installed, per appearance or always (spec 4.2).
+    #[gpui::test]
+    fn the_theme_config_toml_chooses_is_installed_for_the_appearance(cx: &mut gpui::TestAppContext) {
+        use scry_core::config::ThemeChoice;
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(crate::settings::Settings::defaults());
+            cx.set_global(Themes { set: ThemeSet::builtin(), problems: Vec::new() });
+            install_chosen(WindowAppearance::Light, cx);
+            assert_eq!(Theme::get(cx).name, "Scry Light");
+            install_chosen(WindowAppearance::VibrantDark, cx);
+            assert_eq!(Theme::get(cx).name, "Scry Dark");
+            assert_eq!(Themes::summary(cx), None);
+
+            cx.global_mut::<crate::settings::Settings>().config.theme = ThemeChoice::Fixed("Scry Light".into());
+            install_chosen(WindowAppearance::Dark, cx);
+            assert_eq!(Theme::get(cx).name, "Scry Light", "one theme whatever the OS says");
+
+            cx.global_mut::<crate::settings::Settings>().config.theme = ThemeChoice::Fixed("Nope".into());
+            install_chosen(WindowAppearance::Dark, cx);
+            assert_eq!(Theme::get(cx).name, "Scry Dark", "an unknown name falls back");
+            assert!(Themes::summary(cx).is_some_and(|s| s.contains("Nope")));
+        });
+    }
+
+    /// The picker's preview installs a theme by name; Esc installs the chosen one again.
+    #[gpui::test]
+    fn a_previewed_theme_is_put_back_by_the_chosen_one(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(crate::settings::Settings::defaults());
+            cx.set_global(Themes { set: ThemeSet::builtin(), problems: Vec::new() });
+            install_chosen(WindowAppearance::Dark, cx);
+            assert!(install_named("Scry Light", cx));
+            assert_eq!(Theme::get(cx).name, "Scry Light");
+            assert!(!install_named("Nope", cx), "an unknown name changes nothing");
+            assert_eq!(Theme::get(cx).name, "Scry Light");
+            install_chosen(WindowAppearance::Dark, cx);
+            assert_eq!(Theme::get(cx).name, "Scry Dark");
+        });
+    }
 
     /// The kit drops a theme it can't read (and with it every syntax color), so check both.
     #[test]

@@ -30,8 +30,8 @@ local.
   Code or Cursor extensions, or any server on PATH. Nothing is downloaded
 - **Remote, without the setup.** Like Remote-SSH, but there's nothing to install by hand: Scry
   uploads its server to the host on first connect
-- **Extensions are coming** (spec Article 13). Until then, the features you'd install an
-  extension for are built in
+- **Extensions** (spec Article 13): WebAssembly components with Scry's own API, sandboxed and
+  idle when you aren't typing. Vim mode is one, built in; yours go in `~/.config/scry/extensions/`
 - **Still to come.** Vim's window keys (spec 9.8) and other features marked **Planned** in the
   spec
 
@@ -50,6 +50,9 @@ Scry stands on these open-source projects:
   pseudo-terminal your shell and agents run in
 - **[agent-client-protocol](https://agentclientprotocol.com)**: the protocol the agent panel
   speaks to Claude, Codex, OpenCode, Copilot and pi
+- **[wasmtime](https://wasmtime.dev/)** (Bytecode Alliance) and
+  **[wit-bindgen](https://github.com/bytecodealliance/wit-bindgen)**: the extension runtime and
+  its API bindings
 - **[tree-sitter](https://tree-sitter.github.io/)** with `tree-sitter-highlight`: syntax
   highlighting in the editor and on both sides of every diff
 - **[imara-diff](https://github.com/pascalkuthe/imara-diff)** and
@@ -129,8 +132,8 @@ Scry stands on these open-source projects:
     thread whose agent ended, in the same session when the agent supports it
 
 ### Tabs and panes (spec 4.5, 4.9, 9.8)
-- **Project switcher** in the title bar: open projects grouped by server, a `●` for background
-  changes, and recent folders one click away
+- **Project switcher** in the title bar: open projects grouped by server, and a `●` for
+  background changes
 - **Tabs** per project, shown as pills with a stack of their panes' icons, the focused pane's
   title and folder, and a `●` while a file in them is unsaved
 - **Panes**: split right (⌘\\) or down (⌘K ⌘\\), float a pane above the others as a movable,
@@ -223,7 +226,9 @@ Scry stands on these open-source projects:
 - **Single instance**: `scry <path>` hands the path to the running app over a Unix socket
 - **Session restore**: projects, tabs, splits, open files and the window position come back on
   relaunch
-- Light / dark themes from VS Code's "2026" themes, following the OS appearance
+- **Colour themes**: Scry Dark and Scry Light (VS Code's "2026" themes) follow the OS
+  appearance. Add your own as TOML, or drop VS Code colour themes (`.json`) into
+  `~/.config/scry/themes/`; pick one with ⌘K ⌘T (live preview, saved to `config.toml`)
 
 ---
 
@@ -276,8 +281,8 @@ scry --kill-server                # stop the background server (terminals end)
 scry --new-instance .             # a throwaway window: no hand-off, no session read or written
 ```
 
-You can also open projects with ⌘O, **Open Remote…** (⌘⇧O), the project switcher's recent
-folders, by dropping a folder on the window or Dock icon, or with Finder's **Open With → Scry**.
+You can also open projects with ⌘O, **Open Remote…** (⌘⇧O, which lists each server's recent
+folders), by dropping a folder on the window or Dock icon, or with Finder's **Open With → Scry**.
 
 On a machine you want to reach over Tailscale, install the listener once:
 
@@ -399,7 +404,7 @@ with four crates:
 ┌──────────────────────────────▼────────────────────────────────────────────┐
 │ scry-server  (headless daemon, no GPUI)                                   │
 │  repositories · watchers · file IO · unsaved buffers · layout             │
-│  PTYs + a libghostty-vt mirror per terminal · LSP and ACP agent tunnels   │
+│  PTYs + a libghostty-vt mirror per terminal · LSP tunnels · ACP agents    │
 │  launch (daemon, --stdio relay) · tailscale (listener, whois check)       │
 └──────────────────────────────┬────────────────────────────────────────────┘
                                │ plain Rust calls
@@ -407,18 +412,21 @@ with four crates:
 │ scry-core  (no UI, unit-tested)                                           │
 │  git · repository · status · content · diff · highlight · watcher · ops   │
 │  graph · files · file_ops · filter · pty · config · session · servers     │
-│  ipc · vim · lsp · agents · markdown · commit_message · programs          │
+│  ipc · lsp · agents · markdown · commit_message · programs                │
 └──────────────────────────────┬────────────────────────────────────────────┘
                                │
      git CLI · FSEvents / inotify · language servers · ACP agents · $SHELL (PTY)
 ```
 
 - **`scry-core`** holds every piece of logic that can be tested without a window: running git,
-  parsing status, computing diffs, highlighting, watching, file operations, PTYs, the vim engine
-  and the LSP client
+  parsing status, computing diffs, highlighting, watching, file operations, PTYs and the LSP
+  client
 - **`scry-proto`** defines the messages between client and server and how they are framed
 - **`scry-server`** serves `scry-core` over a connection. The app links it and runs it as
   `scry --server-daemon`; the standalone `scry-server` binary is what remote hosts run
+- **`scry-ext`** is the extension host (spec Article 13): WebAssembly components on wasmtime,
+  against `wit/scry-ext.wit`. **`scry-ext-api`** is the Rust SDK extensions are written with, and
+  `extensions/vim` is the built-in vim extension
 - **`scry-app`** owns the views, input, layout and drawing. It reaches the disk and processes
   only through `Backend`. When the daemon can't start (and in tests), `Backend` runs `scry-core`
   in-process instead, without detach
@@ -431,7 +439,7 @@ with four crates:
 | vim engine, diff layout and drawing | file watching, reads, atomic writes, Explorer operations |
 | the editor and its text as you type | unsaved buffers (sent debounced), so they survive detach |
 | terminal drawing and key encoding (its own libghostty-vt) | PTYs, plus a libghostty-vt mirror for reattaching |
-| the LSP and ACP clients | language servers and agents, tunnelled as raw bytes |
+| the LSP client; drawing agent threads | language servers (tunnelled as raw bytes); ACP agents and their threads |
 | | the workspace layout (`layout.toml`) |
 
 **Typing stays local.** Editing happens in the client's editor, so on a remote host latency
@@ -451,7 +459,7 @@ client never touches the project's disk.
 | Highlighting | tree-sitter 0.26 + `tree-sitter-highlight` | One tree-sitter version shared with GPUI Kit, since it links a native lib (2.6) |
 | Terminal | `ghostty-vt` (libghostty-vt 1.0.1) + `portable-pty` | VT parsing, screen and key encoding by Ghostty. Scry draws the cells (2.7) |
 | LSP | own client over `lsp-types` 0.97 | Same types as GPUI Kit's editor, so they pass straight through (11.2) |
-| Agents | `agent-client-protocol` | JSON-RPC over the agent's stdio, tunnelled from the server (14.1) |
+| Agents | `agent-client-protocol` | JSON-RPC over the agent's stdio, spoken by the server (14.1) |
 | Config / session | `serde` + `toml` | Written atomically (3.4, 3.5) |
 
 ### Data flow: a change on disk becoming a diff on screen
@@ -498,8 +506,11 @@ work the same way, and their errors surface in a dialog or the status bar.
 - Each terminal's PTY is read on a server thread that feeds the libghostty-vt mirror and the
   client. Output has flow control: past 2 MB queued for a connection the PTY pauses, as on a
   slow serial line
-- Language servers and agents run on the server and belong to a connection. Their stdio is
-  tunnelled as raw frames; `lsp/client.rs` and `acp_client.rs` run on the client side
+- Language servers run on the server and belong to a connection. Their stdio is tunnelled as
+  raw frames; `lsp/client.rs` runs on the client side
+- Agents run on the server and belong to it, not to a connection: it speaks ACP, keeps each
+  thread's transcript and sends every change to the clients attached to it, so a turn goes on
+  with the window closed
 
 ### Links and reconnecting
 - `hosts.rs` keeps one link per host: the local daemon and each SSH or Tailscale host, connected
@@ -518,12 +529,19 @@ work the same way, and their errors surface in a dialog or the status bar.
   close) to the local server, which writes `layout.toml`. The session file keeps the window and
   the open hosts. Diff panes are not saved because they follow the live status
 
-### Vim engine
-`scry-core/src/vim.rs` and `vim/edit.rs` are UI-free. A view feeds in keys and a `Buffer`, and
-gets back `Effect`s (move the cursor, select, yank, apply an edit as one undo step, run an ex
-command, …). The same engine drives the read-only diff view, the lists and editable file panes.
-In file panes a keystroke interceptor runs before the editor's own bindings, and the editor is
-read-only outside Insert mode.
+### Extensions and the vim engine
+Extensions are WebAssembly components (spec Article 13). `scry-ext` compiles them with wasmtime
+(cached in `~/Library/Caches/scry/extensions/`), runs each call with an instruction budget, and
+gives them the view they're called for as a *surface* (`app/extensions.rs`, `FileEditor`,
+`DiffView`): its lines, selections, typing on or off, the clipboard and the status bar. Commands
+they ask for (`editor.save`, `diff.next-change`, …) run after the call; manifest key bindings
+are bound under an `ext_<id>` flag on the window's root, so they switch off with the extension.
+
+Vim is one: `extensions/vim/src/engine.rs` and `engine/edit.rs` are the UI-free engine (keys and
+a `Buffer` in, `Effect`s out), and `extensions/vim/src/lib.rs` turns its effects into API calls.
+`scry-ext`'s build script builds it for `wasm32-wasip2` and the app embeds it. In file panes the
+editor's keystroke interceptor hands keys to it before the editor's own bindings, and typing is
+off outside Insert mode.
 
 ### Language servers
 `lsp/servers.rs` runs on the project's server and picks a server per language from
@@ -534,11 +552,16 @@ and flushed before each request), converts positions between UTF-8 / 16 / 32, an
 completion, hover and definition providers into GPUI Kit's editor.
 
 ### Agent panel
-`scry-core/src/agents.rs` finds the built-in agents and reads `[[agents]]`. The server starts
-the chosen agent in the project's folder and tunnels its stdio. `acp_client.rs` speaks ACP over
-that tunnel and serves `fs/read_text_file` / `fs/write_text_file` from Scry's buffers.
-`agent_panel.rs` draws the threads, the prompt box with `@` and `/` completion, and the plan
-approval flow, and saves each thread's transcript with the layout.
+`scry-core/src/agents.rs` finds the built-in agents and reads `[[agents]]`. The server
+(`scry-server/src/threads.rs`, `acp.rs`) starts the chosen agent in the thread's folder, speaks
+ACP to it, serves `fs/read_text_file` / `fs/write_text_file` from the unsaved buffers it holds,
+and keeps each thread in `threads/<id>.json`. Each change to a thread is a
+`scry-core/src/transcript.rs` `Change` that the server applies and sends to attached clients,
+which apply the same one. Commands an agent runs through ACP's `terminal/*` run in server
+terminals that belong to its thread; the panel shows their last lines live in the tool call (a
+read-only `TerminalView`), with Open in Pane for the whole terminal. `agent_panel.rs` draws the threads, the prompt box with `@` and `/`
+completion, and the plan approval flow; the layout keeps which threads a project shows. Without
+a daemon the app runs the same server in-process.
 
 ---
 
@@ -573,6 +596,7 @@ crates/
     programs.rs          finding programs with Finder's short PATH
     config.rs            config.toml parsing, validation, watching
     session.rs           session.toml and the layout
+    transcript.rs        an agent thread's transcript and the changes to it
     servers.rs           servers.toml: saved servers and recent folders
     ipc.rs               single-instance socket
     markdown.rs          top-level Markdown blocks for the preview
@@ -582,6 +606,8 @@ crates/
   scry-proto/src/        messages, framing, protocol version
   scry-server/
     src/lib.rs           the daemon: state, requests, buffers, tunnels, idle exit
+    src/threads.rs       agent threads: transcripts, kept threads, files for agents
+    src/acp.rs           the ACP connection to one agent process
     src/terminal.rs      server-side terminals and their libghostty-vt mirrors
     src/launch.rs        starting the daemon, the --stdio relay
     src/tailscale.rs     the Tailscale listener, whois check, install-service
@@ -610,7 +636,6 @@ crates/
     markdown_highlight.rs, markdown_preview.rs
     lsp.rs, completion.rs, hover.rs
     agent_panel.rs       the agent panel: threads, prompt box, plans
-    acp_client.rs        the ACP client over the server's tunnel
     quick_open.rs        ⌘P
     terminal.rs          terminal panes
     nerd_font.rs, nerd_font_table.rs     Ghostty's Nerd Font icon placement

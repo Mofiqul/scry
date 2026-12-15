@@ -11,6 +11,10 @@
 //! terminal_line_spacing = 1.24   # terminal row height × this, 1–2 (default 1)
 //! font_thicken = false       # macOS stroke thickening (font smoothing); restart to apply
 //! animations = true          # panes and tabs move rather than jump (default true)
+//! theme = "Scry Dark"        # one colour theme always (spec 4.2), or:
+//! # [theme]                  # a dark and a light one, following the OS appearance
+//! # dark = "Scry Dark"
+//! # light = "Scry Light"
 //!
 //! [lsp.rust]                 # language servers, per language (spec 11.1)
 //! command = "rust-analyzer"  # a name on PATH, a path, or a command line
@@ -25,6 +29,11 @@
 //!
 //! [tailscale]                # who may connect to `scry-server --listen tailscale` here
 //! allow = ["alice@example.com"]  # besides this machine's own Tailscale user
+//!
+//! [extensions]               # extensions on or off (spec 13.7); all are on by default
+//! vim = false                # the same as `vim_mode = false`
+//! # [extensions.vim]         # or a table: `enabled`, plus the extension's own settings
+//! # enabled = true
 //! ```
 
 use std::collections::HashMap;
@@ -63,6 +72,53 @@ pub struct Config {
     pub agents: Vec<AgentConfig>,
     /// The Tailscale listener (client-server.md 6.4).
     pub tailscale: TailscaleConfig,
+    /// The colour theme (spec 4.2).
+    pub theme: ThemeChoice,
+    /// Extensions on or off, and their settings, by id (spec 13.7).
+    pub extensions: HashMap<String, ExtensionConfig>,
+}
+
+/// `[extensions]`: `id = false`, or a table with `enabled` and the extension's own settings.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(untagged)]
+pub enum ExtensionConfig {
+    Enabled(bool),
+    Table(toml::Table),
+}
+
+/// `theme = "Name"`, or `[theme]` with `dark` and `light` (spec 4.2).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(untagged)]
+pub enum ThemeChoice {
+    /// One theme, whatever the OS appearance.
+    Fixed(String),
+    /// A theme for each appearance; a missing one is the built-in.
+    ByAppearance {
+        #[serde(default)]
+        dark: Option<String>,
+        #[serde(default)]
+        light: Option<String>,
+    },
+}
+
+impl Default for ThemeChoice {
+    fn default() -> Self {
+        ThemeChoice::ByAppearance { dark: None, light: None }
+    }
+}
+
+impl ThemeChoice {
+    /// The theme's name for the OS appearance.
+    pub fn name(&self, dark: bool) -> &str {
+        match self {
+            ThemeChoice::Fixed(name) => name,
+            ThemeChoice::ByAppearance { dark: d, light: l } => match (dark, d, l) {
+                (true, Some(name), _) | (false, _, Some(name)) => name,
+                (true, None, _) => crate::theme::SCRY_DARK_NAME,
+                (false, _, None) => crate::theme::SCRY_LIGHT_NAME,
+            },
+        }
+    }
 }
 
 /// `[tailscale]`
@@ -124,6 +180,8 @@ impl Default for Config {
             lsp: HashMap::new(),
             agents: Vec::new(),
             tailscale: TailscaleConfig::default(),
+            theme: ThemeChoice::default(),
+            extensions: HashMap::new(),
         }
     }
 }
@@ -138,6 +196,39 @@ impl Config {
     pub fn instance_file(stem: &str, extension: &str) -> Option<PathBuf> {
         let suffix = if Self::IS_DEV_BUILD { "-dev" } else { "" };
         Self::path().map(|p| p.with_file_name(format!("{stem}{suffix}.{extension}")))
+    }
+
+    /// Whether an extension is on (spec 13.7): unless turned off, every one is. `vim_mode = false`
+    /// turns off `vim`.
+    pub fn extension_enabled(&self, id: &str) -> bool {
+        if id == "vim" && !self.vim_mode {
+            return false;
+        }
+        match self.extensions.get(id) {
+            Some(ExtensionConfig::Enabled(on)) => *on,
+            Some(ExtensionConfig::Table(table)) => table.get("enabled").and_then(toml::Value::as_bool).unwrap_or(true),
+            None => true,
+        }
+    }
+
+    /// An extension's own settings (its table without `enabled`) as JSON, for the extension API.
+    pub fn extension_settings(&self, id: &str) -> String {
+        let mut table = match self.extensions.get(id) {
+            Some(ExtensionConfig::Table(table)) => table.clone(),
+            _ => toml::Table::new(),
+        };
+        table.remove("enabled");
+        serde_json::to_string(&table).unwrap_or_else(|_| "{}".into())
+    }
+
+    /// User extensions (spec 13.1): `extensions/` next to `config.toml`.
+    pub fn extensions_dir() -> Option<PathBuf> {
+        Self::path().map(|p| p.with_file_name("extensions"))
+    }
+
+    /// User themes (spec 4.2): `themes/` next to `config.toml`.
+    pub fn themes_dir() -> Option<PathBuf> {
+        Self::path().map(|p| p.with_file_name("themes"))
     }
 
     pub fn path() -> Option<PathBuf> {
@@ -184,6 +275,50 @@ impl Config {
         }
         Ok(config)
     }
+
+    /// Saves the theme picked in the theme picker to `config.toml` (spec 4.2); see
+    /// [`with_theme`].
+    pub fn save_theme(name: &str, theme_is_dark: bool, os_is_dark: bool) -> Result<(), String> {
+        let path = Self::path().ok_or("no config folder")?;
+        Self::save_theme_at(&path, name, theme_is_dark, os_is_dark)
+    }
+
+    pub fn save_theme_at(path: &Path, name: &str, theme_is_dark: bool, os_is_dark: bool) -> Result<(), String> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(error) => return Err(format!("{}: {error}", path.display())),
+        };
+        let text = with_theme(&text, name, theme_is_dark, os_is_dark)?;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
+    }
+}
+
+/// `config.toml`'s text with the theme `name` chosen, comments and layout kept (spec 4.2).
+/// While themes follow the OS appearance (`[theme]`, or no `theme` key), a theme of the OS's
+/// current appearance becomes that appearance's (`theme.dark` or `theme.light`); otherwise the
+/// choice becomes `theme = "name"`, so the picked theme is the one shown.
+pub fn with_theme(text: &str, name: &str, theme_is_dark: bool, os_is_dark: bool) -> Result<String, String> {
+    use toml_edit::{DocumentMut, Item, Table, value};
+    let mut doc: DocumentMut = text.parse().map_err(|e: toml_edit::TomlError| e.message().to_string())?;
+    let by_appearance = match doc.get("theme") {
+        None => true,
+        Some(item) => item.is_table_like(),
+    };
+    if by_appearance && theme_is_dark == os_is_dark {
+        let key = if theme_is_dark { "dark" } else { "light" };
+        if doc.get("theme").is_none() {
+            doc.insert("theme", Item::Table(Table::new()));
+        }
+        let table = doc["theme"].as_table_like_mut().ok_or("theme isn't a table")?;
+        table.insert(key, value(name));
+    } else {
+        doc.insert("theme", value(name));
+    }
+    Ok(doc.to_string())
 }
 
 /// Watches `config.toml` and calls back when it changes, so settings apply without a restart.
@@ -207,10 +342,15 @@ impl ConfigWatcher {
 
         let dir = path.parent()?.to_path_buf();
         std::fs::create_dir_all(&dir).ok()?;
+        // Themes are watched too: saving one applies it (spec 4.2).
+        let themes = dir.join("themes");
+        let _ = std::fs::create_dir_all(&themes);
         let name = path.file_name()?.to_owned();
+        // (Compared by name: the paths events carry may have symlinks resolved, `/private/var`.)
+        let in_themes = |p: &Path| p.parent().and_then(Path::file_name).is_some_and(|d| d == "themes");
         let handler = move |result: DebounceEventResult| {
             if let Ok(events) = result {
-                let touched = events.iter().any(|e| e.event.paths.iter().any(|p| p.file_name() == Some(name.as_os_str())));
+                let touched = events.iter().any(|e| e.event.paths.iter().any(|p| p.file_name() == Some(name.as_os_str()) || in_themes(p)));
                 if touched {
                     on_change();
                 }
@@ -219,6 +359,7 @@ impl ConfigWatcher {
         let config = DebounceConfig::default().with_timeout(std::time::Duration::from_millis(150));
         let mut debouncer = new_debouncer_opt::<_, RecommendedWatcher, NoCache>(config, handler, NoCache).ok()?;
         debouncer.watch(&dir, RecursiveMode::NonRecursive).ok()?;
+        let _ = debouncer.watch(&themes, RecursiveMode::NonRecursive);
         Some(Self { _debouncer: debouncer })
     }
 }
@@ -226,6 +367,20 @@ impl ConfigWatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extensions_are_on_unless_turned_off() {
+        let config = Config::default();
+        assert!(config.extension_enabled("vim") && config.extension_enabled("other"));
+        assert_eq!(config.extension_settings("vim"), "{}");
+        assert!(!Config::parse("vim_mode = false").unwrap().extension_enabled("vim"), "the old key still works");
+        let config = Config::parse("[extensions]\nvim = false\n\n[extensions.lint]\nenabled = true\nlevel = 2\n").unwrap();
+        assert!(!config.extension_enabled("vim"));
+        assert!(config.extension_enabled("lint"));
+        assert_eq!(config.extension_settings("lint"), r#"{"level":2}"#);
+        let off = Config::parse("[extensions.lint]\nenabled = false\n").unwrap();
+        assert!(!off.extension_enabled("lint"));
+    }
 
     #[test]
     fn debug_builds_have_their_own_socket_and_session() {
@@ -274,9 +429,44 @@ mod tests {
     }
 
     #[test]
+    fn reads_a_theme_or_one_per_appearance() {
+        assert_eq!(Config::parse("").unwrap().theme.name(true), "Scry Dark");
+        assert_eq!(Config::parse("").unwrap().theme.name(false), "Scry Light");
+        let fixed = Config::parse("theme = \"Solar\"").unwrap().theme;
+        assert_eq!((fixed.name(true), fixed.name(false)), ("Solar", "Solar"));
+        let both = Config::parse("[theme]\nlight = \"Paper\"").unwrap().theme;
+        assert_eq!((both.name(true), both.name(false)), ("Scry Dark", "Paper"));
+        assert!(Config::parse("theme = 3").is_err());
+    }
+
+    #[test]
+    fn writes_the_picked_theme_keeping_the_rest() {
+        let choice = |text: &str| Config::parse(text).unwrap().theme;
+        // No theme key, OS dark: a dark theme becomes the dark one; the comment stays.
+        let text = with_theme("# mine\nvim_mode = true\n\n[[agents]]\nname = \"a\"\ncommand = \"a\"\n", "Night", true, true).unwrap();
+        assert!(text.starts_with("# mine\nvim_mode = true\n"), "{text}");
+        assert_eq!(choice(&text), ThemeChoice::ByAppearance { dark: Some("Night".into()), light: None });
+        // Then a light theme while the OS is light: the light one, the dark one kept.
+        let text = with_theme(&text, "Paper", false, false).unwrap();
+        assert_eq!(choice(&text), ThemeChoice::ByAppearance { dark: Some("Night".into()), light: Some("Paper".into()) });
+        // A light theme while the OS is dark: it's shown always.
+        let text = with_theme(&text, "Paper", false, true).unwrap();
+        assert_eq!(choice(&text), ThemeChoice::Fixed("Paper".into()));
+        assert!(text.contains("[[agents]]"), "{text}");
+        // Fixed stays fixed.
+        let text = with_theme(&text, "Night", true, true).unwrap();
+        assert_eq!(choice(&text), ThemeChoice::Fixed("Night".into()));
+        // An inline table is kept inline.
+        let text = with_theme("theme = { light = \"Paper\" }\n", "Night", true, true).unwrap();
+        assert_eq!(choice(&text), ThemeChoice::ByAppearance { dark: Some("Night".into()), light: Some("Paper".into()) });
+        assert!(with_theme("theme = [", "Night", true, true).is_err());
+    }
+
+    #[test]
     fn rejects_typos_and_wrong_types() {
         assert!(Config::parse("editr = \"code\"").is_err());
         assert!(Config::parse("vim_mode = \"yes\"").is_err());
+        assert!(Config::parse("[extensions]\nvim = \"no\"").is_err());
     }
 
     #[test]

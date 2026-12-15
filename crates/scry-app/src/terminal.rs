@@ -16,7 +16,7 @@ use ghostty_vt::style::{Palette, RgbColor, Underline};
 use ghostty_vt::terminal::{Event, Mode, Point, PointCoordinate, ScrollViewport};
 use ghostty_vt::{Terminal, TerminalOptions};
 use gpui::{
-    Context, EventEmitter, FocusHandle, FontStyle, FontWeight, HighlightStyle, Hsla, IntoElement, KeyDownEvent,
+    Context, Entity, EventEmitter, FocusHandle, FontStyle, FontWeight, HighlightStyle, Hsla, IntoElement, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render, ScrollEvent, SharedString, StrikethroughStyle, Task, UnderlineStyle, Window,
     canvas, div, font, prelude::*, px,
 };
@@ -43,6 +43,30 @@ pub enum TerminalEvent {
     TitleChanged,
     /// The working directory changed (spec 12.6): the Explorer follows the focused terminal.
     CwdChanged,
+    /// The agent it runs wrote a plan file it hasn't had opened (spec 12.7). Said again on each
+    /// check until [`TerminalView::plan_opened`].
+    PlanWritten(PathBuf),
+    /// Right-clicked here (window coordinates): the project says what its pane can do and calls
+    /// [`TerminalView::open_context_menu`].
+    ContextMenu(gpui::Point<Pixels>),
+}
+
+/// The terminal's pane, for its context menu's Float / Full items.
+#[derive(Clone, Copy, Default)]
+pub struct PaneState {
+    pub floating: bool,
+    pub zoomed: bool,
+}
+
+/// The coding agent a terminal runs (spec 12.7).
+struct AgentRun {
+    agent: crate::terminal_agent::Agent,
+    /// When it became the foreground process (Unix ms): older plan files aren't its.
+    since_ms: u64,
+    /// Plan files opened for it, which don't open by themselves again.
+    opened: std::collections::HashSet<PathBuf>,
+    /// A look for its plan file is under way.
+    checking: bool,
 }
 
 impl EventEmitter<TerminalEvent> for TerminalView {}
@@ -73,6 +97,9 @@ pub struct TerminalView {
     cwd: Option<PathBuf>,
     osc7_seen: bool,
     _process_poll: Option<Task<()>>,
+    /// The coding agent in the foreground, if it is one (spec 12.7).
+    agent: Option<AgentRun>,
+    _plan_check: Option<Task<()>>,
     focus: FocusHandle,
     render_state: RenderState,
     rows: RowIterator,
@@ -86,16 +113,53 @@ pub struct TerminalView {
     /// The font the cell width was measured for, and the line height (from the settings).
     metrics_for: Option<Fonts>,
     line_height: f32,
-    palette_dark: Option<bool>,
+    palette_for: Option<scry_core::theme::TerminalColors>,
     scroll_remainder: f32,
     _reader: Option<Task<()>>,
     /// The connection the shell's session came over (its link's generation), and the wait for a
     /// new one after it's lost (6A.3).
     session_generation: u64,
     _reconnect: Option<Task<()>>,
+    /// An agent's command (spec 14.2): never restarted as a shell, and closing its view leaves it
+    /// to the agent.
+    agent_terminal: bool,
+    /// Drawn in the agent panel: its last lines, read-only, at the server's size.
+    preview: bool,
+    /// The drawn right-click menu (GPUI Kit's, off macOS) and where it opens.
+    context_menu: Option<(Entity<gpui_kit::component::menu::PopupMenu>, gpui::Point<Pixels>, gpui::Subscription)>,
 }
 
+/// The size an agent's terminal starts at on the server (`threads.rs`).
+pub const AGENT_TERMINAL_SIZE: (u16, u16) = (120, 30);
+/// Rows an agent terminal's preview shows at most (spec 14.2).
+pub const PREVIEW_ROWS: usize = 10;
+
 impl TerminalView {
+    /// An agent's command's terminal on the server (spec 14.2): a read-only `preview` of its last
+    /// lines for the panel, or the whole terminal for a pane (watch, scroll, type, ⌃C).
+    pub fn agent(backend: Backend, id: u64, preview: bool, cx: &mut Context<Self>) -> Self {
+        let mut view = Self::new_idle(backend, cx);
+        view.agent_terminal = true;
+        view.preview = preview;
+        view.default_title = "command".into();
+        view.size = AGENT_TERMINAL_SIZE;
+        match attach(&view.backend, view.size, id, view.agent_terminal) {
+            Ok((session, output)) => {
+                view.run(session, output, cx);
+                if !preview {
+                    view.await_size();
+                }
+            }
+            Err(_) => view.error = Some("The command's terminal is gone (the server restarted).".into()),
+        }
+        view
+    }
+
+    /// Whether it shows an agent's command (not kept in the layout, spec 14.2).
+    pub fn is_agent_terminal(&self) -> bool {
+        self.agent_terminal
+    }
+
     pub fn new(backend: Backend, agent_command: Option<String>, cwd: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
         let mut view = Self::new_idle(backend, cx);
         view.agent_command = agent_command;
@@ -119,7 +183,7 @@ impl TerminalView {
     pub fn attach(backend: Backend, id: u64, agent_command: Option<String>, cx: &mut Context<Self>) -> Self {
         let mut view = Self::new_idle(backend, cx);
         view.agent_command = agent_command;
-        match attach(&view.backend, view.size, id) {
+        match attach(&view.backend, view.size, id, view.agent_terminal) {
             Ok((session, output)) => {
                 view.run(session, output, cx);
                 view.await_size();
@@ -136,6 +200,9 @@ impl TerminalView {
 
     /// Ends the shell on purpose (its tab or project is closing). Detaching just drops the view.
     pub fn kill(&mut self) {
+        if self.agent_terminal {
+            return;
+        }
         if let Some(session) = &mut self.session {
             session.channel.kill();
         }
@@ -159,6 +226,8 @@ impl TerminalView {
             cwd: None,
             osc7_seen: false,
             _process_poll: None,
+            agent: None,
+            _plan_check: None,
             focus: cx.focus_handle(),
             render_state: RenderState::new().expect("libghostty render state"),
             rows: RowIterator::new().expect("libghostty row iterator"),
@@ -170,11 +239,14 @@ impl TerminalView {
             cell_width: None,
             metrics_for: None,
             line_height: Fonts::default().terminal_line_height(),
-            palette_dark: None,
+            palette_for: None,
             scroll_remainder: 0.0,
             _reader: None,
             session_generation: 0,
             _reconnect: None,
+            agent_terminal: false,
+            preview: false,
+            context_menu: None,
         }
     }
 
@@ -213,6 +285,8 @@ impl TerminalView {
     /// Explorer (unless the shell reports its folder itself with OSC 7).
     fn check_process(&mut self, cx: &mut Context<Self>) {
         let Some(session) = self.session.as_ref().filter(|s| !s.exited) else {
+            self.agent = None;
+            self._plan_check = None;
             if self.process.take().is_some() {
                 cx.emit(TerminalEvent::TitleChanged);
                 cx.notify();
@@ -227,6 +301,46 @@ impl TerminalView {
         }
         if !self.osc7_seen {
             self.set_cwd(cwd, cx);
+        }
+        self.check_agent(cx);
+    }
+
+    /// Whether the foreground process is a coding agent (spec 12.7).
+    pub fn runs_agent(&self) -> bool {
+        self.agent.is_some()
+    }
+
+    /// Notes the agent in the foreground (or that there's none now), then looks for a plan file
+    /// it wrote since it started (spec 12.7).
+    fn check_agent(&mut self, cx: &mut Context<Self>) {
+        let agent = self.process.as_deref().and_then(crate::terminal_agent::agent_of);
+        if agent != self.agent.as_ref().map(|run| run.agent) {
+            self.agent = agent.map(|agent| AgentRun { agent, since_ms: scry_core::transcript::now_ms(), opened: Default::default(), checking: false });
+            self._plan_check = None;
+        }
+        let Some(run) = self.agent.as_mut().filter(|run| !run.checking) else { return };
+        let Some(dir) = run.agent.plan_dir() else { return };
+        run.checking = true;
+        let since = run.since_ms;
+        let found = self.backend.newest_file(PathBuf::from(dir), "md".into(), since);
+        self._plan_check = Some(cx.spawn(async move |this, cx| {
+            let found = found.await;
+            this.update(cx, |this, cx| {
+                // Still the same agent run.
+                let Some(run) = this.agent.as_mut().filter(|run| run.since_ms == since) else { return };
+                run.checking = false;
+                if let Some((path, _)) = found.filter(|(path, _)| !run.opened.contains(path)) {
+                    cx.emit(TerminalEvent::PlanWritten(path));
+                }
+            })
+            .ok();
+        }));
+    }
+
+    /// The plan file was opened for its agent: it doesn't open by itself again (spec 12.7).
+    pub fn plan_opened(&mut self, path: PathBuf) {
+        if let Some(run) = &mut self.agent {
+            run.opened.insert(path);
         }
     }
 
@@ -257,7 +371,7 @@ impl TerminalView {
     fn run(&mut self, session: Session, mut output: futures::channel::mpsc::UnboundedReceiver<TerminalOutput>, cx: &mut Context<Self>) {
         self.title = None;
         self.process = None;
-        self.palette_dark = None;
+        self.palette_for = None;
         self.session = Some(session);
         self.session_generation = self.backend.link_generation();
         self._reconnect = None;
@@ -323,15 +437,18 @@ impl TerminalView {
     /// snapshot, or the exited message if the server no longer has it.
     fn reattach(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.session.as_ref().and_then(|s| s.channel.server_id()) else { return };
-        match attach(&self.backend, self.size, id) {
+        match attach(&self.backend, self.size, id, self.agent_terminal) {
             Ok((session, output)) => {
                 self.run(session, output, cx);
                 self.await_size();
             }
             Err(_) => {
+                let agent_terminal = self.agent_terminal;
                 if let Some(session) = &mut self.session {
                     session.exited = true;
-                    session.terminal.vt_write(b"\r\n\x1b[2m[The terminal ended while disconnected. Press Enter for a new shell.]\x1b[0m\r\n");
+                    if !agent_terminal {
+                        session.terminal.vt_write(b"\r\n\x1b[2m[The terminal ended while disconnected. Press Enter for a new shell.]\x1b[0m\r\n");
+                    }
                 }
                 cx.notify();
             }
@@ -389,7 +506,9 @@ impl TerminalView {
         }
         if exited && !session.exited {
             session.exited = true;
-            session.terminal.vt_write(b"\r\n\x1b[2m[Process exited. Press Enter to restart.]\x1b[0m\r\n");
+            if !self.agent_terminal {
+                session.terminal.vt_write(b"\r\n\x1b[2m[Process exited. Press Enter to restart.]\x1b[0m\r\n");
+            }
         }
         cx.notify();
     }
@@ -430,6 +549,9 @@ impl TerminalView {
     fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         let mods = &keystroke.modifiers;
+        if self.preview || (self.agent_terminal && self.session.as_ref().is_some_and(|s| s.exited)) {
+            return;
+        }
         if self.session.as_ref().is_some_and(|s| s.exited) {
             if keystroke.key == "enter" {
                 self.restart(cx);
@@ -513,6 +635,11 @@ impl TerminalView {
             self.write(&bytes);
         }
         cx.stop_propagation();
+    }
+
+    /// Types text into the program as a paste (Add to Agent, spec 12.7).
+    pub fn type_text(&mut self, text: &str) {
+        self.paste(text);
     }
 
     /// Pastes text, bracketed when the program asked for it (so agents see it as one paste).
@@ -689,6 +816,104 @@ impl TerminalView {
         self.select_anchor = None;
     }
 
+    /// A right-click: focus, keep the selection (for Copy) and ask the project for the menu.
+    fn on_right_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        if self.preview {
+            return;
+        }
+        cx.stop_propagation();
+        cx.emit(TerminalEvent::ContextMenu(event.position));
+    }
+
+    /// Whether keys and pastes reach a program (not a preview, not an agent's finished command).
+    fn accepts_input(&self) -> bool {
+        !self.preview && self.session.as_ref().is_some_and(|s| !s.exited)
+    }
+
+    fn on_copy(&mut self, _: &crate::actions::TerminalCopy, _: &mut Window, cx: &mut Context<Self>) {
+        match self.selected_text() {
+            Some(text) => cx.write_to_clipboard(gpui::ClipboardItem::new_string(text)),
+            // Nothing selected: ⌘C goes on to the key handler (and the app), as before.
+            None => cx.propagate(),
+        }
+    }
+
+    fn on_paste(&mut self, _: &crate::actions::TerminalPaste, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.accepts_input() {
+            return;
+        }
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            self.paste(&text);
+        }
+    }
+
+    fn on_select_all(&mut self, _: &crate::actions::TerminalSelectAll, _: &mut Window, cx: &mut Context<Self>) {
+        if self.preview {
+            return;
+        }
+        if let Some(session) = &self.session
+            && let Ok(Some(all)) = session.terminal.select_all()
+        {
+            let _ = session.terminal.set_selection(Some(&all));
+        }
+        cx.notify();
+    }
+
+    /// The right-click menu (spec 12.1): copy and paste, then the pane's split, float, full and
+    /// close, as in its header. Native on macOS; GPUI Kit's drawn menu elsewhere.
+    pub fn open_context_menu(&mut self, at: gpui::Point<Pixels>, pane: PaneState, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::actions::{ClearTerminal, CloseTab, SplitDown, SplitRight, TerminalCopy, TerminalPaste, TerminalSelectAll, ToggleFloatPane, ToggleZoomPane};
+        use crate::native_menu::MenuEntry;
+        let mut entries: Vec<MenuEntry> = vec![
+            Some(("Copy", Box::new(TerminalCopy), self.selected_text().is_none())),
+            Some(("Paste", Box::new(TerminalPaste), !self.accepts_input() || cx.read_from_clipboard().and_then(|i| i.text()).is_none())),
+            Some(("Select All", Box::new(TerminalSelectAll), self.session.is_none())),
+            None,
+            Some(("Split Right", Box::new(SplitRight), false)),
+            Some(("Split Down", Box::new(SplitDown), false)),
+            Some((if pane.floating { "Dock Pane" } else { "Float Pane" }, Box::new(ToggleFloatPane), false)),
+        ];
+        if !pane.floating {
+            entries.push(Some((if pane.zoomed { "Exit Full Pane" } else { "Full Pane" }, Box::new(ToggleZoomPane), false)));
+        }
+        entries.extend([
+            None,
+            Some(("Clear Terminal", Box::new(ClearTerminal) as Box<dyn gpui::Action>, self.session.is_none())),
+            None,
+            Some(("Close Terminal", Box::new(CloseTab), false)),
+        ]);
+        let focus = self.focus.clone();
+
+        #[cfg(target_os = "macos")]
+        {
+            let items = crate::native_menu::menu_items(entries, &focus, window);
+            crate::native_menu::show(items, focus, at, window, cx);
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            use gpui_kit::component::menu::PopupMenu;
+            let menu = PopupMenu::build(window, cx, move |mut menu, _, _| {
+                menu = menu.action_context(focus).min_w(px(200.));
+                for entry in entries {
+                    menu = match entry {
+                        None => menu.separator(),
+                        Some((label, action, disabled)) => menu.menu_with_disabled(label, action, disabled),
+                    };
+                }
+                menu
+            });
+            let dismissed = cx.subscribe(&menu, |this, _, _: &gpui::DismissEvent, cx| {
+                this.context_menu = None;
+                cx.notify();
+            });
+            menu.read(cx).focus_handle(cx).focus(window, cx);
+            self.context_menu = Some((menu, at, dismissed));
+        }
+        cx.notify();
+    }
+
     /// The selected text, with soft-wrapped lines joined and trailing blanks trimmed.
     fn selected_text(&self) -> Option<String> {
         let session = self.session.as_ref()?;
@@ -702,11 +927,11 @@ impl TerminalView {
 
     /// VS Code's terminal colors for the current theme.
     fn apply_palette(&mut self, theme: &Theme) {
-        if self.palette_dark == Some(theme.is_dark) {
+        if self.palette_for.as_ref() == Some(&theme.terminal) {
             return;
         }
         let Some(session) = &mut self.session else { return };
-        self.palette_dark = Some(theme.is_dark);
+        self.palette_for = Some(theme.terminal.clone());
         let to_rgb = |c: gpui::Rgba| RgbColor {
             r: (c.r * 255.0).round() as u8,
             g: (c.g * 255.0).round() as u8,
@@ -718,9 +943,10 @@ impl TerminalView {
             }
             let _ = session.terminal.set_default_color_palette(Some(Palette(palette.0)));
         }
-        let _ = session.terminal.set_default_bg_color(Some(to_rgb(theme.editor)));
-        let _ = session.terminal.set_default_fg_color(Some(to_rgb(theme.foreground)));
-        let _ = session.terminal.set_default_cursor_color(Some(to_rgb(theme.cursor)));
+        let colors = &theme.terminal;
+        let _ = session.terminal.set_default_bg_color(Some(to_rgb(crate::theme::rgba(colors.background))));
+        let _ = session.terminal.set_default_fg_color(Some(to_rgb(crate::theme::rgba(colors.foreground))));
+        let _ = session.terminal.set_default_cursor_color(Some(to_rgb(crate::theme::rgba(colors.cursor))));
     }
 }
 
@@ -790,12 +1016,19 @@ fn attach(
     backend: &Backend,
     (cols, rows): (u16, u16),
     id: u64,
+    agent_terminal: bool,
 ) -> Result<(Session, futures::channel::mpsc::UnboundedReceiver<TerminalOutput>), String> {
-    // Not measured yet: a default grid until the first frame resizes it.
-    let (cols, rows) = if cols == 0 || rows == 0 { (80, 24) } else { (cols, rows) };
+    let (channel, output) = if agent_terminal { backend.attach_agent_terminal(id)? } else { backend.attach_terminal(id)? };
+    // The snapshot's own grid: replayed into any other, its lines wrap at the wrong column and
+    // the program's redraws land on the wrong rows. The pane's size follows as a resize, which
+    // reflows. Else the pane's size, or a default until the first frame measures it.
+    let (cols, rows) = match channel.snapshot_size() {
+        Some(size) => size,
+        None if cols == 0 || rows == 0 => (80, 24),
+        None => (cols, rows),
+    };
     let terminal = Terminal::new(TerminalOptions { cols, rows, ..Default::default() })
         .map_err(|e| format!("couldn't create the terminal: {e:?}"))?;
-    let (channel, output) = backend.attach_terminal(id)?;
     Ok((Session { terminal, channel, exited: false }, output))
 }
 
@@ -857,6 +1090,7 @@ fn hsla(c: RgbColor) -> Hsla {
 
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::frame_counter::rendered("TerminalView");
         let theme = Theme::get(cx).clone();
         self.apply_palette(&theme);
         if std::mem::take(&mut self.focus_on_start) {
@@ -900,6 +1134,10 @@ impl Render for TerminalView {
             .on_key_down(cx.listener(Self::on_key_down))
             .on_scroll(cx.listener(Self::on_scroll))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
+            .on_action(cx.listener(Self::on_copy))
+            .on_action(cx.listener(Self::on_paste))
+            .on_action(cx.listener(Self::on_select_all))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .relative()
@@ -915,8 +1153,49 @@ impl Render for TerminalView {
             .line_height(px(line_height))
             .cursor_text();
 
+        // The drawn context menu (off macOS), above everything, where the right-click was.
+        let context_menu = self.context_menu.as_ref().map(|(menu, at, _)| {
+            gpui::deferred(gpui::anchored().position(*at).snap_to_window_with_margin(px(8.)).child(menu.clone())).with_priority(2)
+        });
+        let root = root.children(context_menu);
+
         if let Some(error) = &self.error {
-            return root.child(div().text_color(theme.git_deleted).child(format!("Terminal failed to start: {error}")));
+            let error = if self.agent_terminal { error.clone() } else { format!("Terminal failed to start: {error}") };
+            return root.child(div().text_color(theme.git_deleted).child(error));
+        }
+
+        // In the agent panel: the last lines with something on them, at the server's size, as
+        // tall as they are (spec 14.2).
+        if self.preview {
+            let mut rows = self.screen_rows(&theme, false);
+            while rows.last().is_some_and(|r| r.text.trim().is_empty()) {
+                rows.pop();
+            }
+            let rows: Vec<GridRow> = rows.split_off(rows.len().saturating_sub(PREVIEW_ROWS));
+            let height = rows.len().max(1) as f32 * line_height + 2.0 * PADDING;
+            let (code_font, font_size) = (fonts.terminal_font(), px(fonts.terminal_size));
+            let symbol_font = fonts.symbol_fallbacks.first().map(|name| font(name.clone()));
+            let grid = canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| paint_grid(&rows, bounds.origin, cell_width, line_height, &code_font, symbol_font.as_ref(), font_size, window),
+            )
+            .absolute()
+            .top(px(PADDING))
+            .left(px(PADDING))
+            .right(px(PADDING))
+            .bottom(px(PADDING));
+            return div()
+                .id("terminal-preview")
+                .relative()
+                .w_full()
+                .h(px(height))
+                .overflow_hidden()
+                .rounded(px(6.))
+                .bg(theme.editor)
+                .font(fonts.terminal_font())
+                .text_size(px(fonts.terminal_size))
+                .line_height(px(line_height))
+                .child(grid);
         }
 
         // Fit the PTY to the panel: measure the available area each frame.
@@ -1373,7 +1652,7 @@ fn paint_cell_graphic(ch: char, cell: gpui::Bounds<Pixels>, color: Hsla, window:
 #[cfg(test)]
 impl TerminalView {
     /// The visible screen as plain text, one line per row.
-    fn screen_text(&mut self) -> String {
+    pub(crate) fn screen_text(&mut self) -> String {
         let Some(session) = &self.session else { return String::new() };
         let Ok(snapshot) = self.render_state.update(&session.terminal) else { return String::new() };
         let mut out = String::new();
@@ -1536,6 +1815,41 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "the killed terminal is still listed");
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
+    }
+
+    /// A restarted app attaches before its panes are measured: the snapshot replays into the
+    /// server's grid, so a line as wide as the server's screen isn't wrapped at a default width
+    /// (which scrambled full-screen programs' redraws).
+    #[gpui::test]
+    fn an_attached_screen_keeps_the_servers_width(cx: &mut TestAppContext) {
+        setup(cx);
+        let root = std::env::temp_dir();
+        let server = scry_server::Server::new(None);
+        let backend = cx.update(|cx| crate::backend::test_remote_backend(crate::backend::test_link(&server), root.clone(), cx));
+        let line = "0".repeat(130);
+        let (channel, _output) = backend.spawn_terminal(None, (150, 30), Some("printf '%0130d\\n' 0"), Vec::new()).unwrap();
+        let id = channel.server_id().unwrap();
+
+        // A second client (the restarted app), its view not drawn yet.
+        let other = cx.update(|cx| crate::backend::test_remote_backend(crate::backend::test_link(&server), root, cx));
+        let mut screen = String::new();
+        for _ in 0..100 {
+            let view = cx.new(|cx| TerminalView::attach(other.clone(), id, None, cx));
+            cx.run_until_parked();
+            screen = view.update(cx, |v, _| v.screen_text());
+            if screen.contains(&line) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(screen.lines().any(|l| l == line), "the 130 zeros on one row:\n{screen}");
+        let size = attach_snapshot_size(&other, id);
+        assert_eq!(size, Some((150, 30)));
+        drop(channel);
+    }
+
+    fn attach_snapshot_size(backend: &crate::backend::Backend, id: u64) -> Option<(u16, u16)> {
+        backend.attach_terminal(id).ok().and_then(|(channel, _)| channel.snapshot_size())
     }
 
     /// The connection drops under a running terminal (6A.3): it says so, keeps its screen, and

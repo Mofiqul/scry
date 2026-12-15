@@ -1,0 +1,130 @@
+/// Scry's extension API (spec Article 13).
+///
+/// The `client` world runs in the window: it takes keys in surfaces (a file tab's editor, a diff
+/// view), reads and changes their text and selections, fills the status bar and runs Scry's
+/// commands. Scry draws everything; extensions never draw.
+package scry:ext@0.1.0;
+
+interface types {
+    /// A surface for as long as it's open (spec 13.3).
+    type surface-id = u64;
+
+    enum surface-kind {
+        file-editor,
+        diff-view,
+    }
+
+    /// A row and a byte column in it.
+    record position {
+        row: u32,
+        col: u32,
+    }
+
+    /// From `start` to `end` (exclusive); `reversed` puts the caret at the start.
+    record selection {
+        start: position,
+        end: position,
+        reversed: bool,
+    }
+
+    enum cursor-style {
+        /// The character under the caret (an empty selection list draws it selected).
+        block,
+        bar,
+        underline,
+    }
+
+    /// A key press as GPUI names it: `key` is `a`, `escape`, `enter`, `left`, `space`…;
+    /// `key-char` is the character it types, if any.
+    record key-event {
+        key: string,
+        key-char: option<string>,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        cmd: bool,
+    }
+
+    record mouse {
+        clicks: u32,
+        /// The button went up: the drag (if any) is over.
+        released: bool,
+    }
+
+    /// Why the selection changed without the extension.
+    variant selection-cause {
+        /// A click, drag, double or triple click, shift-click.
+        mouse(mouse),
+        /// Scry moved the cursor (go to definition, undo, a diff's next change…).
+        moved,
+        /// New content (another file in a diff view), or the extension was just turned on here.
+        reset,
+    }
+
+    /// Status-bar badge colours: the theme's mode colours (spec 4.2).
+    enum status-color {
+        normal,
+        visual,
+        search,
+        command,
+    }
+}
+
+/// The surface the current call is about.
+interface surface {
+    use types.{surface-kind, position, selection, cursor-style};
+
+    kind: func() -> surface-kind;
+    line-count: func() -> u32;
+    /// `none` for rows without text (a diff's filler and fold rows).
+    line: func(row: u32) -> option<string>;
+    /// All the text, lines joined with `\n` (rows without text are empty).
+    text: func() -> string;
+    /// How many rows are visible.
+    page-rows: func() -> u32;
+
+    selections: func() -> list<selection>;
+    caret: func() -> position;
+    /// Replaces the selections; the first is the primary one. An empty list is just the caret.
+    set-selections: func(selections: list<selection>, caret: position, style: cursor-style);
+
+    /// Replaces a range as one undo step.
+    edit: func(start: position, end: position, text: string);
+    /// Off: typing and the editor's own editing shortcuts do nothing.
+    set-typing: func(on: bool);
+    typing: func() -> bool;
+}
+
+interface host {
+    use types.{status-color};
+
+    clipboard-read: func() -> option<string>;
+    clipboard-write: func(text: string);
+    /// The current surface's status-bar badge and command line.
+    set-status: func(label: string, color: status-color, line: option<string>);
+    /// A status-bar message.
+    message: func(text: string, error: bool);
+    /// Runs a Scry command (spec 13.5) once the call returns.
+    execute: func(id: string, args: list<string>);
+    /// This extension's table from `config.toml`, as JSON (`{}` when there is none).
+    config: func() -> string;
+    log: func(text: string);
+}
+
+world client {
+    use types.{surface-id, surface-kind, key-event, selection-cause};
+
+    import surface;
+    import host;
+
+    export init: func();
+    export surface-opened: func(id: surface-id, kind: surface-kind);
+    export surface-closed: func(id: surface-id);
+    /// Whether the key was used; an unused key carries on to Scry.
+    export key: func(id: surface-id, event: key-event) -> bool;
+    export selection-changed: func(id: surface-id, cause: selection-cause);
+    /// No surface is reachable during this call.
+    export save-state: func(id: surface-id) -> list<u8>;
+    export restore-state: func(id: surface-id, state: list<u8>);
+    export config-changed: func();
+}

@@ -1,6 +1,6 @@
 //! The diff editor (spec Article 8): side-by-side or inline rows with line numbers, VS Code's diff
 //! colors, syntax and word-level highlights, folded unchanged regions, change navigation, an
-//! overview ruler, and vim keys with a cursor and visual selection (spec 10.2).
+//! overview ruler, and a cursor and selection that an extension's keys move (vim, spec 10.2, 13.3).
 //! Only visible rows are drawn (virtualized list), so large files scroll smoothly.
 
 use std::collections::HashSet;
@@ -8,17 +8,16 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, ClipboardItem, Context, FocusHandle, HighlightStyle, IntoElement, KeyDownEvent, Keystroke, Render,
+    AnyElement, ClipboardItem, Context, FocusHandle, HighlightStyle, IntoElement, KeyDownEvent, Render,
     Rgba, ScrollStrategy, SharedString, StyledText, UniformListScrollHandle, Window, canvas, div, prelude::*, px,
     relative, uniform_list,
 };
-use scry_core::vim::{Buffer, Command, Cursor, Effect, Key, Vim};
 use scry_core::{DisplayRow, FOLD_CONTEXT, FileDiff, LineSpans, Row, RowKind, Token, fold_unchanged};
 
-use crate::actions::{CloseTab, FocusFileList, FocusOtherPane, NextTab, PreviousTab, ShowInline, ShowSideBySide};
+use crate::actions::{CloseTab, ShowInline, ShowSideBySide};
+use crate::extensions::{Extensions, Position, Selection, SelectionCause, SurfaceKind};
 use crate::icons::{self, icon};
 use crate::project::DiffMode;
-use crate::settings::Settings;
 use crate::settings::Fonts;
 use crate::theme::Theme;
 
@@ -89,7 +88,18 @@ pub struct DiffView {
     expand_all: bool,
     scroll: UniformListScrollHandle,
     focus: FocusHandle,
-    vim: Vim,
+    /// The cursor: a display row and a byte column on the active side.
+    cursor: Position,
+    /// The extension's selection (vim's Visual mode), drawn row by row.
+    selections: Vec<Selection>,
+    /// The extension taking this view's keys (vim, spec 13.3), since it was opened here.
+    ext_owner: Option<usize>,
+    /// This view's surface id for extensions.
+    ext_id: u64,
+    /// The extension's status-bar badge and command line.
+    ext_status: Option<crate::extensions::Status>,
+    /// A key is being handled: a cursor the extension moves scrolls into view.
+    in_key: bool,
     /// The side the cursor is on in side-by-side mode.
     active_side: Side,
     /// Horizontal scroll of the code (both sides together), in pixels.
@@ -105,7 +115,7 @@ pub struct DiffView {
     list_width: f32,
 }
 
-/// The lines the vim cursor moves over: the active side of each display row.
+/// The lines the cursor moves over: the active side of each display row.
 struct ViewBuffer<'a> {
     rows: &'a [DisplayRow],
     data: Option<&'a DiffData>,
@@ -113,11 +123,12 @@ struct ViewBuffer<'a> {
     side: Side,
 }
 
-impl Buffer for ViewBuffer<'_> {
+impl ViewBuffer<'_> {
     fn line_count(&self) -> usize {
-        self.rows.len()
+        if self.data.is_some() { self.rows.len() } else { 0 }
     }
 
+    /// `None` for rows without text on this side (fillers, folds).
     fn line(&self, row: usize) -> Option<&str> {
         let data = self.data?;
         let DisplayRow::Line(row) = self.rows.get(row)? else { return None };
@@ -145,7 +156,12 @@ impl DiffView {
             expand_all: false,
             scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
-            vim: Vim::default(),
+            cursor: Position::default(),
+            selections: Vec::new(),
+            ext_owner: None,
+            ext_id: cx.entity_id().as_u64(),
+            ext_status: None,
+            in_key: false,
             active_side: Side::New,
             h_scroll: 0.0,
             char_width: 7.2,
@@ -173,12 +189,12 @@ impl DiffView {
         self.h_scroll = value.clamp(0.0, self.max_h_scroll());
     }
 
-    /// Scrolls sideways just enough to show the vim cursor.
+    /// Scrolls sideways just enough to show the cursor.
     fn reveal_cursor_column(&mut self) {
         let Some(data) = self.data() else { return };
         let buf = ViewBuffer { rows: &self.rows, data: Some(&data), mode: self.mode, side: self.active_side };
-        let Some(line) = buf.line(self.vim.cursor.row) else { return };
-        let column = display_columns(&line[..self.vim.cursor.col.min(line.len())]);
+        let Some(line) = buf.line(self.cursor.row) else { return };
+        let column = display_columns(&line[..self.cursor.col.min(line.len())]);
         let x = column as f32 * self.char_width;
         let width = self.code_width();
         if x < self.h_scroll {
@@ -215,8 +231,9 @@ impl DiffView {
         }
     }
 
-    fn vim_enabled(&self, cx: &gpui::App) -> bool {
-        cx.global::<Settings>().config.vim_mode
+    /// An extension has this view's keys: its cursor is drawn.
+    fn ext_keys(&self) -> bool {
+        self.ext_owner.is_some()
     }
 
     /// Shows a new file (or state), with the cursor on its first change.
@@ -228,11 +245,10 @@ impl DiffView {
         self.expand_all = false;
         self.rebuild();
         self.current_change = None;
-        // A new file: back to normal mode at the top (the last search is kept, like vim).
-        self.vim.mode = scry_core::vim::Mode::Normal;
-        self.vim.input.clear();
-        self.vim.cursor = Cursor::default();
-        self.vim.anchor = Cursor::default();
+        // A new file: the cursor at the top (or the first change), and the extension starts over
+        // there (vim: Normal mode; the last search is kept, like vim).
+        self.cursor = Position::default();
+        self.selections.clear();
         if let Some(&first) = self.change_starts.first() {
             self.current_change = Some(0);
             self.set_cursor_row(first);
@@ -240,6 +256,8 @@ impl DiffView {
         } else {
             self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         }
+        self.sync_extension(cx);
+        self.with_ext(None, cx, |host, owner, id, surface| host.selection_changed(owner, id, surface, SelectionCause::Reset));
         cx.notify();
     }
 
@@ -262,6 +280,7 @@ impl DiffView {
             self.relocate_cursor(line);
         }
         self.clamp_cursor();
+        self.cursor_moved(cx);
         cx.notify();
     }
 
@@ -275,7 +294,8 @@ impl DiffView {
             if let Some(line) = cursor_line {
                 self.relocate_cursor(line);
             }
-            self.scroll.scroll_to_item(self.vim.cursor.row, ScrollStrategy::Center);
+            self.scroll.scroll_to_item(self.cursor.row, ScrollStrategy::Center);
+            self.cursor_moved(cx);
             cx.notify();
         }
     }
@@ -288,9 +308,9 @@ impl DiffView {
         self.focus.is_focused(window)
     }
 
-    /// The mode badge and `:`/`/` line for the status bar (`None` when vim keys are off).
-    pub fn vim_status(&self, cx: &gpui::App) -> Option<(&'static str, Option<String>)> {
-        self.vim_enabled(cx).then(|| (self.vim.mode_label(), self.vim.command_line()))
+    /// The extension's status-bar badge and command line (vim's mode), while it has the keys.
+    pub fn ext_status(&self) -> Option<&crate::extensions::Status> {
+        self.ext_owner.and(self.ext_status.as_ref())
     }
 
     /// The 1-based new-side line to open in the editor: the cursor's line with vim keys,
@@ -306,7 +326,7 @@ impl DiffView {
     }
 
     fn cursor_new_line(&self) -> Option<usize> {
-        (!self.rows.is_empty()).then(|| self.new_line_near(self.vim.cursor.row.min(self.rows.len() - 1))).flatten()
+        (!self.rows.is_empty()).then(|| self.new_line_near(self.cursor.row.min(self.rows.len() - 1))).flatten()
     }
 
     /// The new-side line at display row `index`; for a deleted line, the next line that exists on
@@ -343,7 +363,7 @@ impl DiffView {
         if self.change_starts.is_empty() {
             return;
         }
-        let row = self.vim.cursor.row;
+        let row = self.cursor.row;
         let mut index = if forward {
             self.change_starts.iter().position(|&s| s > row).unwrap_or(self.change_starts.len() - 1)
         } else {
@@ -356,6 +376,7 @@ impl DiffView {
         let target = self.change_starts[index];
         self.set_cursor_row(target);
         self.scroll.scroll_to_item(target, ScrollStrategy::Center);
+        self.cursor_moved(cx);
         cx.notify();
     }
 
@@ -363,17 +384,20 @@ impl DiffView {
         ViewBuffer { rows: &self.rows, data, mode: self.mode, side: self.active_side }
     }
 
+    /// The cursor to a row's first non-blank character.
     fn set_cursor_row(&mut self, row: usize) {
         let data = self.data();
         let buf = ViewBuffer { rows: &self.rows, data: data.as_deref(), mode: self.mode, side: self.active_side };
         let col = buf.line(row).map_or(0, |l| l.find(|c: char| !c.is_whitespace()).unwrap_or(0));
-        self.vim.set_cursor(Cursor { row, col }, &buf);
+        self.cursor = Position::new(row, col);
+        self.clamp_cursor();
     }
 
+    /// Keeps the cursor on a row, on a character of its line (after the content changed).
     fn clamp_cursor(&mut self) {
         let data = self.data();
         let buf = ViewBuffer { rows: &self.rows, data: data.as_deref(), mode: self.mode, side: self.active_side };
-        self.vim.clamp(&buf);
+        self.cursor = clamp(&buf, self.cursor);
     }
 
     /// Puts the cursor back on new-side line `line` after the rows changed (folds, mode, live update).
@@ -384,17 +408,15 @@ impl DiffView {
             .position(|r| matches!(r, DisplayRow::Line(row) if row.new == Some(line - 1)))
             .or_else(|| self.rows.iter().position(|r| matches!(r, DisplayRow::Line(row) if row.new.is_some_and(|n| n + 1 >= line))));
         if let Some(row) = target {
-            let col = self.vim.cursor.col;
-            let data = self.data();
-            let buf = ViewBuffer { rows: &self.rows, data: data.as_deref(), mode: self.mode, side: self.active_side };
-            self.vim.set_cursor(Cursor { row, col }, &buf);
+            self.cursor.row = row;
+            self.clamp_cursor();
         }
         self.sync_current_change();
     }
 
     /// The breadcrumb's "change n of m" follows the cursor.
     fn sync_current_change(&mut self) {
-        let row = self.vim.cursor.row;
+        let row = self.cursor.row;
         if !self.change_starts.is_empty() {
             self.current_change = Some(self.change_starts.iter().rposition(|&s| s <= row).unwrap_or(0));
         }
@@ -446,6 +468,7 @@ impl DiffView {
         if let Some(line) = cursor_line {
             self.relocate_cursor(line);
         }
+        self.cursor_moved(cx);
         cx.notify();
     }
 
@@ -469,100 +492,150 @@ impl DiffView {
         }
         self.relocate_cursor(line);
         // Like vim's `:N`: first non-blank character of the line.
-        self.set_cursor_row(self.vim.cursor.row);
-        self.scroll.scroll_to_item(self.vim.cursor.row, ScrollStrategy::Center);
+        self.set_cursor_row(self.cursor.row);
+        self.scroll.scroll_to_item(self.cursor.row, ScrollStrategy::Center);
+        self.cursor_moved(cx);
         cx.notify();
     }
 
-    // MARK: Vim keys
+    // MARK: Extensions (spec 13.3)
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.vim_enabled(cx) {
-            return;
-        }
-        let Some(key) = decode(&event.keystroke) else { return };
-        let data = self.data();
-        if data.is_none() && !matches!(key, Key::Tab | Key::Escape) {
-            return;
-        }
-        cx.stop_propagation();
-        // Page size for Ctrl-d/u/f/b from the visible height.
-        let height = f32::from(self.scroll.0.borrow().base_handle.bounds().size.height);
-        self.vim.page_rows = ((height / self.row_height) as usize).max(1);
-
-        let effect = if data.is_none() {
-            match key {
-                Key::Tab => Effect::FocusOtherPane,
-                _ => Effect::FocusFileList,
-            }
-        } else {
-            let buf = ViewBuffer { rows: &self.rows, data: data.as_deref(), mode: self.mode, side: self.active_side };
-            self.vim.handle(key, &buf)
-        };
-        self.apply(effect, window, cx);
+    /// The settings changed: the extension may have been turned on or off.
+    pub fn settings_changed(&mut self, cx: &mut Context<Self>) {
+        self.sync_extension(cx);
+        cx.notify();
     }
 
-    fn apply(&mut self, effect: Effect, window: &mut Window, cx: &mut Context<Self>) {
-        match effect {
-            Effect::None => {}
-            Effect::Moved => {
-                self.scroll.scroll_to_item(self.vim.cursor.row, ScrollStrategy::Top);
-                self.reveal_cursor_column();
-                self.sync_current_change();
+    /// Gives this view's keys to the extension that takes them now, or back to the view.
+    fn sync_extension(&mut self, cx: &mut Context<Self>) {
+        let owner = Extensions::owner(SurfaceKind::DiffView, cx);
+        if owner == self.ext_owner {
+            return;
+        }
+        if let Some(old) = self.ext_owner.take() {
+            Extensions::get(cx).borrow_mut().surface_closed(old, self.ext_id);
+            self.release_extension();
+        }
+        if let Some(owner) = owner {
+            self.ext_owner = Some(owner);
+            self.with_ext(None, cx, |host, owner, id, surface| host.surface_opened(owner, id, surface));
+        }
+        cx.notify();
+    }
+
+    fn release_extension(&mut self) {
+        self.ext_owner = None;
+        self.ext_status = None;
+        self.selections.clear();
+    }
+
+    /// Calls the extension with this view as its surface, then runs the commands it asked for
+    /// (only with a window: the calls made without one, on new content or a moved cursor, ask for
+    /// none). `None` when no extension has the keys, or it stopped.
+    fn with_ext<R>(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+        call: impl FnOnce(&mut crate::extensions::Host, usize, u64, &mut dyn scry_ext::Surface) -> Option<scry_ext::Outcome<R>>,
+    ) -> Option<R> {
+        let owner = self.ext_owner?;
+        let host = Extensions::get(cx);
+        let outcome = {
+            let mut surface = DiffSurface { view: self, cx };
+            let mut host = host.borrow_mut();
+            call(&mut host, owner, surface.view.ext_id, &mut surface)
+        };
+        self.in_key = false;
+        for note in Extensions::take_notes(cx) {
+            cx.emit(DiffViewEvent::Message(note, true));
+        }
+        let Some(outcome) = outcome else {
+            self.release_extension();
+            return None;
+        };
+        if let Some(window) = window {
+            for command in outcome.commands {
+                self.run_command(command, window, cx);
             }
-            Effect::Yank { text, lines } => {
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
-                let what = if lines == 1 { "1 line".to_string() } else { format!("{lines} lines") };
-                cx.emit(DiffViewEvent::Message(format!("Copied {what}"), false));
-            }
-            Effect::Run(command) => self.run(command, window, cx),
-            Effect::NextChange(count) => self.jump_changes(count, true, cx),
-            Effect::PreviousChange(count) => self.jump_changes(count, false, cx),
-            Effect::OpenFold | Effect::ToggleFold => {
-                if let Some(DisplayRow::Fold { start, .. }) = self.rows.get(self.vim.cursor.row).cloned() {
+        }
+        Some(outcome.value)
+    }
+
+    /// The view moved the cursor (next change, a fold, new rows): the extension follows.
+    fn cursor_moved(&mut self, cx: &mut Context<Self>) {
+        self.with_ext(None, cx, |host, owner, id, surface| host.selection_changed(owner, id, surface, SelectionCause::Moved));
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_extension(cx);
+        if !self.ext_keys() {
+            return;
+        }
+        let key = crate::extensions::key_event(&event.keystroke);
+        self.in_key = true;
+        if self.with_ext(Some(window), cx, |host, owner, id, surface| host.key(owner, id, surface, &key)) == Some(true) {
+            cx.stop_propagation();
+        }
+        cx.notify();
+    }
+
+    /// The selected bytes on display row `index`, for drawing.
+    fn selection_on(&self, index: usize, buf: &ViewBuffer) -> Option<Range<usize>> {
+        let len = buf.line(index).map_or(0, str::len);
+        self.selections.iter().find(|s| s.start.row <= index && index <= s.end.row).map(|s| {
+            let from = if index == s.start.row { s.start.col } else { 0 };
+            let to = if index == s.end.row { s.end.col } else { len };
+            from.min(len)..to.min(len)
+        })
+    }
+
+    /// A command an extension asked for (spec 13.5): this view's own, else the app's.
+    fn run_command(&mut self, command: crate::extensions::Command, window: &mut Window, cx: &mut Context<Self>) {
+        match command.id.as_str() {
+            "diff.next-change" => self.jump_changes(command.count(), true, cx),
+            "diff.previous-change" => self.jump_changes(command.count(), false, cx),
+            "diff.open-fold" | "diff.toggle-fold" => {
+                if let Some(DisplayRow::Fold { start, .. }) = self.rows.get(self.cursor.row).cloned() {
                     self.expand(start, cx);
-                } else if effect == Effect::ToggleFold {
-                    self.close_folds();
+                } else if command.id == "diff.toggle-fold" {
+                    self.close_folds(cx);
                 }
             }
-            Effect::CloseFolds => self.close_folds(),
-            Effect::OpenAllFolds => {
+            "diff.close-folds" => self.close_folds(cx),
+            "diff.open-all-folds" => {
                 let cursor_line = self.cursor_new_line();
                 self.expand_all = true;
                 self.rebuild();
                 if let Some(line) = cursor_line {
                     self.relocate_cursor(line);
                 }
+                self.cursor_moved(cx);
             }
-            Effect::OpenFile => {
+            "diff.open-at-cursor" => {
                 if let Some(line) = self.cursor_new_line() {
                     cx.emit(DiffViewEvent::OpenAt(line));
                 }
             }
-            Effect::SwitchSide => {
+            "diff.switch-side" => {
                 if self.mode == DiffMode::SideBySide {
                     self.active_side = if self.active_side == Side::New { Side::Old } else { Side::New };
                     self.clamp_cursor();
+                    self.cursor_moved(cx);
                 }
             }
-            Effect::FocusOtherPane => window.dispatch_action(Box::new(FocusOtherPane), cx),
-            Effect::FocusFileList => window.dispatch_action(Box::new(FocusFileList), cx),
-            Effect::Message(text) => cx.emit(DiffViewEvent::Message(text, true)),
-            // Editing effects only come from editable engines (file tabs).
-            Effect::Edit { .. }
-            | Effect::Insert { .. }
-            | Effect::Undo(_)
-            | Effect::Redo(_)
-            | Effect::PasteClipboard { .. }
-            | Effect::GoToDefinition
-            | Effect::Hover
-            | Effect::Rename
-            | Effect::CodeActions => {}
+            "diff.inline" => window.dispatch_action(Box::new(ShowInline), cx),
+            "diff.side-by-side" => window.dispatch_action(Box::new(ShowSideBySide), cx),
+            "surface.close" => window.dispatch_action(Box::new(CloseTab), cx),
+            "surface.go-to-line" => self.go_to_line(command.count(), cx),
+            _ => match crate::extensions::global_action(&command) {
+                Some(action) => window.dispatch_action(action, cx),
+                None => cx.emit(DiffViewEvent::Message(format!("Not a command: {}", command.id), true)),
+            },
         }
         cx.notify();
     }
 
-    fn close_folds(&mut self) {
+    fn close_folds(&mut self, cx: &mut Context<Self>) {
         let cursor_line = self.cursor_new_line();
         self.expanded.clear();
         self.expand_all = false;
@@ -570,88 +643,119 @@ impl DiffView {
         if let Some(line) = cursor_line {
             self.relocate_cursor(line);
         }
-        self.scroll.scroll_to_item(self.vim.cursor.row, ScrollStrategy::Center);
-    }
-
-    fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
-        match command {
-            Command::Inline => window.dispatch_action(Box::new(ShowInline), cx),
-            Command::SideBySide => window.dispatch_action(Box::new(ShowSideBySide), cx),
-            Command::Quit => window.dispatch_action(Box::new(CloseTab), cx),
-            // Editor tabs, like ⌃Tab (and like these commands in file tabs).
-            Command::NextTab => window.dispatch_action(Box::new(NextTab), cx),
-            Command::PreviousTab => window.dispatch_action(Box::new(PreviousTab), cx),
-            Command::GoToLine(line) => self.go_to_line(line, cx),
-            Command::Edit => {
-                if let Some(line) = self.cursor_new_line() {
-                    cx.emit(DiffViewEvent::OpenAt(line));
-                }
-            }
-            Command::Write | Command::WriteQuit | Command::Substitute { .. } => {
-                cx.emit(DiffViewEvent::Message("Diffs are read-only: open the file to edit it".into(), true))
-            }
-            Command::EditFile(_) | Command::Rename(_) => {
-                cx.emit(DiffViewEvent::Message("That works in file tabs: open the file to use it".into(), true))
-            }
-            Command::Unknown(name) if name.is_empty() => {}
-            Command::Unknown(name) => cx.emit(DiffViewEvent::Message(format!("Not a command: {name}"), true)),
-        }
+        self.scroll.scroll_to_item(self.cursor.row, ScrollStrategy::Center);
+        self.cursor_moved(cx);
     }
 }
 
-/// GPUI keystroke → vim key. Vim has no ⌘, ⌃⇧ or ⌃⌥ keys: those are left to the app (⌃⇧G
-/// shows Source Control from an editor or a diff, spec 5.3).
-pub(crate) fn decode(keystroke: &Keystroke) -> Option<Key> {
-    let modifiers = &keystroke.modifiers;
-    if modifiers.platform || (modifiers.control && (modifiers.shift || modifiers.alt)) {
-        return None;
+/// A position kept on a row, on a character of its line (or the line's end when it's empty).
+fn clamp(buf: &ViewBuffer, p: Position) -> Position {
+    let row = p.row.min(buf.line_count().saturating_sub(1));
+    let line = buf.line(row).unwrap_or("");
+    let mut col = p.col.min(line.len());
+    // On a character: not past the last one, and on its first byte.
+    if col >= line.len() {
+        col = line.char_indices().next_back().map_or(0, |(i, _)| i);
     }
-    if modifiers.control {
-        let mut chars = keystroke.key.chars();
-        let c = chars.next()?;
-        return chars.next().is_none().then(|| Key::Ctrl(c.to_ascii_lowercase()));
+    while !line.is_char_boundary(col) {
+        col -= 1;
     }
-    Some(match keystroke.key.as_str() {
-        "escape" => Key::Escape,
-        "enter" => Key::Enter,
-        "backspace" => Key::Backspace,
-        "tab" if !modifiers.shift => Key::Tab,
-        "up" => Key::Up,
-        "down" => Key::Down,
-        "left" => Key::Left,
-        "right" => Key::Right,
-        "pageup" => Key::PageUp,
-        "pagedown" => Key::PageDown,
-        "home" => Key::Home,
-        "end" => Key::End,
-        "space" => Key::Char(' '),
-        _ => {
-            // Real key events carry the typed character; synthesized ones may only name the key.
-            let fallback;
-            let text = match keystroke.key_char.as_deref() {
-                Some(text) => text,
-                None => {
-                    fallback = if modifiers.shift { keystroke.key.to_uppercase() } else { keystroke.key.clone() };
-                    &fallback
-                }
-            };
-            let mut chars = text.chars();
-            let c = chars.next()?;
-            if chars.next().is_some() || c.is_control() {
-                return None;
-            }
-            Key::Char(c)
+    Position::new(row, col)
+}
+
+/// A diff view as an extension sees it (spec 13.3): read-only text, a cursor and selections.
+struct DiffSurface<'a, 'b> {
+    view: &'a mut DiffView,
+    cx: &'a mut Context<'b, DiffView>,
+}
+
+impl DiffSurface<'_, '_> {
+    fn with_buffer<R>(&self, f: impl FnOnce(&ViewBuffer) -> R) -> R {
+        let data = self.view.data();
+        f(&self.view.buffer(data.as_deref()))
+    }
+}
+
+impl scry_ext::Surface for DiffSurface<'_, '_> {
+    fn kind(&self) -> SurfaceKind {
+        SurfaceKind::DiffView
+    }
+
+    fn line_count(&mut self) -> usize {
+        self.with_buffer(|buf| buf.line_count())
+    }
+
+    fn line(&mut self, row: usize) -> Option<String> {
+        self.with_buffer(|buf| buf.line(row).map(str::to_string))
+    }
+
+    fn text(&mut self) -> String {
+        self.with_buffer(|buf| (0..buf.line_count()).map(|row| buf.line(row).unwrap_or("")).collect::<Vec<_>>().join("\n"))
+    }
+
+    fn page_rows(&mut self) -> usize {
+        let height = f32::from(self.view.scroll.0.borrow().base_handle.bounds().size.height);
+        ((height / self.view.row_height) as usize).max(1)
+    }
+
+    fn selections(&mut self) -> Vec<Selection> {
+        self.view.selections.clone()
+    }
+
+    fn caret(&mut self) -> Position {
+        self.view.cursor
+    }
+
+    fn set_selections(&mut self, selections: Vec<Selection>, caret: Position, _style: crate::extensions::CursorStyle) {
+        let view = &mut *self.view;
+        view.selections = selections;
+        view.cursor = caret;
+        view.clamp_cursor();
+        // Moved by a key: keep it in view, and the breadcrumb's change with it.
+        if view.in_key {
+            view.scroll.scroll_to_item(view.cursor.row, ScrollStrategy::Top);
+            view.reveal_cursor_column();
+            view.sync_current_change();
         }
-    })
+        self.cx.notify();
+    }
+
+    /// Diffs are read-only.
+    fn edit(&mut self, _start: Position, _end: Position, _text: String) {}
+
+    fn set_typing(&mut self, _on: bool) {}
+
+    fn typing(&mut self) -> bool {
+        false
+    }
+
+    fn clipboard_read(&mut self) -> Option<String> {
+        self.cx.read_from_clipboard().and_then(|item| item.text())
+    }
+
+    fn clipboard_write(&mut self, text: String) {
+        self.cx.write_to_clipboard(ClipboardItem::new_string(text));
+    }
+
+    fn set_status(&mut self, status: crate::extensions::Status) {
+        self.view.ext_status = Some(status);
+        self.cx.notify();
+    }
+
+    fn message(&mut self, text: String, error: bool) {
+        self.cx.emit(DiffViewEvent::Message(text, error));
+    }
 }
 
 impl Render for DiffView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::frame_counter::rendered("DiffView");
         let theme = Theme::get(cx).clone();
-        let vim_on = self.vim_enabled(cx);
+        let vim_on = self.ext_keys();
         let root = div()
             .id("diff-view")
-            .key_context(if vim_on { "DiffView vim" } else { "DiffView" })
+            // `ext_keys`: an extension has the keys, so the view's own plain-key bindings are off.
+            .key_context(if vim_on { "DiffView ext_keys" } else { "DiffView" })
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_scroll(cx.listener(Self::on_scroll_wheel))
@@ -748,12 +852,12 @@ impl DiffView {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let on_cursor_row = vim_on && self.vim.cursor.row == index;
+        let on_cursor_row = vim_on && self.cursor.row == index;
         let decor = if vim_on {
             let buf = self.buffer(Some(diff));
             Decor {
-                cursor: on_cursor_row.then_some(self.vim.cursor.col),
-                selection: self.vim.selection_on(index, &buf),
+                cursor: on_cursor_row.then_some(self.cursor.col),
+                selection: self.selection_on(index, &buf),
                 cursor_line: on_cursor_row,
                 focused,
                 scroll_x,
@@ -1107,6 +1211,7 @@ fn message(theme: &Theme, title: &str, detail: Option<&str>) -> impl IntoElement
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::Settings;
     use gpui::{TestAppContext, VisualTestContext};
 
     /// A diff view in a test window, focused, showing `old` → `new`.
@@ -1115,6 +1220,7 @@ mod tests {
             cx.set_global(Theme::dark_2026());
             cx.set_global(Settings::defaults());
             crate::actions::bind_keys(cx);
+            crate::extensions::init(cx);
         });
         let window = cx.add_window(|_, cx| DiffView::new(cx));
         let view = window.root(cx).unwrap();
@@ -1129,7 +1235,7 @@ mod tests {
     }
 
     fn cursor(view: &gpui::Entity<DiffView>, cx: &mut VisualTestContext) -> (usize, usize) {
-        view.read_with(cx, |v, _| (v.vim.cursor.row, v.vim.cursor.col))
+        view.read_with(cx, |v, _| (v.cursor.row, v.cursor.col))
     }
 
     const OLD: &str = "fn main() {\n    let a = 1;\n    let b = 2;\n}\n";
@@ -1175,11 +1281,11 @@ mod tests {
     fn command_line_shows_in_the_status_and_runs(cx: &mut TestAppContext) {
         let (view, mut cx) = diff_window(cx, OLD, NEW);
         cx.simulate_keystrokes("shift-;->: 1");
-        let status = view.read_with(&cx, |v, cx| v.vim_status(cx));
-        assert_eq!(status, Some(("COMMAND", Some(":1".to_string()))));
+        let status = view.read_with(&cx, |v, _| v.ext_status().map(|s| (s.label.clone(), s.line.clone())));
+        assert_eq!(status, Some(("COMMAND".to_string(), Some(":1".to_string()))));
         cx.simulate_keystrokes("enter");
         assert_eq!(cursor(&view, &mut cx), (0, 0), ":1 goes to line 1");
-        assert_eq!(view.read_with(&cx, |v, cx| v.vim_status(cx)), Some(("NORMAL", None)));
+        assert_eq!(view.read_with(&cx, |v, _| v.ext_status().map(|s| (s.label.clone(), s.line.clone()))), Some(("NORMAL".to_string(), None)));
     }
 
     #[gpui::test]

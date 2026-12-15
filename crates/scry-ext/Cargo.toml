@@ -1,0 +1,13 @@
+[package]
+name = "scry-ext"
+description = "Scry's extension host (spec Article 13): WebAssembly components on wasmtime."
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+toml = "1.2.3"
+# Only what running components needs: no WAT parsing, GC, async, debugging or profiling.
+wasmtime = { version = "51.0.1", default-features = false, features = ["std", "runtime", "cranelift", "component-model", "parallel-compilation", "anyhow"] }
+wasmtime-wasi = { version = "51.0.1", default-features = false, features = ["p2"] }

@@ -15,6 +15,29 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp target/release/scry "$APP/Contents/MacOS/scry"
 
+# The local daemon (`scry --server-daemon`) runs from a copy in a helper bundle with its own ID
+# (client-server.md 5.1): its menu bar item makes it an AppKit app, and run from Scry.app macOS
+# would take it for Scry, so opening Scry would only activate it. Signing needs a real file here.
+HELPER="$APP/Contents/Helpers/Scry Server.app"
+mkdir -p "$HELPER/Contents/MacOS"
+cp target/release/scry "$HELPER/Contents/MacOS/scry"
+cat > "$HELPER/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key>               <string>Scry Server</string>
+    <key>CFBundleIdentifier</key>         <string>dev.scry.Scry.server</string>
+    <key>CFBundleExecutable</key>         <string>scry</string>
+    <key>CFBundlePackageType</key>        <string>APPL</string>
+    <key>CFBundleShortVersionString</key> <string>$VERSION</string>
+    <key>CFBundleVersion</key>            <string>$VERSION</string>
+    <key>LSMinimumSystemVersion</key>     <string>13.0</string>
+    <key>LSUIElement</key>                <true/>
+</dict>
+</plist>
+PLIST
+
 # The server for remote hosts (client-server.md 6.5), uploaded over SSH on first connect. A target
 # whose toolchain is missing is skipped with a warning; remote hosts of that kind then can't be
 # opened from this build. Linux needs Zig (libghostty-vt has no prebuilt Linux library):
@@ -80,6 +103,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
+# Inside out: the helper is sealed into the app's signature.
+codesign --force --sign - "$HELPER" >/dev/null 2>&1
 codesign --force --sign - "$APP" >/dev/null 2>&1
 echo "Built $APP ($(du -sh "$APP" | cut -f1))"
 

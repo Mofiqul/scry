@@ -9,11 +9,7 @@ use gpui::{
 
 use crate::card_tabs::{POPOVER_RADIUS, ROW_RADIUS};
 use crate::actions::{ConfirmResult, DismissQuickOpen, SelectNextResult, SelectPreviousResult};
-use std::path::PathBuf;
-
-use scry_core::servers::Servers;
-
-use crate::hosts::{Hosts, Location};
+use crate::hosts::Hosts;
 use crate::icons::{self, icon};
 use crate::server_picker::{Status, status};
 use crate::tab_strip::repo_icon;
@@ -22,8 +18,6 @@ use crate::workspace::Workspace;
 
 const ROW_HEIGHT: f32 = 28.0;
 const WIDTH: f32 = 420.0;
-/// Recent folders shown per server.
-const MAX_RECENT: usize = 5;
 
 /// What one project's row shows.
 #[derive(Clone)]
@@ -32,60 +26,31 @@ pub struct ProjectInfo {
     pub name: String,
     /// The SSH host it's on (client-server.md 6.1); `None` for this machine.
     pub host: Option<String>,
-    /// The folder, on its host.
-    pub path: String,
     pub branch: String,
     pub changes: usize,
     /// Its repository changed while it was in the background.
     pub activity: bool,
 }
 
-/// One server's part of the list: its host (`None`: this machine), its open projects (by their
-/// index in the workspace), and its recent folders that aren't open.
+/// One server's part of the list: its host (`None`: this machine) and its open projects (by their
+/// index in the workspace).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ServerGroup {
     pub host: Option<String>,
     pub projects: Vec<usize>,
-    pub recent: Vec<String>,
 }
 
 /// The list's servers (spec 4.5): this machine first, then the hosts in the order their first
-/// project was opened, then saved servers with recent folders and nothing open.
-pub fn by_server(projects: &[ProjectInfo], servers: &Servers) -> Vec<ServerGroup> {
+/// project was opened. Only open projects are listed, so a server with none has no group.
+pub fn by_server(projects: &[ProjectInfo]) -> Vec<ServerGroup> {
     let mut groups: Vec<ServerGroup> = Vec::new();
-    let mut group = |host: &Option<String>| -> usize {
-        match groups.iter().position(|g| g.host == *host) {
-            Some(index) => index,
-            None => {
-                groups.push(ServerGroup { host: host.clone(), projects: Vec::new(), recent: Vec::new() });
-                groups.len() - 1
-            }
-        }
-    };
-    let mut places = Vec::new();
     for (index, project) in projects.iter().enumerate() {
-        places.push((group(&project.host), index));
+        match groups.iter_mut().find(|g| g.host == project.host) {
+            Some(group) => group.projects.push(index),
+            None => groups.push(ServerGroup { host: project.host.clone(), projects: vec![index] }),
+        }
     }
-    group(&None);
-    for server in &servers.servers {
-        group(&Some(server.address.clone()));
-    }
-    for (place, index) in places {
-        groups[place].projects.push(index);
-    }
-    for group in &mut groups {
-        let saved = match &group.host {
-            None => &servers.local,
-            Some(host) => match servers.get(host) {
-                Some(server) => &server.recent,
-                None => continue,
-            },
-        };
-        let open = |folder: &String| projects.iter().any(|p| p.host == group.host && p.path == *folder);
-        group.recent = saved.iter().filter(|f| !open(f)).take(MAX_RECENT).cloned().collect();
-    }
-    groups.retain(|g| !g.projects.is_empty() || !g.recent.is_empty());
-    // This machine first; the rest keep their order (open projects' hosts before saved ones).
+    // This machine first; the rest keep their order.
     groups.sort_by_key(|g| g.host.is_some());
     groups
 }
@@ -95,7 +60,6 @@ pub fn by_server(projects: &[ProjectInfo], servers: &Servers) -> Vec<ServerGroup
 enum Entry {
     Header(Option<String>),
     Project(usize),
-    Recent(Location),
     OpenFolder,
     OpenRemote,
 }
@@ -111,7 +75,6 @@ fn entries(groups: &[ServerGroup]) -> Vec<Entry> {
     for group in groups {
         rows.push(Entry::Header(group.host.clone()));
         rows.extend(group.projects.iter().map(|&i| Entry::Project(i)));
-        rows.extend(group.recent.iter().map(|path| Entry::Recent(Location { host: group.host.clone(), path: PathBuf::from(path) })));
     }
     rows.push(Entry::OpenFolder);
     rows.push(Entry::OpenRemote);
@@ -123,8 +86,6 @@ pub enum ProjectSwitcherEvent {
     Dismiss,
     Activate(usize),
     Close(usize),
-    /// A recent folder: open it as a project.
-    Open(Location),
     OpenFolder,
     OpenRemote,
 }
@@ -132,8 +93,6 @@ pub enum ProjectSwitcherEvent {
 pub struct ProjectSwitcher {
     workspace: WeakEntity<Workspace>,
     focus_handle: FocusHandle,
-    /// The saved servers and recent folders, as when the list opened.
-    servers: Servers,
     /// The highlighted row (never a header).
     selected: usize,
 }
@@ -150,10 +109,9 @@ impl ProjectSwitcher {
     /// Opens with the active project highlighted. The workspace passes its projects (it's being
     /// updated, so it can't be read from here).
     pub fn new(workspace: WeakEntity<Workspace>, projects: &[ProjectInfo], active: usize, cx: &mut Context<Self>) -> Self {
-        let servers = Servers::load();
-        let rows = entries(&by_server(projects, &servers));
+        let rows = entries(&by_server(projects));
         let selected = rows.iter().position(|e| *e == Entry::Project(active)).or_else(|| rows.iter().position(Entry::pickable)).unwrap_or(0);
-        Self { workspace, focus_handle: cx.focus_handle(), servers, selected }
+        Self { workspace, focus_handle: cx.focus_handle(), selected }
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut gpui::App) {
@@ -165,14 +123,13 @@ impl ProjectSwitcher {
     }
 
     fn rows(&self, cx: &gpui::App) -> Vec<Entry> {
-        entries(&by_server(&self.projects(cx).0, &self.servers))
+        entries(&by_server(&self.projects(cx).0))
     }
 
     /// Confirms row `row` of the list.
     fn confirm(&mut self, row: usize, cx: &mut Context<Self>) {
         let event = match self.rows(cx).get(row) {
             Some(Entry::Project(index)) => ProjectSwitcherEvent::Activate(*index),
-            Some(Entry::Recent(location)) => ProjectSwitcherEvent::Open(location.clone()),
             Some(Entry::OpenFolder) => ProjectSwitcherEvent::OpenFolder,
             Some(Entry::OpenRemote) => ProjectSwitcherEvent::OpenRemote,
             Some(Entry::Header(_)) | None => return,
@@ -216,34 +173,21 @@ impl Render for ProjectSwitcher {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx).clone();
         let (projects, active) = self.projects(cx);
-        let rows = entries(&by_server(&projects, &self.servers));
+        let rows = entries(&by_server(&projects));
         self.selected = self.selected.min(rows.len() - 1);
-        let dim: Hsla = theme.description.into();
 
-        // Server by server: a header, its projects, its recent folders (spec 4.5); then the
-        // open actions after a line.
+        // Server by server: a header and its open projects (spec 4.5); then the open actions
+        // after a line.
         let mut list = div().flex().flex_col();
         for (row, entry) in rows.into_iter().enumerate() {
             let element = match entry {
                 Entry::Header(host) => render_header(host.as_deref(), &theme, cx).into_any_element(),
                 Entry::Project(index) => self.render_project(row, index, projects[index].clone(), index == active, &theme, cx).into_any_element(),
-                Entry::Recent(location) => {
-                    let path = location.path.to_string_lossy().into_owned();
-                    let name = path.rsplit('/').find(|s| !s.is_empty()).unwrap_or(&path).to_string();
-                    let shown = if location.host.is_none() { tilde(&path) } else { path };
-                    self.row(row, &theme, cx)
-                        .pl(px(20.))
-                        .text_color(dim)
-                        .child(icon(icons::for_folder(false), 16.).text_color(dim))
-                        .child(div().flex_none().child(name))
-                        .child(div().truncate().text_size(px(11.)).child(shown))
-                        .into_any_element()
-                }
                 Entry::OpenFolder => {
-                    let action = self.render_action(row, icons::FILES, "Open Folder…", "⌘O", &theme, cx);
+                    let action = self.render_action(row, icons::ADD, "New Session", "⌘O", &theme, cx);
                     div().flex().flex_col().gap(px(4.)).child(div().h(px(1.)).mx_1().my_1().bg(theme.card_border)).child(action).into_any_element()
                 }
-                Entry::OpenRemote => self.render_action(row, icons::CLOUD, "Open Remote…", "⇧⌘O", &theme, cx).into_any_element(),
+                Entry::OpenRemote => self.render_action(row, icons::SERVER, "Add Remote Host", "⇧⌘O", &theme, cx).into_any_element(),
             };
             list = list.child(element);
         }
@@ -359,15 +303,6 @@ impl ProjectSwitcher {
     }
 }
 
-/// A local path with the home folder as `~`.
-fn tilde(path: &str) -> String {
-    match std::env::var("HOME") {
-        Ok(home) if path == home => "~".into(),
-        Ok(home) if path.starts_with(&format!("{home}/")) => format!("~{}", &path[home.len()..]),
-        _ => path.to_string(),
-    }
-}
-
 /// A server's header: its icon, name and connection dot (as in the server picker).
 fn render_header(host: Option<&str>, theme: &Theme, cx: &gpui::App) -> impl IntoElement {
     let dim: Hsla = theme.description.into();
@@ -397,34 +332,34 @@ fn render_header(host: Option<&str>, theme: &Theme, cx: &gpui::App) -> impl Into
 #[cfg(test)]
 mod tests {
     use super::*;
-    use scry_core::servers::SavedServer;
 
     fn project(name: &str, host: Option<&str>) -> ProjectInfo {
-        ProjectInfo { name: name.into(), host: host.map(Into::into), path: format!("/code/{name}"), branch: String::new(), changes: 0, activity: false }
+        ProjectInfo { name: name.into(), host: host.map(Into::into), branch: String::new(), changes: 0, activity: false }
     }
 
     #[test]
-    fn projects_and_recent_folders_are_grouped_by_server() {
+    fn open_projects_are_grouped_by_server() {
         let projects = [project("api", Some("box")), project("scry", None), project("cli", Some("box"))];
-        let servers = Servers {
-            local: vec!["/code/scry".into(), "/code/notes".into()],
-            servers: vec![
-                SavedServer { address: "pi".into(), name: None, recent: vec!["/srv/web".into()] },
-                SavedServer { address: "box".into(), name: None, recent: vec!["/code/api".into(), "/srv/db".into()] },
-                SavedServer { address: "old".into(), name: None, recent: vec![] },
-            ],
-        };
-        let groups = by_server(&projects, &servers);
+        let groups = by_server(&projects);
         let hosts: Vec<Option<&str>> = groups.iter().map(|g| g.host.as_deref()).collect();
-        assert_eq!(hosts, [None, Some("box"), Some("pi")], "this Mac first, open hosts, then saved ones; none empty");
-        assert_eq!((groups[0].projects.clone(), groups[0].recent.clone()), (vec![1], vec!["/code/notes".to_string()]), "open folders aren't recent rows");
-        assert_eq!((groups[1].projects.clone(), groups[1].recent.clone()), (vec![0, 2], vec!["/srv/db".to_string()]));
-        assert_eq!(groups[2].recent, ["/srv/web"]);
+        assert_eq!(hosts, [None, Some("box")], "this Mac first, then hosts in the order they were opened");
+        assert_eq!(groups[0].projects, [1]);
+        assert_eq!(groups[1].projects, [0, 2]);
 
         let rows = entries(&groups);
-        assert_eq!(rows[0], Entry::Header(None));
-        assert_eq!(rows[1], Entry::Project(1));
-        assert_eq!(rows[2], Entry::Recent(Location { host: None, path: "/code/notes".into() }));
-        assert_eq!(rows.last(), Some(&Entry::OpenRemote));
+        assert_eq!(rows, [
+            Entry::Header(None),
+            Entry::Project(1),
+            Entry::Header(Some("box".into())),
+            Entry::Project(0),
+            Entry::Project(2),
+            Entry::OpenFolder,
+            Entry::OpenRemote,
+        ], "only open projects: no rows for closed ones");
+    }
+
+    #[test]
+    fn a_server_with_no_open_project_has_no_header() {
+        assert_eq!(entries(&by_server(&[])), [Entry::OpenFolder, Entry::OpenRemote]);
     }
 }

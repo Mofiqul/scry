@@ -1,10 +1,12 @@
 [package]
 name = "scry-core"
-description = "Scry's UI-free core: git, status, diff, watching, config, vim engine."
+description = "Scry's UI-free core: git, status, diff, watching, config."
 version.workspace = true
 edition.workspace = true
 
 [dependencies]
+# The transcript of an agent thread (spec 14.2) is built from ACP's session updates.
+agent-client-protocol = "5.9"
 futures = "0.3"
 imara-diff = "0.2.0"
 # Same version as GPUI Kit's editor, so its LSP types can be passed straight through.
@@ -18,6 +20,8 @@ serde_json = "1"
 shlex = "2.0.1"
 similar = "3.2.1"
 toml = "1.2.3"
+# Writing the picked theme into config.toml keeps the user's comments and layout.
+toml_edit = "0.25"
 # Discarded untracked files and Explorer deletes go to the Trash, not straight to deletion.
 trash = "5"
 # 0.26 to match GPUI Kit: tree-sitter links a native library, so only one version can be in the app.

@@ -178,30 +178,10 @@ fn inline(text: &str) -> Vec<Inline> {
     out
 }
 
-/// A file name the highlighter recognizes for a code block's language.
-fn path_for(language: &str) -> &'static str {
-    match language {
-        "rust" | "rs" => "x.rs",
-        "go" => "x.go",
-        "typescript" | "ts" => "x.ts",
-        "tsx" | "typescriptreact" => "x.tsx",
-        "javascript" | "js" | "jsx" | "javascriptreact" => "x.js",
-        "python" | "py" => "x.py",
-        "c" | "cpp" | "c++" | "objc" => "x.c",
-        "json" => "x.json",
-        "toml" => "x.toml",
-        "yaml" | "yml" => "x.yaml",
-        "bash" | "sh" | "shell" | "zsh" => "x.sh",
-        "css" => "x.css",
-        "html" => "x.html",
-        _ => "x.txt",
-    }
-}
-
 /// Inline runs as one styled text: code tinted, links in the link color, bold, italic. Returns
 /// the text, its highlights and the links' ranges and URLs.
 fn styled(inlines: &[Inline], theme: &Theme) -> (String, Vec<(Range<usize>, HighlightStyle)>, Vec<(Range<usize>, String)>) {
-    let link: Hsla = if theme.is_dark { gpui::rgb(0x3794ff).into() } else { gpui::rgb(0x006ab1).into() };
+    let link: Hsla = theme.link.into();
     let mut text = String::new();
     let mut highlights = Vec::new();
     let mut links = Vec::new();
@@ -262,7 +242,7 @@ pub fn render(blocks: &[Block], theme: &Theme, cx: &App, on_action: impl Fn(usiz
     for (index, block) in blocks.iter().enumerate() {
         let element: AnyElement = match block {
             Block::Code { language, text } => {
-                let lines = scry_core::highlight::highlight(path_for(language), text);
+                let lines = scry_core::highlight::highlight(&crate::code_highlight::path_for(language), text);
                 let mut code = div().flex().flex_col().px_2().py_1().font(fonts.code_font()).text_size(px(fonts.code_size)).text_color(theme.code_fg);
                 for (row, line) in text.split('\n').enumerate() {
                     let highlights: Vec<(Range<usize>, HighlightStyle)> = lines
@@ -282,7 +262,7 @@ pub fn render(blocks: &[Block], theme: &Theme, cx: &App, on_action: impl Fn(usiz
             }
             Block::Rule => div().h(px(1.)).mx_1().bg(theme.border).into_any_element(),
             Block::Actions(titles) => {
-                let link: Hsla = if theme.is_dark { gpui::rgb(0x3794ff).into() } else { gpui::rgb(0x006ab1).into() };
+                let link: Hsla = theme.link.into();
                 let mut text = String::from("Go to ");
                 let mut highlights = Vec::new();
                 let mut ranges = Vec::new();

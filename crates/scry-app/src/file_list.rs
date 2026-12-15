@@ -834,6 +834,7 @@ impl FileList {
 
 impl Render for FileList {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::frame_counter::rendered("FileList");
         let theme = Theme::get(cx).clone();
         let list_focused = self.list_focus.is_focused(window);
         let filter_focused = self.filter_input.read(cx).is_focused(window);
@@ -871,7 +872,7 @@ impl Render for FileList {
             .child(
                 div()
                     .id("file-list")
-                    .key_context(if cx.global::<crate::settings::Settings>().config.vim_mode { "FileList vim" } else { "FileList" })
+                    .key_context("FileList")
                     .track_focus(&self.list_focus)
                     .on_action(cx.listener(Self::select_next))
                     .on_action(cx.listener(Self::select_previous))

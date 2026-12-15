@@ -1265,9 +1265,9 @@ impl Explorer {
 
 impl Render for Explorer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::frame_counter::rendered("Explorer");
         let theme = Theme::get(cx).clone();
         let focused = self.focus.is_focused(window);
-        let vim = cx.global::<crate::settings::Settings>().config.vim_mode;
         let body: AnyElement = match &self.error {
             Some(error) => div().p_4().text_color(theme.description).child(error.clone()).into_any_element(),
             None => uniform_list(
@@ -1292,11 +1292,7 @@ impl Render for Explorer {
         });
         div()
             .id("explorer")
-            .key_context(match (self.input.is_some(), vim) {
-                (true, _) => "ExplorerEditing",
-                (false, true) => "Explorer vim",
-                (false, false) => "Explorer",
-            })
+            .key_context(if self.input.is_some() { "ExplorerEditing" } else { "Explorer" })
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::select_next))
             .on_action(cx.listener(Self::select_previous))

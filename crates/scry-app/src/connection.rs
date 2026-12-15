@@ -1,6 +1,6 @@
 //! The client's side of a connection to a Scry server (client-server.md 4, 5.1): sends requests
 //! and matches their responses, and routes the server's pushes (watch events, terminal output,
-//! language-server bytes) to whoever asked for them. A reader thread does the routing, so
+//! language-server bytes, agent threads' changes) to whoever asked for them. A reader thread does the routing, so
 //! everything here is usable from any thread.
 
 use std::collections::HashMap;
@@ -14,6 +14,7 @@ use std::time::Instant;
 
 use futures::channel::{mpsc as async_mpsc, oneshot};
 use scry_core::WatchEvent;
+use scry_core::transcript::{Change, ThreadStatus};
 use scry_proto::{ClientMessage, Event, Frame, PROTOCOL_VERSION, Request, ServerMessage, VERSION, Welcome};
 use serde_json::Value;
 
@@ -27,14 +28,30 @@ pub enum TerminalUpdate {
     Exited,
 }
 
+/// What an attached agent thread's subscriber receives (client-server.md 4.9).
+pub enum ThreadUpdate {
+    Changed(Box<Change>),
+    /// Its status, and whether its agent can load its session.
+    Status(ThreadStatus, bool),
+}
+
+/// What the server tells every client about agent threads (4.9).
+#[derive(Debug, Clone)]
+pub enum ThreadNotice {
+    Opened(scry_proto::ThreadInfo),
+    Closed(u64),
+    /// An agent wrote a file; its unsaved text is gone.
+    FileWritten(std::path::PathBuf),
+}
+
 #[derive(Default)]
 struct Routes {
     pending: HashMap<u64, Reply>,
     watches: HashMap<u64, async_mpsc::UnboundedSender<WatchEvent>>,
     terminals: HashMap<u64, async_mpsc::UnboundedSender<TerminalUpdate>>,
     lsp: HashMap<u64, mpsc::Sender<Vec<u8>>>,
-    /// Agents that ended: the last lines they wrote to stderr (client-server.md 4.9).
-    agent_stderr: HashMap<u64, String>,
+    threads: HashMap<u64, async_mpsc::UnboundedSender<ThreadUpdate>>,
+    notices: Vec<async_mpsc::UnboundedSender<ThreadNotice>>,
     /// Set once the connection has dropped: new requests fail at once.
     closed: bool,
 }
@@ -62,10 +79,19 @@ impl Connection {
     /// answers (5.1).
     pub fn connect_or_start(socket: &Path) -> Result<Arc<Connection>, String> {
         let stream = scry_server::connect_or_start(socket, || {
-            let exe = std::env::current_exe()?;
+            let exe = scry_server::daemon_executable()?;
             scry_server::start_detached(&exe, &["--server-daemon".as_ref(), socket.as_os_str()])
         })?;
         Self::handshake(stream)
+    }
+
+    /// Connects to a server running inside this process, over a socket pair.
+    pub fn in_process(server: &scry_server::Server) -> Result<Arc<Connection>, String> {
+        let (ours, theirs) = UnixStream::pair().map_err(|e| e.to_string())?;
+        let reader = theirs.try_clone().map_err(|e| e.to_string())?;
+        let server = server.clone();
+        std::thread::Builder::new().name("scry-in-process-server".into()).spawn(move || server.serve(reader, theirs)).map_err(|e| e.to_string())?;
+        Self::handshake(ours)
     }
 
     /// Connects to a daemon that's already running; `None` if none answers.
@@ -159,10 +185,22 @@ impl Connection {
                         Event::LspExited { id } => {
                             routes.lsp.remove(&id);
                         }
-                        Event::AgentExited { id, stderr } => {
-                            routes.lsp.remove(&id);
-                            routes.agent_stderr.insert(id, stderr);
+                        Event::ThreadChanged { id, change } => {
+                            if let Some(tx) = routes.threads.get(&id) {
+                                let _ = tx.unbounded_send(ThreadUpdate::Changed(change));
+                            }
                         }
+                        Event::ThreadStatus { id, status, load_session } => {
+                            if let Some(tx) = routes.threads.get(&id) {
+                                let _ = tx.unbounded_send(ThreadUpdate::Status(status, load_session));
+                            }
+                        }
+                        Event::ThreadOpened { thread } => routes.notices.retain(|tx| tx.unbounded_send(ThreadNotice::Opened(thread.clone())).is_ok()),
+                        Event::ThreadClosed { id } => {
+                            routes.threads.remove(&id);
+                            routes.notices.retain(|tx| tx.unbounded_send(ThreadNotice::Closed(id)).is_ok());
+                        }
+                        Event::FileWritten { path } => routes.notices.retain(|tx| tx.unbounded_send(ThreadNotice::FileWritten(path.clone())).is_ok()),
                     },
                     Ok(_) => {}
                     Err(e) => eprintln!("scry: bad message from the server: {e}"),
@@ -280,9 +318,22 @@ impl Connection {
         self.routes.lock().unwrap().lsp.remove(&id);
     }
 
-    /// What an ended agent last wrote to stderr (once).
-    pub fn take_agent_stderr(&self, id: u64) -> Option<String> {
-        self.routes.lock().unwrap().agent_stderr.remove(&id)
+    pub fn route_thread(&self, id: u64, tx: async_mpsc::UnboundedSender<ThreadUpdate>) {
+        self.routes.lock().unwrap().threads.insert(id, tx);
+    }
+
+    pub fn unroute_thread(&self, id: u64) {
+        self.routes.lock().unwrap().threads.remove(&id);
+    }
+
+    /// Hears what the server tells every client about agent threads, until the connection ends.
+    pub fn thread_notices(&self) -> async_mpsc::UnboundedReceiver<ThreadNotice> {
+        let (tx, rx) = async_mpsc::unbounded();
+        let mut routes = self.routes.lock().unwrap();
+        if !routes.closed {
+            routes.notices.push(tx);
+        }
+        rx
     }
 }
 

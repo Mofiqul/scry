@@ -69,6 +69,9 @@ pub struct TabInfo {
     pub subtitle: Option<String>,
     /// A file in it has unsaved changes.
     pub dirty: bool,
+    /// Its focused pane shows a preview (replaced by the next file or diff opened from the
+    /// sidebar): the title is italic.
+    pub preview: bool,
     /// Its panes' icons (up to 4): the focused pane's first, then reading order.
     pub icons: Vec<ItemIcon>,
     /// The pane each icon stands for, so the stack can animate a reorder (spec 4.9).
@@ -119,6 +122,7 @@ pub fn pill_width(available: f32, tabs: usize) -> f32 {
 
 impl Render for TabStrip {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::frame_counter::rendered("TabStrip");
         let theme = Theme::get(cx).clone();
         let Some(workspace) = self.workspace.upgrade() else { return div().id("tab-strip") };
         let Some((tabs, active)) = workspace.read(cx).space_infos(cx) else { return div().id("tab-strip") };
@@ -375,7 +379,7 @@ impl TabStrip {
                 this.workspace.update(cx, |ws, cx| ws.move_pane_to_space(pane.id, index, window, cx)).ok();
             }))
             .child(icon_stack(&tab.icons, &icon_offsets, fg, if is_active { theme.tab_pill_bg } else { theme.tab_track_bg }))
-            .child(card_tabs::title(tab.title).max_w(px(140.)))
+            .child(card_tabs::title(tab.title).max_w(px(140.)).when(tab.preview, |d| d.italic()))
             .when_some(tab.subtitle, |d, subtitle| {
                 d.child(card_tabs::title(subtitle).flex_shrink(4.).text_size(px(12.)).text_color(theme.description))
             })

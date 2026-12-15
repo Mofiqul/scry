@@ -297,7 +297,10 @@ impl Project {
             last_terminal: None,
             focus_seen: None,
             _cwd_task: None,
-            lsp: cx.new(|_| LspManager::new(backend.clone())),
+            lsp: {
+                let watched = backend.git_root().is_some_and(|repo| backend.root().starts_with(repo));
+                cx.new(|_| LspManager::new(backend.clone(), watched))
+            },
             window: window.window_handle(),
             refreshing: false,
             refresh_again: false,
@@ -343,7 +346,7 @@ impl Project {
                 if change.status == FileStatus::Deleted {
                     this.show_message(format!("{} was deleted; nothing to open", change.path), true, cx);
                 } else if let Some(path) = this.repo_file(&change.path) {
-                    this.open_file_tab(path, false, None, true, window, cx);
+                    this.open_sidebar_file(path, false, true, window, cx);
                 }
             }
             FileListEvent::Stage(changes) => {
@@ -380,11 +383,11 @@ impl Project {
         cx.subscribe_in(&project.explorer, window, |this, _, event, window, cx| match event {
             ExplorerEvent::Selected(path) => {
                 let path = this.explorer_path(path, cx);
-                this.open_file_tab(path, true, None, false, window, cx)
+                this.open_sidebar_file(path, true, false, window, cx)
             }
             ExplorerEvent::Open(path) => {
                 let path = this.explorer_path(path, cx);
-                this.open_file_tab(path, false, None, true, window, cx)
+                this.open_sidebar_file(path, false, true, window, cx)
             }
             // A new pane to the right of the focused one (spec 7.2, 9.8), unless it's open.
             ExplorerEvent::OpenToSide(path) => {
@@ -416,7 +419,7 @@ impl Project {
                                     this.explorer.update(cx, |explorer, cx| explorer.reveal(&path, cx));
                                 } else {
                                     let file = this.explorer_path(&path, cx);
-                                    this.open_file_tab(file, false, None, true, window, cx);
+                                    this.open_sidebar_file(file, false, true, window, cx);
                                 }
                                 this.show_message(format!("Created {path}"), false, cx);
                             }
@@ -580,6 +583,7 @@ impl Project {
                 return;
             }
         };
+        let watch_root = backend.root().to_path_buf();
         self._watch_task = Some(cx.spawn(async move |this, cx| {
             while let Some(mut event) = rx.next().await {
                 // Collapse a backlog into one refresh (merging changed paths), keeping an error if any.
@@ -595,6 +599,8 @@ impl Project {
                 let alive = this
                     .update(cx, |this, cx| match event {
                         WatchEvent::Changed(paths) => {
+                            let changed: Vec<PathBuf> = paths.iter().map(|p| watch_root.join(p)).collect();
+                            this.lsp.read(cx).files_changed(&changed);
                             this.pending_flash.extend(paths);
                             this.refresh(cx)
                         }
@@ -1190,6 +1196,46 @@ impl Project {
         self.split_empty(Axis::Row, window, cx)
     }
 
+    /// Where a file or diff from the sidebar (Explorer, Source Control) opens: the pane already
+    /// showing it (in any tab); else the focused pane if it's a copy of another pane in its tab
+    /// (the split button's), as nothing is lost; else the tab holding just a preview (browsing
+    /// reuses one tab), or the project's empty tab; else a new tab. No other split pane is taken
+    /// over: only Open to Side splits.
+    fn sidebar_pane(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> GroupId {
+        if let Some(id) = self.pane_with(key) {
+            self.set_active_pane(id);
+            return id;
+        }
+        let active = self.active_group();
+        let panes = self.space().panes();
+        let key_of = |id: GroupId| self.group_by(id).and_then(|g| g.tabs.active_tab()).map(|t| t.key.clone());
+        let duplicate = key_of(active).is_some_and(|k| panes.iter().any(|id| *id != active && key_of(*id).as_ref() == Some(&k)));
+        if duplicate && self.replaceable(active, cx) {
+            self.set_active_pane(active);
+            return active;
+        }
+        // A tab with one pane showing a preview (or nothing): the current tab first.
+        let lone_preview = |space: &Space| {
+            let panes = space.panes();
+            let group = (panes.len() == 1).then(|| self.group_by(panes[0])).flatten();
+            group.is_some_and(|g| g.tabs.active_tab().is_none_or(|t| t.preview && !matches!(t.item, EditorItem::Terminal(_))))
+                && self.replaceable(panes[0], cx)
+        };
+        let order = std::iter::once(self.active_space).chain((0..self.spaces.len()).filter(|i| *i != self.active_space));
+        if let Some(index) = order.into_iter().find(|i| lone_preview(&self.spaces[*i])) {
+            let id = self.spaces[index].panes()[0];
+            self.set_active_pane(id);
+            return id;
+        }
+        self.new_space(window, cx)
+    }
+
+    /// Opens a file from the sidebar (Explorer, Source Control) where [`Self::sidebar_pane`] says.
+    fn open_sidebar_file(&mut self, path: String, preview: bool, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let pane = self.sidebar_pane(&format!("file:{path}"), window, cx);
+        self.open_file_in(pane, path, preview, None, focus, window, cx);
+    }
+
     /// Empties pane `id` for `key`, unless it already shows it.
     fn clear_pane_for(&mut self, id: GroupId, key: &str, cx: &mut Context<Self>) {
         let Some(group) = self.group_by_mut(id) else { return };
@@ -1220,7 +1266,8 @@ impl Project {
                     .filter_map(|id| self.group_by(id).and_then(Group::item).map(|item| (id, self.item_icon(item, cx))))
                     .take(4)
                     .unzip();
-                crate::tab_strip::TabInfo { id: space.id, title, glyph, subtitle, dirty, icons, icon_ids }
+                let preview = self.group_by(space.active).and_then(|g| g.tabs.active_tab()).is_some_and(|t| t.preview);
+                crate::tab_strip::TabInfo { id: space.id, title, glyph, subtitle, dirty, preview, icons, icon_ids }
             })
             .collect();
         (infos, self.active_space)
@@ -1272,7 +1319,7 @@ impl Project {
     /// A file's change in a commit, as a preview.
     fn open_commit_tab(&mut self, commit: String, change: Change, window: &mut Window, cx: &mut Context<Self>) {
         let key = format!("commit:{commit}:{}", change.path);
-        let pane = self.editor_pane(&key, window, cx);
+        let pane = self.sidebar_pane(&key, window, cx);
         self.clear_pane_for(pane, &key, cx);
         if let Some(group) = self.group_by_mut(pane) {
             group.tabs.open(key, true, || EditorItem::Commit { commit, change });
@@ -1318,10 +1365,10 @@ impl Project {
         .detach();
     }
 
-    /// Opens a change's diff (a preview unless `preview` is false) where spec 9.1 says.
+    /// Opens a change's diff (a preview unless `preview` is false) where [`Self::sidebar_pane`] says.
     fn open_diff_tab(&mut self, change: Change, preview: bool, window: &mut Window, cx: &mut Context<Self>) {
         let key = format!("diff:{:?}:{}", change.group, change.path);
-        let pane = self.editor_pane(&key, window, cx);
+        let pane = self.sidebar_pane(&key, window, cx);
         self.clear_pane_for(pane, &key, cx);
         let item = change.clone();
         let Some(group) = self.group_by_mut(pane) else { return };
@@ -1405,6 +1452,7 @@ impl Project {
                 .detach();
             }
             FileEditorEvent::Message(text, error) => this.show_message(text.clone(), *error, cx),
+            FileEditorEvent::AddToAgent { abs, lines } => this.add_to_agent(abs, *lines, window, cx),
             FileEditorEvent::Close => {
                 if let Some((group, index)) = this.tab_of(editor) {
                     this.close_tab(group, index, window, cx);
@@ -1957,7 +2005,7 @@ impl Project {
 
     /// Shows a new terminal in the focused pane when it's empty, else in a new tab.
     fn add_terminal(&mut self, terminal: Entity<TerminalView>, window: &mut Window, cx: &mut Context<Self>) {
-        self.watch_terminal(terminal.clone(), cx);
+        self.watch_terminal(terminal.clone(), window, cx);
         self.place_terminal(terminal, window, cx);
     }
 
@@ -1973,17 +2021,88 @@ impl Project {
         self.after_tab_change(cx);
     }
 
-    /// Retitles its tab; a new folder moves the Explorer when it's the followed terminal.
-    fn watch_terminal(&mut self, terminal: Entity<TerminalView>, cx: &mut Context<Self>) {
-        cx.subscribe(&terminal, |this, terminal, event, cx| match event {
+    /// Retitles its tab; a new folder moves the Explorer when it's the followed terminal; its
+    /// agent's plan file opens beside it.
+    fn watch_terminal(&mut self, terminal: Entity<TerminalView>, window: &mut Window, cx: &mut Context<Self>) {
+        cx.subscribe_in(&terminal, window, |this, terminal, event, window, cx| match event {
             TerminalEvent::TitleChanged => cx.notify(),
             TerminalEvent::CwdChanged => {
                 if this.last_terminal.as_ref().is_some_and(|t| *t == terminal.downgrade()) {
-                    this.follow_terminal(&terminal, cx);
+                    this.follow_terminal(terminal, cx);
                 }
+            }
+            TerminalEvent::PlanWritten(path) => this.plan_written(terminal, path.clone(), window, cx),
+            // Right-click: its pane becomes the focused one, so the menu's pane actions act on it.
+            TerminalEvent::ContextMenu(at) => {
+                let pane = this.pane_of_terminal(terminal);
+                let floating = pane.is_some_and(|id| this.is_floating(id));
+                let zoomed = pane.is_some_and(|id| this.space_of(id).is_some_and(|i| this.spaces[i].zoomed == Some(id)));
+                if let Some(id) = pane {
+                    this.set_active_pane(id);
+                    cx.notify();
+                }
+                let at = *at;
+                terminal.update(cx, |t, cx| t.open_context_menu(at, crate::terminal::PaneState { floating, zoomed }, window, cx));
             }
         })
         .detach();
+    }
+
+    /// The terminal an editor's Add to Agent goes to (spec 12.7): the last-focused terminal when
+    /// it runs an agent, else any that does.
+    fn agent_terminal(&self, cx: &gpui::App) -> Option<Entity<TerminalView>> {
+        let last = self.last_terminal.as_ref().and_then(|t| t.upgrade()).filter(|t| t.read(cx).runs_agent());
+        last.or_else(|| self.terminals().into_iter().find(|t| t.read(cx).runs_agent()))
+    }
+
+    /// Add to Agent (spec 12.7): types a mention of the file (and lines) into the agent's
+    /// terminal and focuses it.
+    pub fn add_to_agent(&mut self, abs: &Path, lines: Option<(usize, usize)>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(terminal) = self.agent_terminal(cx) else {
+            self.show_message("No agent running in a terminal".into(), true, cx);
+            return;
+        };
+        let text = crate::terminal_agent::mention(abs, terminal.read(cx).cwd(), lines);
+        terminal.update(cx, |t, _| t.type_text(&text));
+        if let Some(pane) = self.pane_of_terminal(&terminal) {
+            self.activate_group(pane, cx);
+            if let Some(group) = self.group_by_mut(pane)
+                && let Some(index) = group.tabs.tabs.iter().position(|tab| matches!(&tab.item, EditorItem::Terminal(t) if *t == terminal))
+            {
+                group.tabs.active = Some(index);
+            }
+        }
+        self.after_tab_change(cx);
+        terminal.update(cx, |t, cx| t.focus(window, cx));
+        self.terminal_focused(&terminal, cx);
+    }
+
+    /// The pane showing a terminal.
+    fn pane_of_terminal(&self, terminal: &Entity<TerminalView>) -> Option<GroupId> {
+        self.spaces.iter().flat_map(|space| space.panes()).find(|&id| {
+            self.group_by(id).is_some_and(|group| group.tabs.tabs.iter().any(|tab| matches!(&tab.item, EditorItem::Terminal(t) if t == terminal)))
+        })
+    }
+
+    /// An agent in `terminal` wrote its plan file (spec 12.7): it opens in a pane split right of
+    /// the terminal, without taking focus, once the terminal's tab is on screen (until then the
+    /// terminal says it again). A file already open stays where it is.
+    pub fn plan_written(&mut self, terminal: &Entity<TerminalView>, abs: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pane) = self.pane_of_terminal(terminal) else { return };
+        if self.space_of(pane) != Some(self.active_space) {
+            return;
+        }
+        terminal.update(cx, |t, _| t.plan_opened(abs.clone()));
+        let path = self.project_path(&abs);
+        if self.pane_with(&format!("file:{path}")).is_some() {
+            return;
+        }
+        let was_active = self.active_group();
+        self.set_active_pane(pane);
+        let beside = self.split_empty(Axis::Row, window, cx);
+        self.open_file_in(beside, path, false, None, false, window, cx);
+        self.set_active_pane(was_active);
+        cx.notify();
     }
 
     /// A new login shell in the focused pane if it's empty (else a new tab).
@@ -2098,6 +2217,9 @@ impl Project {
             }
             self.file_list.update(cx, |list, cx| list.set_graph(Vec::new(), cx));
         }
+        // Servers rely on the watcher only while it covers their root recursively (in git).
+        let watched = self.repo.as_ref().is_some_and(|repo| self.backend.root().starts_with(repo.root()));
+        self.lsp.update(cx, |m, cx| m.set_watches_files(watched, cx));
         // Outside git the watcher watches the Explorer's own folder, so it follows that too.
         if !same || self.repo.is_none() {
             self.start_watching(cx);
@@ -2106,11 +2228,12 @@ impl Project {
         cx.notify();
     }
 
-    /// What closing would end: the shells running on a server, and the unsaved files (5.2).
-    pub fn work_in_progress(&self, cx: &gpui::App) -> (usize, usize) {
+    /// What closing would end: the shells running on a server, the unsaved files, and the agents
+    /// working (5.2).
+    pub fn work_in_progress(&self, cx: &gpui::App) -> (usize, usize, usize) {
         let terminals = self.terminals().iter().filter(|t| t.read(cx).running_server_id().is_some()).count();
         let unsaved = self.file_editors().filter(|e| e.read(cx).is_dirty()).count();
-        (terminals, unsaved)
+        (terminals, unsaved, self.agent_panel.read(cx).working())
     }
 
     fn file_editors(&self) -> impl Iterator<Item = &Entity<FileEditor>> {
@@ -2140,6 +2263,8 @@ impl Project {
         for terminal in self.terminals() {
             terminal.update(cx, |t, _| t.kill());
         }
+        // Agents stop; their threads are kept, saved (client-server.md 5.2).
+        self.agent_panel.update(cx, |p, cx| p.stop_all(cx));
         for editor in self.file_editors().cloned().collect::<Vec<_>>() {
             editor.update(cx, |e, _| e.discard_unsaved());
         }
@@ -2213,12 +2338,26 @@ impl Project {
 
     pub fn settings_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // `[[agents]]` may have changed.
-        self.agent_panel.update(cx, |panel, cx| panel.resolve_agents(cx));
+        if crate::agent_panel::AGENT_PANEL {
+            self.agent_panel.update(cx, |panel, cx| panel.resolve_agents(cx));
+        }
         // Server settings may have changed: restart them (open files reconnect).
         self.lsp.update(cx, |m, cx| m.restart_all(cx));
         for editor in self.file_editors().cloned().collect::<Vec<_>>() {
             editor.update(cx, |e, cx| e.settings_changed(window, cx));
         }
+        for view in self.groups.iter().map(|g| g.diff_view.clone()).collect::<Vec<_>>() {
+            view.update(cx, |v, cx| v.settings_changed(cx));
+        }
+        self.theme_changed(cx);
+    }
+
+    /// Panes are cached views: make each one redraw in the theme just installed.
+    pub fn theme_changed(&mut self, cx: &mut Context<Self>) {
+        for editor in self.file_editors().cloned().collect::<Vec<_>>() {
+            editor.update(cx, |_, cx| cx.notify());
+        }
+        self.agent_panel.update(cx, |_, cx| cx.notify());
         self.file_list.update(cx, |_, cx| cx.notify());
         for group in &self.groups {
             group.diff_view.update(cx, |_, cx| cx.notify());
@@ -2230,7 +2369,7 @@ impl Project {
     }
 
     pub fn tab_state(&self, cx: &gpui::App) -> TabState {
-        let (agent_threads, active_agent_thread) = self.agent_panel.read(cx).saved_threads();
+        let (agent_thread_ids, active_agent_thread) = self.agent_panel.read(cx).saved_threads();
         TabState {
             host: self.backend.host().map(str::to_string),
             path: self.backend.root().to_path_buf(),
@@ -2264,8 +2403,9 @@ impl Project {
                 .collect(),
             active_space: self.active_space,
             explorer_root: Some(self.explorer.read(cx).root().to_path_buf()),
-            agent_threads,
+            agent_thread_ids,
             active_agent_thread,
+            agent_threads: Vec::new(),
         }
     }
 
@@ -2280,6 +2420,8 @@ impl Project {
             Layout::Group(id) => {
                 let saved = self.group_by(*id).and_then(|g| g.tabs.active_tab()).and_then(|tab| match &tab.item {
                     EditorItem::File(editor) if !tab.preview => Some(SavedTab::File { file: editor.read(cx).path.clone() }),
+                    // An agent's command's terminal belongs to its thread, not the layout (14.2).
+                    EditorItem::Terminal(terminal) if terminal.read(cx).is_agent_terminal() => None,
                     EditorItem::Terminal(terminal) => Some(SavedTab::Terminal { terminal: terminal.read(cx).running_server_id() }),
                     _ => None,
                 });
@@ -2291,10 +2433,11 @@ impl Project {
     /// Restores the saved tabs, then opens the terminals (adopting the server's, spec 12.5).
     pub fn apply_tab_state(&mut self, state: &TabState, window: &mut Window, cx: &mut Context<Self>) {
         self.show_files = state.show_files;
-        self.show_agent = state.show_agent;
+        // A panel set aside stays closed (spec Article 14).
+        self.show_agent = state.show_agent && crate::agent_panel::AGENT_PANEL;
         self.files_width = state.files_width.clamp(MIN_FILES, MAX_FILES);
         self.agent_width = state.agent_width.clamp(MIN_AGENT, MAX_AGENT);
-        self.agent_panel.update(cx, |p, cx| p.restore_threads(&state.agent_threads, state.active_agent_thread, cx));
+        self.agent_panel.update(cx, |p, cx| p.restore_threads(&state.agent_thread_ids, &state.agent_threads, state.active_agent_thread, window, cx));
         self.set_diff_mode(if state.inline { DiffMode::Inline } else { DiffMode::SideBySide }, cx);
         self.file_list.update(cx, |list, cx| list.set_tree(state.tree, cx));
         self.set_left_view(if state.explorer { LeftView::Explorer } else { LeftView::SourceControl }, cx);
@@ -2594,7 +2737,7 @@ impl Project {
         }
     }
 
-    /// Switches the left pane (tabs, ⇧⌘E / ⌃⇧G), showing it if hidden, and focuses its list.
+    /// Switches the side pane (its tabs, ⇧⌘E / ⌃⇧G), showing it if hidden, and focuses its list.
     pub fn show_left_view(&mut self, view: LeftView, window: &mut Window, cx: &mut Context<Self>) {
         self.set_left_view(view, cx);
         self.show_files = true;
@@ -2646,12 +2789,12 @@ impl Project {
         self.show_files && width - self.files_width - DIVIDER >= MIN_DIFF
     }
 
-    /// The left pane's width, without its line.
+    /// The side pane's width, without its line.
     pub fn files_width(&self) -> f32 {
         self.files_width
     }
 
-    /// The left pane's width as drawn now: growing or shrinking after ⌘B (spec 4.9).
+    /// The side pane's width as drawn now: growing or shrinking after ⌘B (spec 4.9).
     pub fn files_drawn(&self, width: f32) -> f32 {
         let target = if self.files_visible(width) { self.files_width } else { 0.0 };
         side_drawn(self.files_motion.as_ref(), target)
@@ -2696,11 +2839,6 @@ impl Project {
         self.open_file_tab(path, false, None, true, window, cx);
     }
 
-    /// The unsaved text of an open editor showing `abs` (agents read these, 14.2).
-    pub fn open_text_at(&self, abs: &Path, cx: &gpui::App) -> Option<String> {
-        self.file_editors().find(|e| e.read(cx).abs_path() == abs).and_then(|e| e.read(cx).unsaved_text(cx))
-    }
-
     /// Saves the open editor showing `abs` if it has unsaved edits.
     pub fn save_file_at(&mut self, abs: &Path, cx: &mut Context<Self>) {
         for editor in self.file_editors().cloned().collect::<Vec<_>>() {
@@ -2708,6 +2846,25 @@ impl Project {
                 let _ = editor.update(cx, |e, cx| e.save(cx));
             }
         }
+    }
+
+    /// Open in Pane (spec 14.2): an agent's command's terminal in a pane right of the focused
+    /// one, to watch, scroll, type into or stop; its pane is focused if it's already open.
+    pub fn open_agent_terminal(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let key = format!("agent-terminal:{id}");
+        if let Some(pane) = self.pane_with(&key) {
+            self.activate_group(pane, cx);
+            self.focus_editor_area(window, cx);
+            return;
+        }
+        let terminal = cx.new(|cx| TerminalView::agent(self.backend.clone(), id, false, cx));
+        self.watch_terminal(terminal.clone(), window, cx);
+        let pane = self.split_empty(Axis::Row, window, cx);
+        if let Some(group) = self.group_by_mut(pane) {
+            group.tabs.open(key, false, || EditorItem::Terminal(terminal.clone()));
+        }
+        self.after_tab_change(cx);
+        terminal.update(cx, |t, cx| t.focus(window, cx));
     }
 
     /// An agent wrote `abs`: open editors showing it look at the disk again.
@@ -2789,13 +2946,14 @@ impl Project {
         match divider {
             Divider::Files => {
                 let agent = if self.show_agent { self.agent_width + DIVIDER } else { 0.0 };
+                // The side pane is at the window's right edge.
                 let max = MAX_FILES.min(width - agent - MIN_DIFF - DIVIDER).max(MIN_FILES);
-                self.files_width = x.clamp(MIN_FILES, max);
+                self.files_width = (width - x - DIVIDER).clamp(MIN_FILES, max);
             }
             Divider::Agent => {
                 let files = if self.show_files { self.files_width + DIVIDER } else { 0.0 };
                 let max = MAX_AGENT.min(width - files - MIN_DIFF - DIVIDER).max(MIN_AGENT);
-                self.agent_width = (width - x - DIVIDER).clamp(MIN_AGENT, max);
+                self.agent_width = (width - files - x - DIVIDER).clamp(MIN_AGENT, max);
             }
         }
         cx.notify();
@@ -2804,6 +2962,7 @@ impl Project {
 
 impl Render for Project {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::frame_counter::rendered("Project");
         let theme = Theme::get(cx).clone();
         // Panes settling after a change: draw again next frame until they're done (spec 4.9).
         if self.pane_motion.as_ref().is_some_and(|m| m.motion.done()) {
@@ -2843,21 +3002,23 @@ impl Render for Project {
 
         // Flush panes separated by lines (spec 4.3).
         let dragging = self.dragging;
-        let mut cards = div().flex().flex_row().flex_1().min_h_0();
-        if show_files {
-            cards = cards
-                .child(div().flex_none().h_full().w(px(files_drawn)).overflow_hidden().flex().justify_end().child(self.render_files(&theme, cx)))
-                .child(divider("files-divider", dragging == Some(Divider::Files), &theme, cx.listener(|this, _: &MouseDownEvent, _, _| {
-                    this.dragging = Some(Divider::Files)
-                })));
-        }
-        cards = cards.child(self.render_editor_area(&theme, cx));
+        // The editor area, the agent panel, then the side pane (Explorer / Source Control) at the
+        // right edge (spec 6.1).
+        let mut cards = div().flex().flex_row().flex_1().min_h_0().child(self.render_editor_area(&theme, cx));
         if show_agent {
             cards = cards
                 .child(divider("agent-divider", dragging == Some(Divider::Agent), &theme, cx.listener(|this, _: &MouseDownEvent, _, _| {
                     this.dragging = Some(Divider::Agent)
                 })))
                 .child(div().flex_none().h_full().w(px(agent_drawn)).overflow_hidden().child(self.render_agent(&theme, cx)));
+        }
+        if show_files {
+            cards = cards
+                .child(divider("files-divider", dragging == Some(Divider::Files), &theme, cx.listener(|this, _: &MouseDownEvent, _, _| {
+                    this.dragging = Some(Divider::Files)
+                })))
+                // It grows and shrinks sliding at the window's edge (4.9).
+                .child(div().flex_none().h_full().w(px(files_drawn)).overflow_hidden().child(self.render_files(&theme, cx)));
         }
 
         // Quick Open floats at the top of the window, centered, over everything.
@@ -2890,7 +3051,7 @@ impl Render for Project {
 
 impl Project {
     fn render_files(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        // Its tabs are in the title bar (spec 6.1).
+        // Its tabs are in the title bar, above it (spec 6.1).
         // The left pane's text is 1 px smaller than the rest of the UI (spec 4.6).
         let card = card(theme).w(px(self.files_width)).flex_none().text_size(px(12.));
         match self.left_view {
@@ -3255,6 +3416,7 @@ impl Project {
             EditorItem::Terminal(_) => (None, false),
         };
         let deleted = matches!(&tab.item, EditorItem::File(editor) if editor.read(cx).deleted);
+        let header_group: gpui::SharedString = format!("pane-header-{id}").into();
         let floating = self.is_floating(id);
         let zoomed = self.space().zoomed == Some(id);
         let mut actions = div().flex().flex_none().items_center().gap_0p5();
@@ -3337,20 +3499,24 @@ impl Project {
                     d.on_drag(dragged, |pane, _, _, cx| cx.new(|_| DragPill { title: pane.title.clone(), glyph: pane.glyph }))
                 }
             })
+            .group(header_group.clone())
             .flex()
             .flex_none()
             .items_center()
             .gap_1p5()
             .h(px(PANE_HEADER_HEIGHT))
-            .pl_2()
+            .pl(px(10.))
             .pr_1()
-            // The focused pane's header has the pane's colour, the others a muted shade (9.8).
-            .bg(if focused { theme.editor } else { theme.pane_header_muted_bg })
-            .border_b_1()
-            .border_color(theme.card_border)
+            // Part of the pane: its colour, no line under it; the focused pane's title is bright
+            // (9.8).
+            .bg(theme.editor)
             .text_size(px(12.))
             .text_color(fg)
-            .child(crate::process_icons::render(self.item_icon(&tab.item, cx), 14., fg))
+            // A terminal's plain prompt glyph; a file's or diff's own icon.
+            .map(|d| match &tab.item {
+                EditorItem::Terminal(_) => d.child(icon(icons::TERMINAL, 14.).text_color(fg)),
+                _ => d.child(crate::process_icons::render(self.item_icon(&tab.item, cx), 14., fg)),
+            })
             .child(
                 div()
                     .min_w_0()
@@ -3363,8 +3529,17 @@ impl Project {
             )
             .when_some(folder, |d, folder| d.child(div().min_w_0().flex_shrink_1().truncate().text_color(theme.description).child(folder)))
             .child(div().flex_1())
-            .child(actions)
-            .child(close)
+            // Faint until the header is hovered (or a file has unsaved changes, its dot).
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_0p5()
+                    .when(!dirty && !floating, |d| d.opacity(0.45).group_hover(header_group, |s| s.opacity(1.)))
+                    .child(actions)
+                    .child(close),
+            )
             // Double-clicking a preview's header keeps it (spec 9.1).
             .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
                 if event.click_count() == 2
@@ -3432,13 +3607,13 @@ impl Project {
     }
 
     fn render_status_bar(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        // Vim's mode badge and command line come from the active tab.
-        let vim = match self.active_item() {
-            Some(EditorItem::File(editor)) => editor.read(cx).vim_status(cx),
+        // An extension's badge and command line (vim's mode) come from the active tab.
+        let status = match self.active_item() {
+            Some(EditorItem::File(editor)) => editor.read(cx).ext_status().cloned(),
             Some(EditorItem::Terminal(_)) => None,
-            _ => self.group().diff_view.read(cx).vim_status(cx),
+            _ => self.group().diff_view.read(cx).ext_status().cloned(),
         };
-        let command_line = vim.as_ref().and_then(|(_, line)| line.clone());
+        let command_line = status.as_ref().and_then(|s| s.line.clone());
         let code_font = Fonts::get(cx).code_font();
         let mut branch = self.head.as_ref().map(|h| h.display_name().to_string()).unwrap_or_else(|| "…".into());
         let counts = self.status.as_ref().map(|s| s.counts()).unwrap_or_default();
@@ -3462,25 +3637,27 @@ impl Project {
             .gap_3()
             .text_size(px(12.))
             .text_color(theme.description)
-            .when_some(vim.clone(), |d, (label, _)| {
-                let color = match label {
-                    "VISUAL" | "VISUAL LINE" | "VISUAL BLOCK" => theme.mode_visual,
-                    "SEARCH" => theme.mode_search,
-                    "COMMAND" => theme.mode_command,
-                    _ => theme.mode_normal,
+            .when_some(status, |d, status| {
+                use crate::extensions::StatusColor;
+                let color = match status.color {
+                    StatusColor::Visual => theme.mode_visual,
+                    StatusColor::Search => theme.mode_search,
+                    StatusColor::Command => theme.mode_command,
+                    StatusColor::Normal => theme.mode_normal,
                 };
+                let label = status.label;
                 d.child(
                     div()
                         .px_2()
                         .rounded_full()
                         .bg(color)
-                        .text_color(gpui::white())
+                        .text_color(theme.on_accent)
                         .font_weight(FontWeight::BOLD)
                         .text_size(px(11.))
                         .child(label),
                 )
             })
-            // While typing `:` or `/`, the status bar becomes vim's command line (in the code font).
+            // While typing `:` or `/`, the status bar becomes the command line (in the code font).
             .when_some(command_line.clone(), |d, line| {
                 d.child(
                     div()
@@ -3515,7 +3692,7 @@ impl Project {
                     let editor = editor.read(cx);
                     let cursor = editor.cursor(cx).map(|(line, column)| format!("Ln {line}, Col {column}")).unwrap_or_default();
                     let lsp = self.lsp.read(cx);
-                    let server = editor.language.and_then(|language| lsp.status(language));
+                    let server = lsp.status(&scry_core::lsp::file_uri(editor.abs_path()));
                     let (errors, warnings) = lsp.counts();
                     d.when(errors + warnings > 0, |d| {
                         d.child(
@@ -3724,7 +3901,8 @@ mod tests {
             p.show_agent = false;
             p.apply_tab_state(&restored, window, cx);
         }));
-        assert!(vcx.update(|_, cx| project.read(cx).show_agent), "shown again after the restart");
+        let shown = vcx.update(|_, cx| project.read(cx).show_agent);
+        assert_eq!(shown, crate::agent_panel::AGENT_PANEL, "shown again after the restart, while the panel isn't set aside");
         drop(vcx);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3823,6 +4001,75 @@ mod tests {
         // The next file fills the focused (new) pane: a.rs | b.rs.
         vcx.update(|window, cx| project.update(cx, |p, cx| p.open_file_tab("b.rs".into(), false, None, true, window, cx)));
         assert_eq!(pane_keys(&project, &mut vcx)[0][1..], ["file:a.rs", "file:b.rs"]);
+        drop(vcx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn sidebar_files_open_in_new_tabs(cx: &mut TestAppContext) {
+        let (project, mut vcx, dir) = project(cx, "sidebar-placement");
+        for name in ["a.rs", "b.rs", "c.rs", "d.rs", "e.rs", "f.rs", "g.rs"] {
+            std::fs::write(dir.join(name), "fn main() {}\n").unwrap();
+        }
+        let open = |vcx: &mut VisualTestContext, path: &str, preview: bool| {
+            vcx.update(|window, cx| project.update(cx, |p, cx| p.open_sidebar_file(path.into(), preview, false, window, cx)))
+        };
+        let active = |vcx: &mut VisualTestContext| vcx.update(|_, cx| project.read(cx).active_space);
+
+        // From the terminal's tab: a new tab, its terminal left alone.
+        open(&mut vcx, "a.rs", true);
+        assert_eq!(pane_keys(&project, &mut vcx)[1..], [vec!["file:a.rs".to_string()]]);
+        assert!(pane_keys(&project, &mut vcx)[0][0].starts_with("terminal:"));
+        assert_eq!(active(&mut vcx), 1);
+        // Browsing reuses the preview's tab; keeping it (Enter, double-click) ends that.
+        open(&mut vcx, "b.rs", true);
+        assert_eq!(pane_keys(&project, &mut vcx).len(), 2);
+        assert_eq!(pane_keys(&project, &mut vcx)[1], ["file:b.rs"]);
+        open(&mut vcx, "b.rs", false);
+        // A lone kept file isn't replaced: the next file gets a tab of its own.
+        open(&mut vcx, "c.rs", true);
+        assert_eq!(pane_keys(&project, &mut vcx)[1..], [vec!["file:b.rs".to_string()], vec!["file:c.rs".to_string()]]);
+
+        // The split button's copy takes the next file; a split of different files doesn't.
+        vcx.update(|window, cx| project.update(cx, |p, cx| p.activate_space(1, window, cx)));
+        vcx.update(|window, cx| project.update(cx, |p, cx| p.split(Axis::Row, window, cx)));
+        assert_eq!(pane_keys(&project, &mut vcx)[1], ["file:b.rs", "file:b.rs"]);
+        open(&mut vcx, "d.rs", false);
+        assert_eq!(pane_keys(&project, &mut vcx)[1], ["file:b.rs", "file:d.rs"]);
+        assert_eq!(pane_keys(&project, &mut vcx).len(), 3);
+        open(&mut vcx, "e.rs", false);
+        assert_eq!(pane_keys(&project, &mut vcx)[1], ["file:b.rs", "file:d.rs"], "the split was left alone");
+        assert_eq!(pane_keys(&project, &mut vcx)[2], ["file:e.rs"], "the preview's tab took it");
+
+        // Terminal | file: its file pane is left alone; with no preview tab left, a new tab.
+        vcx.update(|window, cx| project.update(cx, |p, cx| p.activate_space(0, window, cx)));
+        vcx.update(|window, cx| project.update(cx, |p, cx| p.open_file_tab("f.rs".into(), false, None, false, window, cx)));
+        assert_eq!(pane_keys(&project, &mut vcx)[0][1], "file:f.rs");
+        open(&mut vcx, "a.rs", false);
+        let keys = pane_keys(&project, &mut vcx);
+        assert_eq!(keys.len(), 4, "{keys:?}");
+        assert_eq!(keys[3], ["file:a.rs"]);
+        assert_eq!(keys[0][1], "file:f.rs", "the terminal's split kept its file");
+        assert_eq!(active(&mut vcx), 3);
+
+        // A copy with unsaved changes isn't replaced.
+        vcx.update(|window, cx| project.update(cx, |p, cx| p.split(Axis::Row, window, cx)));
+        let copy = vcx.update(|_, cx| match project.read(cx).active_item() {
+            Some(EditorItem::File(editor)) => editor.clone(),
+            _ => panic!("the copy is focused"),
+        });
+        vcx.update(|_, cx| copy.update(cx, |e, _| e.set_dirty_for_test(true)));
+        open(&mut vcx, "g.rs", false);
+        let keys = pane_keys(&project, &mut vcx);
+        assert_eq!(keys[3], ["file:a.rs", "file:a.rs"], "{keys:?}");
+        assert_eq!(keys[4], ["file:g.rs"]);
+        vcx.update(|_, cx| copy.update(cx, |e, _| e.set_dirty_for_test(false)));
+
+        // A file already open is focused where it is.
+        open(&mut vcx, "d.rs", true);
+        assert_eq!(active(&mut vcx), 1);
+        assert_eq!(pane_keys(&project, &mut vcx).len(), 5);
+        vcx.run_until_parked();
         drop(vcx);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3986,43 +4233,40 @@ mod tests {
     }
 
     #[gpui::test]
-    fn agent_threads_are_kept_across_launches(cx: &mut TestAppContext) {
+    fn agent_threads_are_kept_on_the_server_and_old_ones_are_handed_to_it(cx: &mut TestAppContext) {
         use crate::agent_panel::{Entry, Status};
-        let (first, mut vcx, dir) = project(cx, "agent-keep");
-        let panel = vcx.update(|_, cx| first.read(cx).agent_panel.clone());
-        vcx.update(|_, cx| panel.update(cx, |p, cx| p.show_entries(vec![Entry::User("hi".into()), Entry::Agent("Hello **there**".into())], cx)));
-        // Saved with the layout, through the session file.
-        let state = vcx.update(|_, cx| first.read(cx).tab_state(cx));
-        let file = dir.join("session.toml");
-        scry_core::session::Session { tabs: vec![state], ..Default::default() }.save_to(&file).unwrap();
-        let restored = scry_core::session::Session::load_from(&file).tabs.remove(0);
-        assert_eq!(restored.agent_threads.len(), 1);
-        assert_eq!(restored.active_agent_thread, Some(0));
+        use scry_core::session::{AgentThreadState, SavedEntry};
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests-data/fake_acp_agent.py");
 
-        // A new launch shows the thread, its agent not started until it's used.
-        let (again, mut vcx2, dir2) = project(cx, "agent-keep-2");
-        vcx2.update(|window, cx| again.update(cx, |p, cx| p.apply_tab_state(&restored, window, cx)));
-        vcx2.update(|_, cx| {
-            let panel = again.read(cx).agent_panel.read(cx);
-            let thread = panel.thread().expect("the kept thread");
-            assert_eq!(thread.status, Status::Saved);
-            assert!(matches!(&thread.entries[..], [Entry::User(u), Entry::Agent(a)] if u == "hi" && a == "Hello **there**"));
+        // A layout from before threads lived on the server (spec 14.1) keeps their transcripts:
+        // they're handed to the server, shown saved, their agent not started until used.
+        let old = TabState {
+            agent_threads: vec![AgentThreadState {
+                agent: "Fake".into(),
+                title: "From before".into(),
+                entries: vec![SavedEntry::User { text: "hi".into() }, SavedEntry::Agent { text: "Hello **there**".into() }],
+                ..Default::default()
+            }],
+            active_agent_thread: Some(0),
+            ..Default::default()
+        };
+        let (first, mut vcx, dir) = project(cx, "agent-keep");
+        let panel = vcx.update(|window, cx| {
+            cx.global_mut::<crate::settings::Settings>().config.agents =
+                vec![scry_core::AgentConfig { name: "Fake".into(), command: "python3".into(), args: vec![script.into()], env: Default::default() }];
+            first.update(cx, |p, cx| p.apply_tab_state(&old, window, cx));
+            let panel = first.read(cx).agent_panel.clone();
+            panel.update(cx, |p, cx| p.resolve_agents(cx));
+            panel
+        });
+        vcx.update(|_, cx| {
+            let thread = panel.read(cx).thread().expect("the kept thread");
+            assert_eq!((thread.status.clone(), thread.transcript.title.as_str()), (Status::Saved, "From before"));
+            assert!(matches!(&thread.transcript.entries[..], [Entry::User(u), Entry::Agent(a)] if u == "hi" && a == "Hello **there**"));
         });
 
         // Sending to it starts its agent (the fake one, which can't load sessions: a new one),
         // and the prompt runs once it's ready.
-        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests-data/fake_acp_agent.py");
-        let mut restored = restored;
-        restored.agent_threads[0].agent = "Fake".into();
-        let (third, mut vcx3, dir3) = project(cx, "agent-keep-3");
-        let panel = vcx3.update(|window, cx| {
-            cx.global_mut::<crate::settings::Settings>().config.agents =
-                vec![scry_core::AgentConfig { name: "Fake".into(), command: "python3".into(), args: vec![script.into()], env: Default::default() }];
-            third.update(cx, |p, cx| p.apply_tab_state(&restored, window, cx));
-            let panel = third.read(cx).agent_panel.clone();
-            panel.update(cx, |p, cx| p.resolve_agents(cx));
-            panel
-        });
         let wait_for = |vcx: &mut VisualTestContext, what: &str, done: &dyn Fn(&crate::agent_panel::AgentPanel) -> bool| {
             for _ in 0..200 {
                 vcx.run_until_parked();
@@ -4033,21 +4277,65 @@ mod tests {
             }
             panic!("timed out waiting for {what}");
         };
-        wait_for(&mut vcx3, "agents", &|p| p.agents().is_some());
-        let file = dir3.join("notes.txt");
+        wait_for(&mut vcx, "agents", &|p| p.agents().is_some_and(|a| a.iter().any(|a| a.name == "Fake")));
+        let file = dir.join("notes.txt");
         std::fs::write(&file, "kept").unwrap();
-        vcx3.update(|window, cx| panel.update(cx, |p, cx| p.send_text(&file.to_string_lossy(), window, cx)));
-        wait_for(&mut vcx3, "the reply", &|p| p.thread().is_some_and(|t| t.entries.iter().any(|e| matches!(e, Entry::Agent(a) if a.contains("file says: kept")))));
-        vcx3.update(|_, cx| {
+        vcx.update(|window, cx| panel.update(cx, |p, cx| p.send_text(&file.to_string_lossy(), window, cx)));
+        wait_for(&mut vcx, "the reply", &|p| p.thread().is_some_and(|t| t.transcript.entries.iter().any(|e| matches!(e, Entry::Agent(a) if a.contains("file says: kept")))));
+        vcx.update(|_, cx| {
             let thread = panel.read(cx).thread().unwrap();
-            let users = thread.entries.iter().filter(|e| matches!(e, Entry::User(_))).count();
+            let users = thread.transcript.entries.iter().filter(|e| matches!(e, Entry::User(_))).count();
             assert_eq!(users, 2, "the kept message and the new one");
-            assert!(matches!(&thread.entries[0], Entry::User(u) if u == "hi"));
+            assert!(matches!(&thread.transcript.entries[0], Entry::User(u) if u == "hi"));
         });
-        drop((vcx, vcx2, vcx3));
-        let _ = std::fs::remove_dir_all(&dir3);
+
+        // The layout now keeps the thread by its id, through the session file, and no transcript.
+        let state = vcx.update(|_, cx| first.read(cx).tab_state(cx));
+        let session = dir.join("session.toml");
+        scry_core::session::Session { tabs: vec![state], ..Default::default() }.save_to(&session).unwrap();
+        let restored = scry_core::session::Session::load_from(&session).tabs.remove(0);
+        assert_eq!((restored.agent_thread_ids.len(), restored.agent_threads.len(), restored.active_agent_thread), (1, 0, Some(0)));
+
+        // Another window on the same folder shows the server's thread as it is.
+        let (again, mut vcx2, dir2) = project(cx, "agent-keep-2");
+        vcx2.update(|window, cx| again.update(cx, |p, cx| p.apply_tab_state(&restored, window, cx)));
+        vcx2.update(|_, cx| {
+            let thread = again.read(cx).agent_panel.read(cx).thread().expect("the server's thread");
+            assert!(thread.transcript.entries.iter().any(|e| matches!(e, Entry::Agent(a) if a.contains("file says: kept"))));
+        });
+        drop((vcx, vcx2));
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[gpui::test]
+    fn an_agents_plan_file_opens_beside_its_terminal_without_taking_focus(cx: &mut TestAppContext) {
+        let (project, mut vcx, dir) = project(cx, "agent-plan");
+        let terminal = vcx.update(|_, cx| project.read(cx).terminals()[0].clone());
+        let terminal_pane = vcx.update(|_, cx| project.read(cx).active_group());
+        let plan = dir.join("plan.md");
+        std::fs::write(&plan, "# Plan").unwrap();
+        let written = |vcx: &mut VisualTestContext| {
+            let (terminal, plan) = (terminal.clone(), plan.clone());
+            vcx.update(|window, cx| project.update(cx, |p, cx| p.plan_written(&terminal, plan, window, cx)));
+        };
+        written(&mut vcx);
+        vcx.update(|_, cx| {
+            let p = project.read(cx);
+            assert_eq!(p.space().layout.groups().len(), 2, "split beside the terminal");
+            assert!(p.pane_with(&format!("file:{}", p.project_path(&plan))).is_some(), "the plan is open");
+            assert_eq!(p.active_group(), terminal_pane, "the terminal keeps focus");
+        });
+        // Written again: it stays where it is, no second pane.
+        written(&mut vcx);
+        assert_eq!(vcx.update(|_, cx| project.read(cx).space().layout.groups().len()), 2);
+
+        // Add to Agent with no agent running says so.
+        vcx.update(|window, cx| project.update(cx, |p, cx| p.add_to_agent(&plan, Some((1, 2)), window, cx)));
+        let message = vcx.update(|_, cx| project.read(cx).message.clone());
+        assert_eq!(message, Some(("No agent running in a terminal".to_string(), true)));
+        drop(vcx);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[gpui::test]
@@ -4058,6 +4346,12 @@ mod tests {
         let panel = vcx.update(|_, cx| project.read(cx).agent_panel.clone());
         vcx.update(|_, cx| panel.update(cx, |p, cx| p.show_entries(vec![Entry::User("hi".into()), Entry::Agent("Hello selectable world".into())], cx)));
         vcx.update(|window, cx| project.update(cx, |p, cx| p.focus_agent(window, cx)));
+        // Let the panel slide in (spec 4.9) before dragging over it: it starts at the window's edge.
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+        let settle = crate::motion::PANE + std::time::Duration::from_millis(50);
+        std::thread::sleep(settle);
+        vcx.executor().advance_clock(settle);
         vcx.update(|window, _| window.refresh());
         vcx.run_until_parked();
         vcx.update(|window, cx| {
@@ -4074,6 +4368,116 @@ mod tests {
         vcx.simulate_keystrokes("cmd-c");
         let copied = vcx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()));
         assert_eq!(copied.as_deref(), Some("Hello selectable world"));
+        drop(vcx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn an_agent_thread_draws_tool_cards_the_running_card_and_the_change_bar(cx: &mut TestAppContext) {
+        use crate::agent_panel::{Entry, Tool};
+        use agent_client_protocol::v1::schema::{PlanEntryStatus, ToolCallStatus, ToolKind};
+        let (project, mut vcx, dir) = project(cx, "agent-cards");
+        let panel = vcx.update(|_, cx| project.read(cx).agent_panel.clone());
+        let root = dir.clone();
+        let tool = |id: &str, kind, title: &str, raw: serde_json::Value, status, diffs: Vec<(std::path::PathBuf, Option<String>, String)>| {
+            Entry::Tool(Tool { id: id.into(), title: title.into(), kind, status, text: String::new(), diffs, terminals: Vec::new(), raw_input: Some(raw) })
+        };
+        let a = root.join("src/a.rs");
+        let b = root.join("src/b.rs");
+        let entries = vec![
+            Entry::User("fix the flicker".into()),
+            Entry::Agent("The flicker comes from `SearchResults`.".into()),
+            tool("1", ToolKind::Read, "Read", serde_json::json!({"file_path": a}), ToolCallStatus::Completed, Vec::new()),
+            tool("2", ToolKind::Edit, "Write", serde_json::json!({"file_path": b, "content": "x\ny\n"}), ToolCallStatus::Completed, vec![(b.clone(), None, "x\ny\n".into())]),
+            tool("3", ToolKind::Edit, "Edit", serde_json::json!({"file_path": a, "old_string": "p", "new_string": "q"}), ToolCallStatus::InProgress, vec![(a.clone(), Some("p\n".into()), "q\n".into())]),
+            Entry::Plan(vec![("one".into(), PlanEntryStatus::Completed), ("two".into(), PlanEntryStatus::InProgress), ("three".into(), PlanEntryStatus::Pending)]),
+        ];
+        vcx.update(|_, cx| panel.update(cx, |p, cx| p.show_entries(entries, cx)));
+        vcx.update(|_, cx| panel.update(cx, |p, cx| p.show_working(18_000, cx)));
+        vcx.update(|window, cx| project.update(cx, |p, cx| p.focus_agent(window, cx)));
+        let draw = |vcx: &mut VisualTestContext| {
+            vcx.update(|window, _| window.refresh());
+            vcx.run_until_parked();
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        draw(&mut vcx);
+        for selector in ["agent-tool-2", "agent-tool-3", "agent-tool-4", "agent-running", "agent-change-bar"] {
+            assert!(vcx.debug_bounds(selector).is_some(), "{selector} is drawn");
+        }
+        let edits = vcx.update(|_, cx| panel.read(cx).thread().unwrap().transcript.edits());
+        assert_eq!(edits.len(), 2, "two files changed");
+        assert_eq!(vcx.update(|_, cx| panel.read(cx).thread().unwrap().transcript.tasks().unwrap().current), Some((2, "two".to_string())));
+
+        // Chips: × takes the mention out of the prompt.
+        vcx.update(|window, cx| panel.update(cx, |p, cx| p.set_prompt_text("look at @src/a.rs and @src/b.rs", window, cx)));
+        vcx.update(|window, cx| panel.update(cx, |p, cx| p.remove_chip("src/a.rs", window, cx)));
+        assert_eq!(vcx.update(|_, cx| panel.read(cx).prompt_text(cx)), "look at and @src/b.rs");
+        drop(vcx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn an_agents_command_shows_live_in_its_thread_and_opens_in_a_pane(cx: &mut TestAppContext) {
+        use crate::agent_panel::{Entry, Status};
+        let (project, mut vcx, dir) = project(cx, "agent-terminal");
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests-data/fake_acp_agent.py");
+        let panel = vcx.update(|_, cx| {
+            cx.global_mut::<crate::settings::Settings>().config.agents =
+                vec![scry_core::AgentConfig { name: "Fake".into(), command: "python3".into(), args: vec![script.into()], env: Default::default() }];
+            let panel = project.read(cx).agent_panel.clone();
+            panel.update(cx, |p, cx| p.resolve_agents(cx));
+            panel
+        });
+        let wait_for = |vcx: &mut VisualTestContext, what: &str, done: &dyn Fn(&mut VisualTestContext) -> bool| {
+            for _ in 0..200 {
+                vcx.update(|window, _| window.refresh());
+                vcx.run_until_parked();
+                if done(vcx) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            panic!("timed out waiting for {what}");
+        };
+        wait_for(&mut vcx, "agents", &|vcx| vcx.update(|_, cx| panel.read(cx).agents().is_some_and(|a| a.iter().any(|a| a.name == "Fake"))));
+        let fake = vcx.update(|_, cx| panel.read(cx).agents().unwrap().iter().find(|a| a.name == "Fake").cloned().unwrap());
+        vcx.update(|window, cx| panel.update(cx, |p, cx| p.new_thread(fake, window, cx)));
+        wait_for(&mut vcx, "the session", &|vcx| vcx.update(|_, cx| panel.read(cx).thread().is_some_and(|t| t.status == Status::Idle)));
+        vcx.update(|window, cx| project.update(cx, |p, cx| p.focus_agent(window, cx)));
+
+        // The agent runs a command in a terminal (spec 14.2): its tool call shows it live.
+        let command = "run 1000 printf 'line %s\\n' 1 2 3 4 5 6 7 8 9 10 11 12; sleep 3";
+        vcx.update(|window, cx| panel.update(cx, |p, cx| p.send_text(command, window, cx)));
+        let terminal = |vcx: &mut VisualTestContext| {
+            vcx.update(|_, cx| {
+                panel.read(cx).thread().and_then(|t| t.transcript.entries.iter().find_map(|e| if let Entry::Tool(tool) = e { tool.terminals.first().copied() } else { None }))
+            })
+        };
+        wait_for(&mut vcx, "the command's tool call", &|vcx| terminal(vcx).is_some());
+        let id = terminal(&mut vcx).unwrap();
+        wait_for(&mut vcx, "its lines in the preview", &|vcx| {
+            vcx.update(|_, cx| panel.read(cx).terminal_preview(id)).is_some_and(|preview| vcx.update(|_, cx| preview.update(cx, |t, _| t.screen_text().contains("line 12"))))
+        });
+
+        // Open in Pane: the whole terminal beside, once; it isn't kept in the layout.
+        vcx.update(|window, cx| project.update(cx, |p, cx| p.open_agent_terminal(id, window, cx)));
+        let panes = vcx.update(|_, cx| project.read(cx).space().layout.groups().len());
+        vcx.update(|window, cx| project.update(cx, |p, cx| p.open_agent_terminal(id, window, cx)));
+        vcx.update(|_, cx| {
+            let p = project.read(cx);
+            assert_eq!(p.space().layout.groups().len(), panes, "focused again, not opened twice");
+            assert!(matches!(p.active_item(), Some(EditorItem::Terminal(t)) if t.read(cx).is_agent_terminal()));
+            let saved = format!("{:?}", p.tab_state(cx));
+            assert_eq!(saved.matches("Terminal {").count(), p.terminals().len() - 1, "the agent's terminal isn't saved: {saved}");
+        });
+
+        // Closing its pane leaves the command to the agent: it runs to its end.
+        vcx.update(|window, cx| project.update(cx, |p, cx| p.close_active_editor(window, cx)));
+        wait_for(&mut vcx, "the command's end", &|vcx| {
+            vcx.update(|_, cx| panel.read(cx).thread().is_some_and(|t| t.transcript.entries.iter().any(|e| matches!(e, Entry::Agent(a) if a.contains("exit 0:") && a.contains("line 12")))))
+        });
         drop(vcx);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4126,12 +4530,12 @@ mod tests {
         });
         vcx.update(|window, cx| panel.update(cx, |p, cx| p.send_text("", window, cx)));
         vcx.update(|window, cx| panel.update(cx, |p, cx| p.send_text(&file.to_string_lossy(), window, cx)));
-        let has_plan = |p: &crate::agent_panel::AgentPanel| p.thread().is_some_and(|t| t.entries.iter().any(|e| matches!(e, Entry::Permission(x) if x.plan.is_some())));
+        let has_plan = |p: &crate::agent_panel::AgentPanel| p.thread().is_some_and(|t| t.transcript.entries.iter().any(|e| matches!(e, Entry::Permission(x) if x.plan.is_some())));
         wait_for(&mut vcx, "the plan", &has_plan);
         vcx.update(|_, cx| {
             let thread = panel.read(cx).thread().unwrap();
-            assert!(thread.entries.iter().any(|e| matches!(e, Entry::Agent(t) if t == "# Hello\nfile says: hello")), "the reply, as markdown");
-            assert!(thread.entries.iter().any(|e| matches!(e, Entry::Plan(p) if p.len() == 2)));
+            assert!(thread.transcript.entries.iter().any(|e| matches!(e, Entry::Agent(t) if t == "# Hello\nfile says: hello")), "the reply, as markdown");
+            assert!(thread.transcript.entries.iter().any(|e| matches!(e, Entry::Plan(p) if p.len() == 2)));
         });
 
         // ⌘E: the plan opens in a pane beside the focused one.
@@ -4140,7 +4544,7 @@ mod tests {
         vcx.run_until_parked();
         let plan_file = vcx.update(|_, cx| {
             let thread = panel.read(cx).thread().unwrap();
-            thread.entries.iter().find_map(|e| match e {
+            thread.transcript.entries.iter().find_map(|e| match e {
                 Entry::Permission(x) => x.plan.as_ref().and_then(|p| p.scry_file.clone()),
                 _ => None,
             })
@@ -4157,11 +4561,11 @@ mod tests {
         std::fs::write(&plan_file, "# Plan\n1. Change it differently").unwrap();
         vcx.update(|window, cx| panel.update(cx, |p, cx| p.approve_pending_plan(window, cx)));
         wait_for(&mut vcx, "the edited plan sent", &|p| {
-            p.thread().is_some_and(|t| t.entries.iter().any(|e| matches!(e, Entry::User(text) if text.contains("Change it differently"))))
+            p.thread().is_some_and(|t| t.transcript.entries.iter().any(|e| matches!(e, Entry::User(text) if text.contains("Change it differently"))))
         });
         vcx.update(|_, cx| {
             let thread = panel.read(cx).thread().unwrap();
-            assert!(thread.entries.iter().any(|e| matches!(e, Entry::Agent(t) if t == "chose yes")));
+            assert!(thread.transcript.entries.iter().any(|e| matches!(e, Entry::Agent(t) if t == "chose yes")));
         });
         let _ = std::fs::remove_file(&plan_file);
         let _ = std::fs::remove_dir_all(&dir);

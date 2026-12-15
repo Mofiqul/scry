@@ -52,9 +52,12 @@ pub struct TabState {
     pub active_space: usize,
     /// The Explorer's folder (spec 12.6).
     pub explorer_root: Option<PathBuf>,
-    /// The agent panel's threads (spec 14.1), and the shown one.
-    pub agent_threads: Vec<AgentThreadState>,
+    /// The agent panel's threads, by their server ids (client-server.md 4.9), and the shown one
+    /// (its place among them).
+    pub agent_thread_ids: Vec<u64>,
     pub active_agent_thread: Option<usize>,
+    /// Threads kept here from before they lived on the server: handed to it once, then empty.
+    pub agent_threads: Vec<AgentThreadState>,
 }
 
 /// An agent thread kept across launches (spec 14.1): its transcript, and the agent's session to
@@ -141,7 +144,7 @@ pub enum SavedTab {
 
 impl Default for TabState {
     fn default() -> Self {
-        Self { host: None, path: PathBuf::new(), inline: false, show_files: true, show_agent: true, files_width: 280.0, agent_width: 400.0, tree: false, explorer: false, files: Vec::new(), active_file: None, recent: Vec::new(), groups: None, active_group: 0, spaces: Vec::new(), active_space: 0, explorer_root: None, agent_threads: Vec::new(), active_agent_thread: None }
+        Self { host: None, path: PathBuf::new(), inline: false, show_files: true, show_agent: true, files_width: 280.0, agent_width: 400.0, tree: false, explorer: false, files: Vec::new(), active_file: None, recent: Vec::new(), groups: None, active_group: 0, spaces: Vec::new(), active_space: 0, explorer_root: None, agent_thread_ids: Vec::new(), active_agent_thread: None, agent_threads: Vec::new() }
     }
 }
 

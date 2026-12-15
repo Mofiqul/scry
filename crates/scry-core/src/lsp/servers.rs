@@ -48,6 +48,52 @@ fn defaults(language: &str) -> &'static [(&'static str, &'static [&'static str])
     }
 }
 
+/// Files that mark a language's project folder (spec 11.2).
+fn root_markers(language: &str) -> &'static [&'static str] {
+    match language {
+        "rust" => &["Cargo.toml"],
+        "go" => &["go.work", "go.mod"],
+        "typescript" | "tsx" | "javascript" => &["tsconfig.json", "jsconfig.json", "package.json"],
+        "python" => &["pyproject.toml", "setup.py", "setup.cfg", "pyrightconfig.json"],
+        "c" => &["compile_commands.json", ".clangd", "compile_flags.txt"],
+        _ => &[],
+    }
+}
+
+/// The folder a server for `file` runs in (spec 11.2): its project, found from marker files
+/// walking up from the file's folder, never above `bound` (the tab's folder). Rust takes the
+/// outermost `Cargo.toml` (the workspace) short of leaving the git repo; Go prefers
+/// `go.work` to `go.mod`; others the nearest marker. Without one, the nearest folder holding
+/// `.git`, else `bound`. `repo`: the git work tree holding the file, if any; `is_file` checks a
+/// marker (on whichever machine has the files).
+pub fn server_root(language: &str, file: &Path, bound: &Path, repo: Option<&Path>, is_file: impl Fn(&Path) -> bool) -> PathBuf {
+    if !file.starts_with(bound) {
+        return bound.to_path_buf();
+    }
+    // The file's folders, nearest first, down to `bound`.
+    let folders: Vec<&Path> = file.ancestors().skip(1).take_while(|d| d.starts_with(bound)).collect();
+    let has = |dir: &Path, names: &[&str]| names.iter().any(|n| is_file(&dir.join(n)));
+    let git = |dir: &Path| repo == Some(dir);
+    let markers = root_markers(language);
+    let found = match language {
+        "rust" => {
+            let mut outermost = None;
+            for dir in &folders {
+                if has(dir, markers) {
+                    outermost = Some(*dir);
+                }
+                if git(dir) {
+                    break;
+                }
+            }
+            outermost
+        }
+        "go" => folders.iter().find(|d| has(d, &["go.work"])).or_else(|| folders.iter().find(|d| has(d, &["go.mod"]))).copied(),
+        _ => folders.iter().find(|d| has(d, markers)).copied(),
+    };
+    found.or_else(|| folders.iter().find(|d| git(d)).copied()).unwrap_or(bound).to_path_buf()
+}
+
 /// Servers bundled inside editor extensions: (server, extension folder prefix, path inside it).
 const BUNDLED: &[(&str, &str, &str)] = &[("rust-analyzer", "rust-lang.rust-analyzer-", "server/rust-analyzer")];
 
@@ -106,7 +152,7 @@ impl Locator {
     pub fn system() -> Self {
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
         let mut path_dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
-        for extra in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
+        for extra in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/local/go/bin", "/usr/bin", "/bin"] {
             path_dirs.push(PathBuf::from(extra));
         }
         for extra in [".cargo/bin", "go/bin", ".local/bin", ".npm-global/bin", ".bun/bin"] {
@@ -116,6 +162,18 @@ impl Locator {
         path_dirs.retain(|d| seen.insert(d.clone()));
         let extension_dirs = [".vscode/extensions", ".vscode-insiders/extensions", ".cursor/extensions"].iter().map(|d| home.join(d)).collect();
         Self { path_dirs, extension_dirs, runs: runs_cached }
+    }
+
+    /// PATH for a server process: the folders searched here plus the server's own. Servers run
+    /// toolchains (gopls runs `go list`, rust-analyzer `cargo`) that an app opened from Finder
+    /// wouldn't find on its minimal PATH; without `go`, gopls answers every file with "No active
+    /// builds contain…".
+    pub fn server_path(&self, command: &Path) -> std::ffi::OsString {
+        let mut dirs = self.path_dirs.clone();
+        if let Some(dir) = command.parent().filter(|d| !d.as_os_str().is_empty() && !dirs.iter().any(|p| p == d)) {
+            dirs.push(dir.to_path_buf());
+        }
+        std::env::join_paths(dirs).unwrap_or_default()
     }
 
     fn on_path(&self, program: &str) -> Vec<PathBuf> {
@@ -301,5 +359,54 @@ mod tests {
         assert_eq!(resolve("go", &config, &locator(&dir)), Resolution::Disabled);
         assert_eq!(language_id("javascript", "a.jsx"), "javascriptreact");
         assert_eq!(language_id("tsx", "a.tsx"), "typescriptreact");
+    }
+
+    #[test]
+    fn server_path_adds_the_servers_folder() {
+        let locator = Locator { path_dirs: vec!["/usr/bin".into()], extension_dirs: vec![], runs: |_, _| true };
+        let path = locator.server_path(Path::new("/home/me/go/bin/gopls"));
+        assert_eq!(std::env::split_paths(&path).collect::<Vec<_>>(), [PathBuf::from("/usr/bin"), PathBuf::from("/home/me/go/bin")]);
+        let path = locator.server_path(Path::new("/usr/bin/clangd"));
+        assert_eq!(std::env::split_paths(&path).collect::<Vec<_>>(), [PathBuf::from("/usr/bin")]);
+    }
+
+    /// A tree of empty files under a temp folder, for `server_root`.
+    fn tree(name: &str, files: &[&str]) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("scry-root-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for file in files {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "").unwrap();
+        }
+        root
+    }
+
+    #[test]
+    fn server_root_is_the_files_project() {
+        let exists = |p: &Path| p.is_file();
+        // A tab at the home folder; the file in a crate of a workspace in a repo.
+        let home = tree("rust", &["code/app/Cargo.toml", "code/app/crates/ui/Cargo.toml", "code/app/crates/ui/src/lib.rs", "Cargo.toml"]);
+        let repo = home.join("code/app");
+        let file = home.join("code/app/crates/ui/src/lib.rs");
+        assert_eq!(server_root("rust", &file, &home, Some(&repo), exists), repo, "the workspace, not past the repo");
+        assert_eq!(server_root("rust", &file, &home, None, exists), home, "outside git: the outermost Cargo.toml");
+        // Opened at the crate itself: no higher than the tab.
+        assert_eq!(server_root("rust", &file, &home.join("code/app/crates/ui"), Some(&repo), exists), home.join("code/app/crates/ui"));
+        // Outside the tab's folder: the tab's folder.
+        assert_eq!(server_root("rust", Path::new("/elsewhere/a.rs"), &home, None, exists), home);
+        let _ = std::fs::remove_dir_all(&home);
+
+        let go = tree("go", &["go.work", "svc/go.mod", "svc/cmd/main.go"]);
+        assert_eq!(server_root("go", &go.join("svc/cmd/main.go"), &go, None, exists), go, "go.work beats go.mod");
+        let _ = std::fs::remove_dir_all(&go);
+
+        let ts = tree("ts", &["repo/web/package.json", "repo/web/src/a.ts", "repo/notes/x.md"]);
+        let repo = ts.join("repo");
+        assert_eq!(server_root("typescript", &ts.join("repo/web/src/a.ts"), &ts, Some(&repo), exists), ts.join("repo/web"));
+        // No marker: the repo, else the tab's folder.
+        assert_eq!(server_root("markdown", &ts.join("repo/notes/x.md"), &ts, Some(&repo), exists), repo);
+        assert_eq!(server_root("python", &ts.join("loose.py"), &ts, None, exists), ts);
+        let _ = std::fs::remove_dir_all(&ts);
     }
 }

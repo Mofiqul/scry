@@ -285,6 +285,29 @@ pub fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     })
 }
 
+/// `~` and `~/…` as the user's home on this machine.
+pub fn expand_home(path: &Path) -> PathBuf {
+    match path.strip_prefix("~") {
+        Ok(rest) => std::env::var_os("HOME").map(|home| PathBuf::from(home).join(rest)).unwrap_or_else(|| path.to_path_buf()),
+        Err(_) => path.to_path_buf(),
+    }
+}
+
+/// The most recently modified file in `dir` (`~` allowed) with extension `ext`, modified at or
+/// after `since_ms` (Unix ms), and its modification time: an agent's newest plan file (spec 12.7).
+pub fn newest_file(dir: &Path, ext: &str, since_ms: u64) -> Option<(PathBuf, u64)> {
+    std::fs::read_dir(expand_home(dir))
+        .ok()?
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().extension().is_some_and(|e| e == ext))
+        .filter_map(|entry| {
+            let meta = entry.metadata().ok().filter(|m| m.is_file())?;
+            let ms = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as u64;
+            (ms >= since_ms).then(|| (entry.path(), ms))
+        })
+        .max_by_key(|(_, ms)| *ms)
+}
+
 /// Moves a file or folder to the Trash (spec 6.6). Uses the system's file manager call rather
 /// than scripting Finder, which would ask for automation permission and can leave `.DS_Store`
 /// files in the repo.
@@ -305,6 +328,32 @@ pub fn move_to_trash(path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_newest_file_of_a_kind_since_a_time() {
+        let dir = std::env::temp_dir().join(format!("scry-newest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub.md")).unwrap();
+        assert_eq!(newest_file(&dir, "md", 0), None, "folders don't count");
+        let set = |name: &str, secs: u64| {
+            let path = dir.join(name);
+            std::fs::write(&path, "x").unwrap();
+            let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+            std::fs::File::options().write(true).open(&path).unwrap().set_modified(time).unwrap();
+            path
+        };
+        set("old.md", 1_000);
+        let new = set("new.md", 2_000);
+        set("newer.txt", 3_000);
+        assert_eq!(newest_file(&dir, "md", 0), Some((new, 2_000_000)));
+        assert_eq!(newest_file(&dir, "md", 2_000_001), None, "nothing since then");
+        assert_eq!(newest_file(&dir.join("missing"), "md", 0), None);
+        assert_eq!(expand_home(Path::new("/a/~")), PathBuf::from("/a/~"));
+        if let Some(home) = std::env::var_os("HOME") {
+            assert_eq!(expand_home(Path::new("~/.claude/plans")), PathBuf::from(home).join(".claude/plans"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn uploads_write_files_and_folders_under_unused_names() {

@@ -1,0 +1,545 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Scry — the native code editor for working with AI agents</title>
+  <meta name="description" content="Scry is a lightweight, GPU-rendered native code editor built for working with AI coding agents. Terminals, live diffs, language servers, vim and Source Control in one fast window.">
+  <meta name="theme-color" content="#fbfaf7" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0e0e13" media="(prefers-color-scheme: dark)">
+  <link rel="icon" type="image/png" href="assets/icon.png">
+  <link rel="apple-touch-icon" href="assets/icon.png">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Scry — the native editor for AI agents">
+  <meta property="og:description" content="Lightweight, GPU-rendered, near 0% CPU when idle. Run your agents, watch every change land, review and commit in one window.">
+  <meta property="og:image" content="assets/og.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="stylesheet" href="style.css">
+  <script src="main.js" defer></script>
+</head>
+<body>
+
+<header class="nav">
+  <div class="frame nav-inner">
+    <a class="brand" href="#top" aria-label="Scry home">
+      <img src="assets/icon.png" width="26" height="26" alt="">
+      <span>Scry</span>
+    </a>
+    <nav class="nav-links" aria-label="Primary">
+      <a href="#agents">Agents</a>
+      <a href="#server">Server</a>
+      <a href="#vim">Vim</a>
+      <a href="#remote">Remote</a>
+      <a href="#features">Features</a>
+      <a href="https://github.com/Mofiqul/scry">GitHub</a>
+    </nav>
+    <a class="btn btn-sm btn-primary" href="https://github.com/Mofiqul/scry/releases/latest">Download</a>
+  </div>
+</header>
+
+<main id="top" class="frame">
+
+  <!-- ───────────── Hero ───────────── -->
+  <section class="hero">
+    <div class="hero-copy">
+      <h1>Code at the speed<br>of your <em>agents</em>.</h1>
+      <p class="lede">
+        Scry is a native code editor built for working with AI agents. The window is just a client:
+        a background server holds your agents, terminals and unsaved edits, so closing it stops nothing.
+      </p>
+      <div class="cta-row">
+        <a class="btn btn-primary" href="https://github.com/Mofiqul/scry/releases/latest">
+          <svg width="15" height="15" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M16.4 12.6c0-2.5 2-3.7 2.1-3.8-1.2-1.7-3-1.9-3.6-2-1.5-.2-3 .9-3.8.9-.8 0-2-.9-3.3-.9-1.7 0-3.3 1-4.2 2.5-1.8 3.1-.5 7.7 1.3 10.2.9 1.2 1.9 2.6 3.2 2.6 1.3-.1 1.8-.8 3.3-.8 1.6 0 2 .8 3.3.8 1.4 0 2.3-1.2 3.1-2.5 1-1.4 1.4-2.8 1.4-2.9 0 0-2.8-1.1-2.8-4.1zM13.9 5.1c.7-.8 1.2-2 1-3.1-1 0-2.2.7-2.9 1.5-.6.7-1.2 1.9-1 3 1.1.1 2.2-.6 2.9-1.4z"/></svg>
+          Download for macOS
+        </a>
+        <a class="btn btn-ghost" href="https://github.com/Mofiqul/scry/releases/latest">
+          <svg width="15" height="15" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M4 4h16a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1h-6v2h3v1.5H7V19h3v-2H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zm1 2v9h14V6H5zm2 2.2 3.2 2.3L7 12.8v-1.6l1.4-.7L7 9.8V8.2zM11 12h4v1.2h-4V12z"/></svg>
+          Server for Linux
+        </a>
+      </div>
+      <p class="fine mono">App: macOS · Apple Silicon &nbsp;·&nbsp; Server: macOS and Linux x86_64</p>
+    </div>
+
+    <!-- The app window, built in HTML -->
+    <div class="app" role="figure" aria-label="The Scry window: Explorer on the left, a Rust file open in the editor in vim Normal mode, terminal tabs running Claude Code">
+      <div class="app-tabs">
+        <span class="lights"><i></i><i></i><i></i></span>
+        <span class="host">◇ This Mac</span>
+        <span class="tab active"><b class="ic-rs">R</b>engine.rs <em>extensions/vim/src</em></span>
+        <span class="tab"><b class="ic-claude">✳</b>claude <em>~/code/scry</em></span>
+        <span class="tab hide-sm"><b class="ic-claude">✳</b>claude <em>~/code/scry</em></span>
+        <span class="tab hide-sm"><b class="ic-py">Py</b>Python <em>~/code/scry</em></span>
+        <span class="newtab">+</span>
+        <div class="side-bar">
+            <div class="side-tabs" role="tablist" aria-label="Side pane">
+              <button type="button" role="tab" aria-selected="true" data-view="files" title="Explorer"><svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.2" d="M5.5 2.5h4l3 3v7a1 1 0 0 1-1 1h-6a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1zM9.5 2.5v3h3M3.5 4.5v8.5a1 1 0 0 0 1 1h6"/></svg></button>
+              <button type="button" role="tab" aria-selected="false" data-view="scm" title="Source Control"><svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.2"><circle cx="4.5" cy="3.5" r="1.5"/><circle cx="4.5" cy="12.5" r="1.5"/><circle cx="11.5" cy="5.5" r="1.5"/><path d="M4.5 5v6M11.5 7c0 2.5-3 2.5-6.2 4.3"/></g></svg><i class="side-badge">4</i></button>
+            </div>
+          <span class="side-toggle" aria-hidden="true"></span>
+        </div>
+      </div>
+      <div class="app-body">
+        <aside class="explorer" id="side" data-view="files">
+          <div class="side-view side-files">
+          <div class="pane-title">Explorer <span>⋯</span></div>
+          <ul>
+            <li class="dir">▾ scry</li>
+            <li class="d1 faded">› .claude</li>
+            <li class="d1">› crates</li>
+            <li class="d1">› docs</li>
+            <li class="d1 mod">▾ extensions/vim <span class="dot">●</span></li>
+            <li class="d2 mod">▾ src <span class="dot">●</span></li>
+            <li class="d3 mod">› engine <span class="dot">●</span></li>
+            <li class="d3 mod sel"><b class="ic-rs">R</b>engine.rs <span class="st">M</span></li>
+            <li class="d3 mod"><b class="ic-rs">R</b>lib.rs <span class="st">M</span></li>
+            <li class="d2">Cargo.toml</li>
+            <li class="d2">extension.toml</li>
+            <li class="d1">› scripts</li>
+            <li class="d1 new">› site <span class="dot">●</span></li>
+            <li class="d1">› specs</li>
+            <li class="d1">› wit</li>
+            <li class="d1">Cargo.toml</li>
+            <li class="d1">README.md</li>
+          </ul>
+          </div>
+          <div class="side-view side-scm">
+            <div class="pane-title">Source Control <span>⋯</span></div>
+            <div class="side-scm-body">
+              <div class="commit-box">Message (⌘Enter to commit on "terminal-centric")</div>
+              <div class="commit-btn">✓ Commit</div>
+              <div class="scm-head">▾ Changes <span class="count">4</span></div>
+              <ul class="changes">
+                <li class="on"><b class="ic-rs">R</b>engine.rs <em>vim/src</em><span class="st m">M</span></li>
+                <li><b class="ic-rs">R</b>edit.rs <em>src/engine</em><span class="st m">M</span></li>
+                <li><b class="ic-rs">R</b>object.rs <em>src/engine</em><span class="st u">U</span></li>
+                <li><b class="ic-rs">R</b>lib.rs <em>vim/src</em><span class="st m">M</span></li>
+              </ul>
+              <div class="scm-head">▾ Graph</div>
+              <ul class="graph">
+                <li>Move vim into a WebAssembly extension</li>
+                <li>Add daemon menu bar and build check</li>
+                <li>Run agents in terminals</li>
+                <li>Make colour themes data</li>
+                <li>Run agents' commands in server terminals</li>
+              </ul>
+            </div>
+          </div>
+        </aside>
+        <pre class="code"><span class="ln">56</span><span class="c">/// What a visual selection covers.</span>
+<span class="ln">57</span>#[<span class="t">derive</span>(<span class="t">Debug</span>, <span class="t">Clone</span>, <span class="t">Copy</span>, <span class="t">PartialEq</span>, <span class="t">Eq</span>)]
+<span class="ln">58</span><span class="k">pub enum</span> <span class="t">Visual</span> {
+<span class="ln">59</span>    <span class="c">/// `v`: from the anchor to the cursor.</span>
+<span class="ln">60</span>    Char,
+<span class="ln">61</span>    <span class="c">/// `V`: whole lines.</span>
+<span class="ln">62</span>    Line,
+<span class="ln">63</span>    <span class="c">/// `^v`: a rectangle of character columns.</span>
+<span class="ln">64</span>    Block,
+<span class="ln">65</span>}
+<span class="ln">66</span>
+<span class="ln">67</span><span class="c">/// A visual block: rows and character columns, both inclusive.</span>
+<span class="ln">68</span><span class="k">pub struct</span> <span class="t">Block</span> {
+<span class="ln">69</span>    <span class="k">pub</span> top: <span class="t">usize</span>,
+<span class="ln">70</span>    <span class="k">pub</span> bottom: <span class="t">usize</span>,
+<span class="ln">71</span>    <span class="k">pub</span> left: <span class="t">usize</span>,
+<span class="ln">72</span>    <span class="c">/// `None` after `$`: to each line's end.</span>
+<span class="ln">73</span>    <span class="k">pub</span> right: <span class="t">Option</span>&lt;<span class="t">usize</span>&gt;,
+<span class="ln">74</span>}
+<span class="ln">75</span>
+<span class="ln">76</span><span class="k">pub fn</span> <span class="f">block_segment</span>(line: &amp;<span class="t">str</span>, left: <span class="t">usize</span>, right: <span class="t">Option</span>&lt;<span class="t">usize</span>&gt;) -&gt; <span class="t">Option</span>&lt;<span class="t">Range</span>&lt;<span class="t">usize</span>&gt;&gt; {
+<span class="ln">77</span>    <span class="k">let</span> start = line.<span class="f">char_indices</span>().<span class="f">nth</span>(left)?.<span class="n">0</span>;
+<span class="ln">78</span>    <span class="k">let</span> end = <span class="k">match</span> right {
+<span class="ln">79</span>        <span class="t">Some</span>(right) =&gt; <span class="f">byte_of_char</span>(line, right + <span class="n">1</span>),<span class="cursor"> </span>
+<span class="ln">80</span>        <span class="t">None</span> =&gt; line.<span class="f">len</span>(),
+<span class="ln">81</span>    };
+<span class="ln">82</span>    <span class="t">Some</span>(start..end.<span class="f">max</span>(start))
+<span class="ln">83</span>}</pre>
+      </div>
+      <div class="app-status">
+        <span class="badge">NORMAL</span>
+        <span>⎇ terminal-centric ↑0 ↓0</span>
+        <span class="m">M 2</span><span class="a">A 10</span>
+        <span class="right hide-sm">⊗ 0 ⚠ 1</span>
+        <span class="hide-sm">Ln 79, Col 52</span>
+        <span class="hide-sm">rust-analyzer</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- ───────────── Stats ───────────── -->
+  <section class="stats">
+    <div><strong>0%</strong><span>CPU when idle</span></div>
+    <div><strong>Metal</strong><span>every pixel on the GPU</span></div>
+    <div><strong>Detach</strong><span>close the window, agents keep going</span></div>
+    <div><strong>SSH</strong><span>and Tailscale, zero setup</span></div>
+  </section>
+
+  <!-- ───────────── Agents ───────────── -->
+  <section class="block" id="agents">
+    <div class="block-head">
+      <p class="label mono">01 — Agents</p>
+      <h2>Your agent works.<br><em>You watch it land.</em></h2>
+      <p>
+        Run <code>claude</code>, <code>codex</code> or <code>aider</code> in a terminal tab, or talk to your
+        agent in the native panel over the Agent Client Protocol. Every edit it makes appears in the
+        Explorer, Source Control and diff views the moment it hits disk.
+      </p>
+    </div>
+
+    <div class="agent-grid">
+      <!-- Claude Code session -->
+      <div class="pane term-pane">
+        <div class="pane-bar"><span class="lights"><i></i><i></i><i></i></span><span class="pane-name"><b class="ic-claude">✳</b>claude <em>~/code/scry</em></span></div>
+        <div class="term">
+          <div class="prompt">› in vim vip, wip, vap, wap, va{, vi} and other motions don't work properly, the text object selection is always wrong</div>
+          <div class="tool">● Update <span class="path">src/engine/edit.rs</span></div>
+          <div class="dl"><span class="g">152</span></div>
+          <div class="dl del"><span class="g">153 -</span><span class="k">fn</span> <span class="f">first_non_blank</span>(line: &amp;<span class="t">str</span>) -&gt; <span class="t">usize</span> {</div>
+          <div class="dl add"><span class="g">153 +</span><span class="k">pub</span>(<span class="k">super</span>) <span class="k">fn</span> <span class="f">first_non_blank</span>(line: &amp;<span class="t">str</span>) -&gt; <span class="t">usize</span> {</div>
+          <div class="dl"><span class="g">154</span>    line.<span class="f">find</span>(|c: <span class="t">char</span>| !c.<span class="f">is_whitespace</span>()).<span class="f">unwrap_or</span>(<span class="n">0</span>)</div>
+          <div class="sub">⎿ Updated <b>src/engine/object.rs</b> <span class="plus">+2</span> <span class="minus">-2</span></div>
+          <div class="dl"><span class="g">50</span><span class="k">fn</span> <span class="f">in_indent</span>(line: &amp;<span class="t">str</span>, col: <span class="t">usize</span>) -&gt; <span class="t">bool</span> {</div>
+          <div class="dl del"><span class="g">51 -</span>    col &lt; line.<span class="f">len</span>() &amp;&amp; line[..=col.<span class="f">min</span>(line.<span class="f">len</span>() - <span class="n">1</span>)].<span class="f">trim</span>().<span class="f">is_empty</span>()</div>
+          <div class="dl add"><span class="g">51 +</span>    line[..col].<span class="f">trim</span>().<span class="f">is_empty</span>() &amp;&amp; line[col..].<span class="f">starts_with</span>(<span class="t">char</span>::is_whitespace)</div>
+          <div class="dl"><span class="g">52</span>}</div>
+          <div class="dl"><span class="g">…</span></div>
+          <div class="dl del"><span class="g">632 -</span>        <span class="k">let</span> <span class="t">Some</span>(close) = <span class="f">find_close_tag</span>(buf, &amp;open).<span class="f">filter</span>(|c| c.end &gt; reach || c.start &gt;= reach) <span class="k">else</span> {</div>
+          <div class="dl add"><span class="g">632 +</span>        <span class="k">let</span> <span class="t">Some</span>(close) = <span class="f">find_close_tag</span>(buf, &amp;open).<span class="f">filter</span>(|c| c.end &gt; reach) <span class="k">else</span> {</div>
+          <div class="dl"><span class="g">633</span>            <span class="c">// Never closed, or closed before the cursor: an element further out.</span></div>
+          <div class="msg">● Now the operator side in <span class="path">edit.rs</span>: use the new objects and drop the old <span class="path">text_object</span>.</div>
+          <div class="input">›<span class="cursor"> </span></div>
+          <div class="mode"><span class="y">▸▸ auto mode on</span> <span class="dim">(shift+tab to cycle) · esc to interrupt</span></div>
+        </div>
+      </div>
+
+      <!-- Source Control, updating live -->
+      <div class="pane scm">
+        <div class="pane-bar"><span class="pane-name">Source Control</span><span class="live mono">● live</span></div>
+        <div class="scm-body">
+          <div class="commit-box">Message (⌘Enter to commit on "terminal-centric")</div>
+          <div class="commit-btn">✓ Commit</div>
+          <div class="scm-head">▾ Changes <span class="count">4</span></div>
+          <ul class="changes">
+            <li><b class="ic-rs">R</b>engine.rs <em>extensions/vim/src</em><span class="st m">M</span></li>
+            <li class="hot"><b class="ic-rs">R</b>edit.rs <em>…/src/engine</em><span class="st m">M</span></li>
+            <li class="hot"><b class="ic-rs">R</b>object.rs <em>…/src/engine</em><span class="st u">U</span></li>
+            <li><b class="ic-rs">R</b>lib.rs <em>extensions/vim/src</em><span class="st m">M</span></li>
+          </ul>
+          <div class="scm-head">▾ Graph</div>
+          <ul class="graph">
+            <li>Move vim into a WebAssembly extension</li>
+            <li>Add daemon menu bar and build check</li>
+            <li>Run agents in terminals, move the side pane</li>
+            <li>Make colour themes data, with a theme picker</li>
+          </ul>
+        </div>
+      </div>
+
+      <!-- Side-by-side diff -->
+      <div class="pane diff-pane">
+        <div class="pane-bar"><span class="pane-name"><i>edit.rs (Working Tree)</i></span><span class="mono dim">1 of 10</span></div>
+        <div class="diff">
+          <div class="side">
+            <div class="dl"><span class="g">82</span><span class="c">/// A column kept inside a line.</span></div>
+            <div class="dl del"><span class="g">83</span><span class="k">fn</span> <span class="f">col_in</span>(line: &amp;<span class="t">str</span>, col: <span class="t">usize</span>)</div>
+            <div class="dl"><span class="g">84</span>    <span class="k">let mut</span> col = col.<span class="f">min</span>(line.<span class="f">len</span>());</div>
+            <div class="fold">⋯ 59 unchanged lines</div>
+            <div class="dl"><span class="g">148</span><span class="c">/// The end of a row.</span></div>
+            <div class="dl del"><span class="g">149</span><span class="k">fn</span> <span class="f">row_end</span>(buf: &amp;<span class="k">impl</span> <span class="t">Buffer</span>, row: <span class="t">usize</span>)</div>
+            <div class="dl"><span class="g">150</span>    <span class="t">Cursor</span> { row, col: <span class="f">text</span>(buf, row).<span class="f">len</span>() }</div>
+          </div>
+          <div class="side">
+            <div class="dl"><span class="g">82</span><span class="c">/// A column kept inside a line.</span></div>
+            <div class="dl add"><span class="g">83</span><mark>pub(super)</mark> <span class="k">fn</span> <span class="f">col_in</span>(line: &amp;<span class="t">str</span>, col: <span class="t">usize</span>)</div>
+            <div class="dl"><span class="g">84</span>    <span class="k">let mut</span> col = col.<span class="f">min</span>(line.<span class="f">len</span>());</div>
+            <div class="fold">⋯ 59 unchanged lines</div>
+            <div class="dl"><span class="g">148</span><span class="c">/// The end of a row.</span></div>
+            <div class="dl add"><span class="g">149</span><mark>pub(super)</mark> <span class="k">fn</span> <span class="f">row_end</span>(buf: &amp;<span class="k">impl</span> <span class="t">Buffer</span>, row: <span class="t">usize</span>)</div>
+            <div class="dl"><span class="g">150</span>    <span class="t">Cursor</span> { row, col: <span class="f">text</span>(buf, row).<span class="f">len</span>() }</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="trio">
+      <div><h3>Terminals or the agent panel</h3><p>Any CLI agent in a real terminal, or Claude, Codex, OpenCode, Copilot and pi in the native panel over ACP.</p></div>
+      <div><h3>Live, not polled</h3><p>File watching drives the Explorer, Source Control and diffs, so edits appear as they're written.</p></div>
+      <div><h3>Review where you work</h3><p>Word-level diffs with syntax colour on both sides. Stage and commit without switching apps.</p></div>
+    </div>
+  </section>
+
+  <!-- ───────────── Client & server ───────────── -->
+  <section class="block" id="server">
+    <div class="block-head">
+      <p class="label mono">02 — Client &amp; server</p>
+      <h2>Close the window.<br><em>Nothing stops.</em></h2>
+      <p>
+        Scry is two programs. The window draws and takes your keys; a background server does
+        everything that touches disk or runs a process. Close the window and it <b>detaches</b>, like tmux.
+        Reopen Scry, on this Mac or another, and it <b>attaches</b>: the same tabs, terminals with their
+        screens, agent threads and unsaved edits.
+      </p>
+    </div>
+
+    <!-- Interactive detach / attach demo -->
+    <div class="detach" id="detach" data-state="attached">
+      <div class="dt-client">
+        <div class="dt-tag mono">Client · Scry window</div>
+        <div class="pane dt-window">
+          <div class="pane-bar"><span class="lights"><i></i><i></i><i></i></span><span class="pane-name"><b class="ic-claude">✳</b>claude <em>~/code/scry</em></span></div>
+          <div class="dt-screen mono" id="dt-screen" aria-live="polite">
+            <div>› fix the vim text objects</div>
+            <div><span class="g">●</span> Reading src/engine/object.rs</div>
+          </div>
+          <div class="dt-closed mono">
+            <span>window closed</span>
+            <small>the server is still working</small>
+          </div>
+        </div>
+      </div>
+
+      <div class="dt-link" aria-hidden="true">
+        <span class="wire"><i></i><i></i><i></i></span>
+        <span class="dt-link-label mono" id="dt-link-label">attached</span>
+        <span class="dt-link-sub mono">Unix socket · SSH · Tailscale</span>
+      </div>
+
+      <div class="dt-server">
+        <div class="dt-tag mono">Server · scry-server</div>
+        <div class="pane dt-panel">
+          <div class="pane-bar"><span class="pane-name">◇ This Mac</span><span class="mono dim" id="dt-uptime">up 2h 14m</span></div>
+          <ul class="dt-list mono">
+            <li><span class="pulse"></span><b class="ic-claude">✳</b>claude<em id="dt-agent">turn running</em></li>
+            <li><span class="pulse"></span>$ cargo test<em id="dt-tests">watching</em></li>
+            <li><span class="pulse"></span>rust-analyzer<em>ready</em></li>
+            <li><span class="pulse"></span>git watcher<em id="dt-changes">4 changes</em></li>
+            <li><span class="pulse warm"></span>engine.rs<em>unsaved edits</em></li>
+          </ul>
+          <div class="dt-clients mono"><span>clients</span><b id="dt-clients">1 window</b></div>
+        </div>
+      </div>
+
+      <div class="dt-controls">
+        <button class="btn btn-primary" id="dt-toggle" type="button">Close the window</button>
+        <span class="mono dim" id="dt-status">Try it: close the window, then reopen it.</span>
+      </div>
+    </div>
+
+    <!-- Who does what -->
+    <div class="arch">
+      <div class="arch-col">
+        <h3>The window <span class="mono dim">client</span></h3>
+        <p>Everything that has to react to a keystroke at once.</p>
+        <ul class="mono">
+          <li>views, input and layout</li>
+          <li>the editor and vim engine</li>
+          <li>diff layout and drawing</li>
+          <li>terminal rendering and keys</li>
+          <li>agent threads, drawn</li>
+        </ul>
+      </div>
+      <div class="arch-mid mono" aria-hidden="true">
+        <span>framed messages</span>
+        <i></i>
+        <span>⇄</span>
+      </div>
+      <div class="arch-col">
+        <h3>The server <span class="mono dim">scry-server</span></h3>
+        <p>Everything that touches the project's disk or runs a process.</p>
+        <ul class="mono">
+          <li>terminals, with a mirror of each screen</li>
+          <li>ACP agents and their threads</li>
+          <li>language servers</li>
+          <li>git, file watching, file IO</li>
+          <li>unsaved buffers and the tab layout</li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="trio">
+      <div><h3>Typing stays local</h3><p>Edits happen in the window and sync to the server in the background. Latency touches saves, git and language-server replies, never keystrokes.</p></div>
+      <div><h3>Reconnects by itself</h3><p>A heartbeat notices a dead link and reconnects with backoff. Terminals re-attach from the server's snapshot with their screens intact.</p></div>
+      <div><h3>Detach or Stop, your call</h3><p>Closing a tab with running work asks whether to detach or stop it. An idle server with nothing to keep exits on its own.</p></div>
+    </div>
+  </section>
+
+  <!-- ───────────── Remote ───────────── -->
+  <section class="block" id="remote">
+    <div class="split reverse">
+      <div class="block-head">
+        <p class="label mono">03 — Remote</p>
+        <h2>Other machines,<br><em>without the setup.</em></h2>
+        <p>
+          The same server runs on other machines. Open a project over SSH or Tailscale and work as if it
+          were local: Scry uploads its server to the host on first connect, so there's nothing to install
+          by hand. Typing stays in your window, so a slow link delays saves and git, never keystrokes.
+        </p>
+      </div>
+
+      <div class="remote-col">
+      <div class="pane picker" aria-label="Scry's Open Remote picker">
+        <div class="picker-input mono">ssh://build-box/~/code/api<span class="cursor"> </span></div>
+        <ul class="picker-list">
+          <li class="on"><span class="hosticon">◇</span><div><b>build-box</b><em>ssh · ~/code/api</em></div><span class="state mono">uploading server…</span></li>
+          <li><span class="hosticon">◇</span><div><b>This Mac</b><em>local · 3 projects</em></div><span class="state ok mono">● running</span></li>
+          <li><span class="hosticon">◇</span><div><b>studio</b><em>tailscale · ~/code/app</em></div><span class="state ok mono">● 4 terminals</span></li>
+          <li><span class="hosticon">◇</span><div><b>gpu-node</b><em>ssh · ~/models</em></div><span class="state mono dim">detached</span></li>
+        </ul>
+        <div class="picker-foot mono dim"><span>↑↓ select</span><span>↵ open</span><span>esc close</span></div>
+        </div>
+
+      <div class="linux" id="linux-server">
+        <div>
+          <h3>Server for Linux</h3>
+          <p>Over SSH there's nothing to install: Scry uploads the server itself. To reach a Linux box over
+          Tailscale, install the server there and run it as a service.</p>
+        </div>
+        <pre class="mono"><span class="dim"># on the Linux machine (x86_64)</span>
+scry-server install-service</pre>
+        <a class="btn btn-sm btn-primary" href="https://github.com/Mofiqul/scry/releases/latest">Download server for Linux</a>
+      </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ───────────── Vim ───────────── -->
+  <section class="block" id="vim">
+    <div class="split">
+      <div class="block-head">
+        <p class="label mono">04 — Vim</p>
+        <h2>Full vim,<br><em>built in.</em></h2>
+        <p>
+          Normal, Insert, Visual, Visual Line and Visual Block. Counts, operators, registers, and text
+          objects that select exactly what you mean. It ships as a sandboxed WebAssembly extension,
+          so the same API is open to yours.
+        </p>
+        <ul class="keylist mono">
+          <li><span><kbd>v</kbd><kbd>i</kbd><kbd>p</kbd></span>inner paragraph</li>
+          <li><span><kbd>v</kbd><kbd>a</kbd><kbd>{</kbd></span>a block, braces too</li>
+          <li><span><kbd>c</kbd><kbd>i</kbd><kbd>(</kbd></span>change inside parens</li>
+          <li><span><kbd>d</kbd><kbd>i</kbd><kbd>t</kbd></span>delete inside a tag</li>
+          <li><span><kbd>⌃</kbd><kbd>v</kbd></span>visual block</li>
+        </ul>
+      </div>
+
+      <div class="pane vim-pane" aria-label="Animated vim demo">
+        <div class="pane-bar"><span class="lights"><i></i><i></i><i></i></span><span class="pane-name"><b class="ic-rs">R</b>engine.rs</span></div>
+        <pre class="code" id="vim-code"><span class="ln">76</span><span class="k">pub fn</span> <span class="f">block_segment</span>(line: &amp;<span class="t">str</span>, right: <span class="t">Option</span>&lt;<span class="t">usize</span>&gt;) {
+<span class="ln">77</span>    <span class="k">let</span> start = line.<span class="f">char_indices</span>().<span class="f">nth</span>(left)?.<span class="n">0</span>;
+<span class="ln">78</span>    <span class="k">let</span> end = <span class="k">match</span> right {
+<span class="ln">79</span>        <span class="t">Some</span>(right) =&gt; <span class="f">byte_of_char</span>(line, right + <span class="n">1</span>),
+<span class="ln">80</span>        <span class="t">None</span> =&gt; line.<span class="f">len</span>(),
+<span class="ln">81</span>    };
+<span class="ln">82</span>    <span class="t">Some</span>(start..end.<span class="f">max</span>(start))
+<span class="ln">83</span>}</pre>
+        <div class="vim-foot">
+          <span class="badge" id="vim-mode">NORMAL</span>
+          <span class="keys mono" id="vim-keys"></span>
+          <span class="right mono dim" id="vim-desc"></span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ───────────── Features ───────────── -->
+  <section class="block" id="features">
+    <div class="block-head center">
+      <p class="label mono">05 — Everything else</p>
+      <h2>Everything you need.<br><em>Nothing you don't.</em></h2>
+    </div>
+    <div class="grid">
+      <article class="card">
+        <div class="viz cpu" aria-hidden="true">
+          <div class="bars"><i style="--h:6%"></i><i style="--h:4%"></i><i style="--h:3%"></i><i style="--h:2%"></i><i style="--h:2%"></i><i style="--h:1%"></i><i style="--h:1%"></i><i style="--h:1%"></i><i style="--h:1%"></i><i style="--h:1%"></i></div>
+          <span class="mono">scry · 0.0% CPU</span>
+        </div>
+        <h3>Native and fast</h3>
+        <p>Drawn on the GPU with Metal through GPUI. No browser, no web stack, no Electron.</p>
+      </article>
+      <article class="card">
+        <div class="viz panes" aria-hidden="true">
+          <div class="p"><span class="mono">$ cargo test</span></div>
+          <div class="p"><span class="mono">✳ claude</span></div>
+          <div class="p wide"><span class="mono">$ npm run dev</span></div>
+        </div>
+        <h3>Terminals in tabs and panes</h3>
+        <p>tmux-style splits on Ghostty's terminal core. Reattached terminals come back as they were.</p>
+      </article>
+      <article class="card">
+        <div class="viz lsp mono" aria-hidden="true">
+          <div><span class="ok">●</span> rust-analyzer</div>
+          <div><span class="ok">●</span> typescript-language-server</div>
+          <div><span class="ok">●</span> pyright</div>
+          <div class="dim">found on this machine</div>
+        </div>
+        <h3>The language servers you have</h3>
+        <p>Scry finds the language servers already installed on your machine or on PATH. Nothing extra to download.</p>
+      </article>
+      <article class="card">
+        <div class="viz viz-keys" aria-hidden="true">
+          <span><kbd>⌘</kbd><kbd>P</kbd></span><span><kbd>⌘</kbd><kbd>B</kbd></span><span><kbd>F12</kbd></span>
+          <span><kbd>F2</kbd></span><span><kbd>⌘</kbd><kbd>.</kbd></span><span><kbd>⌃</kbd><kbd>⇧</kbd><kbd>G</kbd></span>
+        </div>
+        <h3>Shortcuts you already know</h3>
+        <p>The standard editor shortcuts out of the box, a theme picker, and themes you can import.</p>
+      </article>
+      <article class="card">
+        <div class="viz toml mono" aria-hidden="true">
+<span class="dim"># extensions/vim/extension.toml</span>
+id = <span class="s">"vim"</span>
+client = <span class="s">"vim.wasm"</span>
+surfaces = [<span class="s">"file-editor"</span>, <span class="s">"diff-view"</span>]</div>
+        <h3>WebAssembly extensions</h3>
+        <p>Sandboxed components with Scry's own API, idle when you aren't typing.</p>
+      </article>
+      <article class="card">
+        <div class="viz persist mono" aria-hidden="true">
+          <div class="dim">[Connection lost. Reconnecting…]</div>
+          <div class="dim">retry in 1s · 2s · 4s …</div>
+          <div><span class="ok">●</span> reattached · screen restored</div>
+        </div>
+        <h3>Survives flaky links</h3>
+        <p>Heartbeats, backoff and flow control. A dropped connection picks up where it left off.</p>
+      </article>
+    </div>
+  </section>
+
+  <!-- ───────────── Built with ───────────── -->
+  <section class="block built">
+    <p class="label mono center">Standing on open source</p>
+    <ul class="tags mono">
+      <li><a href="https://www.gpui.rs/">GPUI</a></li>
+      <li><a href="https://github.com/longbridge/gpui-component">GPUI Kit</a></li>
+      <li><a href="https://ghostty.org/">libghostty-vt</a></li>
+      <li><a href="https://github.com/wezterm/wezterm/tree/main/pty">portable-pty</a></li>
+      <li><a href="https://agentclientprotocol.com">Agent Client Protocol</a></li>
+      <li><a href="https://wasmtime.dev/">wasmtime</a></li>
+      <li><a href="https://tree-sitter.github.io/">tree-sitter</a></li>
+      <li><a href="https://github.com/pascalkuthe/imara-diff">imara-diff</a></li>
+    </ul>
+  </section>
+
+  <!-- ───────────── Final CTA ───────────── -->
+  <section class="final">
+    <img src="assets/icon.png" width="88" height="88" alt="" loading="lazy">
+    <h2>Light editor.<br><em>Heavy lifting.</em></h2>
+    <p>Let your agents write the code. Read, review and ship it in Scry.</p>
+    <div class="cta-row center">
+      <a class="btn btn-primary" href="https://github.com/Mofiqul/scry/releases/latest">Download for macOS</a>
+      <a class="btn btn-ghost" href="https://github.com/Mofiqul/scry/releases/latest">Server for Linux</a>
+      <a class="btn btn-ghost" href="https://github.com/Mofiqul/scry">Star on GitHub</a>
+    </div>
+  </section>
+
+</main>
+
+<footer class="footer">
+  <div class="frame footer-inner mono">
+    <span class="brand-sm"><img src="assets/icon.png" width="18" height="18" alt="">Scry</span>
+    <span class="dim">macOS · Apple Silicon</span>
+    <a href="https://github.com/Mofiqul/scry">GitHub</a>
+    <a href="https://github.com/Mofiqul/scry/releases">Releases</a>
+  </div>
+</footer>
+
+</body>
+</html>

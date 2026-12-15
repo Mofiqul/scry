@@ -20,6 +20,7 @@ use crate::tab_strip::{TabInfo, TabStrip};
 use crate::icons::{self, icon};
 use crate::settings::Fonts;
 use crate::theme::Theme;
+use crate::theme_picker::{ThemePicker, ThemePickerEvent};
 
 /// Height of the title bar (it holds the tabs), 40 px; the traffic lights are centred
 /// in it.
@@ -45,9 +46,11 @@ pub struct Workspace {
     server_picker: Option<Entity<ServerPicker>>,
     /// The project switcher's list (spec 4.5), while it's showing.
     project_switcher: Option<Entity<ProjectSwitcher>>,
-    /// The left pane tabs' raised background: the pill it's at, and its slide there (spec 4.9).
-    left_tab_at: Option<usize>,
-    left_tab_glide: Option<(f32, crate::motion::Motion)>,
+    /// The colour theme picker (spec 4.2), while open.
+    theme_picker: Option<Entity<ThemePicker>>,
+    /// The side pane tabs' raised background: the pill it's at, and its slide there (spec 4.9).
+    side_tab_at: Option<usize>,
+    side_tab_glide: Option<(f32, crate::motion::Motion)>,
     /// The agent panel's tabs scroll like the project's; the active one is brought into view.
     agent_tabs_scroll: gpui::ScrollHandle,
     agent_tab_shown: std::cell::Cell<Option<usize>>,
@@ -58,7 +61,7 @@ impl Workspace {
     pub fn new(keep_session: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         // Follow the OS light/dark appearance.
         cx.observe_window_appearance(window, |_, window, cx| {
-            Theme::for_appearance(window.appearance()).install(cx);
+            crate::theme::install_chosen(window.appearance(), cx);
             cx.notify();
         })
         .detach();
@@ -102,8 +105,9 @@ impl Workspace {
             connecting: Default::default(),
             server_picker: None,
             project_switcher: None,
-            left_tab_at: None,
-            left_tab_glide: None,
+            theme_picker: None,
+            side_tab_at: None,
+            side_tab_glide: None,
             agent_tabs_scroll: gpui::ScrollHandle::new(),
             agent_tab_shown: Default::default(),
         }
@@ -176,14 +180,15 @@ impl Workspace {
 
     /// Settings were reloaded from config.toml: redraw with them and say so in the status bar.
     pub fn config_reloaded(&mut self, error: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        // Fonts may have changed: GPUI Kit's editor reads them from its theme.
-        Theme::get(cx).clone().install(cx);
+        // The theme may have changed, and fonts: GPUI Kit's editor reads them from its theme.
+        crate::theme::install_chosen(window.appearance(), cx);
         window.refresh();
         // Panes are cached views: make each one redraw with the new fonts and settings.
         for project in self.projects.clone() {
             project.update(cx, |p, cx| p.settings_changed(window, cx));
         }
         let warning = cx.global::<crate::settings::Settings>().font_warning.clone();
+        let warning = warning.or_else(|| crate::theme::Themes::summary(cx));
         let (text, is_error) = match (error, warning) {
             (Some(error), _) => (format!("config.toml not applied: {error}"), true),
             (None, Some(warning)) => (format!("Reloaded config.toml, but {warning}"), true),
@@ -219,7 +224,6 @@ impl Workspace {
                 ProjectInfo {
                     name: p.backend.name(),
                     host: p.backend.host().map(str::to_string),
-                    path: p.backend.root().to_string_lossy().into_owned(),
                     branch: p.branch(),
                     changes: p.change_count,
                     activity: p.has_unseen_activity,
@@ -268,6 +272,64 @@ impl Workspace {
         }
     }
 
+    // MARK: Theme picker (spec 4.2)
+
+    fn open_theme_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.theme_picker.is_some() {
+            return;
+        }
+        let themes = match cx.try_global::<crate::theme::Themes>() {
+            Some(themes) => themes.set.names(),
+            None => scry_core::theme::ThemeSet::builtin().names(),
+        };
+        let current = Theme::get(cx).name.clone();
+        let picker = cx.new(|cx| ThemePicker::new(themes, current, cx));
+        cx.subscribe_in(&picker, window, Self::on_theme_picker_event).detach();
+        picker.update(cx, |p, cx| p.focus(window, cx));
+        self.theme_picker = Some(picker);
+        cx.notify();
+    }
+
+    fn on_theme_picker_event(&mut self, _: &Entity<ThemePicker>, event: &ThemePickerEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            ThemePickerEvent::Preview(name) => {
+                if crate::theme::install_named(name, cx) {
+                    self.redraw_in_new_theme(window, cx);
+                }
+            }
+            ThemePickerEvent::Confirm { name, dark } => {
+                crate::theme::install_named(name, cx);
+                self.redraw_in_new_theme(window, cx);
+                // The config watcher then reloads it, which installs the same theme.
+                let os_dark = matches!(window.appearance(), gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark);
+                if let Err(error) = scry_core::config::Config::save_theme(name, *dark, os_dark) {
+                    self.show_message(format!("Couldn't save the theme to config.toml: {error}"), true, cx);
+                }
+                self.close_theme_picker(window, cx);
+            }
+            ThemePickerEvent::Dismiss => {
+                crate::theme::install_chosen(window.appearance(), cx);
+                self.redraw_in_new_theme(window, cx);
+                self.close_theme_picker(window, cx);
+            }
+        }
+    }
+
+    fn close_theme_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.theme_picker = None;
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    /// Every view redraws in the theme just installed.
+    fn redraw_in_new_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.refresh();
+        for project in self.projects.clone() {
+            project.update(cx, |p, cx| p.theme_changed(cx));
+        }
+        cx.notify();
+    }
+
     // MARK: Project switcher (spec 4.5)
 
     /// The round button: shows (or hides) the list of projects.
@@ -308,10 +370,6 @@ impl Workspace {
                 self.close_switcher(window, cx);
             }
             ProjectSwitcherEvent::Close(index) => self.close(index, window, cx),
-            ProjectSwitcherEvent::Open(location) => {
-                self.close_switcher(window, cx);
-                self.open_location(location, None, window, cx);
-            }
             ProjectSwitcherEvent::OpenFolder => {
                 self.close_switcher(window, cx);
                 self.prompt_open(window, cx);
@@ -549,6 +607,30 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The local daemon is from an older build of Scry, with work running on it (an idle one
+    /// was replaced at startup): offers to restart it so this build's server code runs. On
+    /// Restart, the link starts a new daemon and the projects reconnect to it.
+    pub fn offer_server_restart(&mut self, outdated: &crate::hosts::OutdatedServer, window: &mut Window, cx: &mut Context<Self>) {
+        let detail = format!(
+            "It keeps running when Scry quits, so it still has the old build's code (fixes to terminals, language servers and agents aren't in it). Restarting it: {}",
+            outdated.consequences()
+        );
+        let answer = window.prompt(PromptLevel::Warning, "The Scry server is from an older build", Some(&detail), &["Restart Server", "Not Now"], cx);
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await.ok() != Some(0) {
+                return;
+            }
+            this.update(cx, |this, cx| {
+                let Some(link) = cx.try_global::<Hosts>().and_then(|h| h.local.clone()) else { return };
+                // The layout goes to disk with the old daemon, and the new one reads it.
+                this.save_now(cx);
+                link.connection().notify(scry_proto::Request::Shutdown);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// Quit Server (client-server.md 5.2): stops the daemon, and with it every terminal and the
     /// unsaved buffers it kept, then quits. Asks first.
     fn quit_server(&mut self, _: &QuitServer, window: &mut Window, cx: &mut Context<Self>) {
@@ -630,8 +712,8 @@ impl Workspace {
     /// detach (keep them for later) or stop them (client-server.md 5.2).
     pub fn close(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(project) = self.projects.get(index).cloned() else { return };
-        let (terminals, unsaved) = project.read(cx).work_in_progress(cx);
-        if !project.read(cx).backend.can_detach() || (terminals == 0 && unsaved == 0) {
+        let (terminals, unsaved, agents) = project.read(cx).work_in_progress(cx);
+        if !project.read(cx).backend.can_detach() || (terminals == 0 && unsaved == 0 && agents == 0) {
             // Nothing to keep (or no server to keep it on): close for good.
             self.remove_project(&project, true, cx);
             return;
@@ -643,6 +725,9 @@ impl Workspace {
         }
         if unsaved > 0 {
             parts.push(format!("{} unsaved changes", plural(unsaved, "file has", "files have")));
+        }
+        if agents > 0 {
+            parts.push(format!("{} working", plural(agents, "agent is", "agents are")));
         }
         let detail = format!(
             "{}. Detach to keep them on the server: opening the folder again brings them back.",
@@ -778,24 +863,25 @@ impl Focusable for Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::frame_counter::rendered("Workspace");
         let theme = Theme::get(cx).clone();
-        // The left pane tabs' raised background slides to the shown view, and the title bar
+        // The side pane tabs' raised background slides to the shown view, and the title bar
         // follows a side pane growing or shrinking (spec 4.9).
         if let Some(project) = self.active_project() {
             let project = project.read(cx);
             let at = if project.left_view == LeftView::Explorer { 0 } else { 1 };
-            if self.left_tab_glide.as_ref().is_some_and(|(_, motion)| motion.done()) {
-                self.left_tab_glide = None;
+            if self.side_tab_glide.as_ref().is_some_and(|(_, motion)| motion.done()) {
+                self.side_tab_glide = None;
             }
             if crate::motion::enabled(cx)
-                && let Some(previous) = self.left_tab_at
+                && let Some(previous) = self.side_tab_at
                 && previous != at
             {
-                let drawn = previous as f32 + left_glide_left(self.left_tab_glide.as_ref());
-                self.left_tab_glide = Some((drawn - at as f32, crate::motion::Motion::new(crate::motion::TAB)));
+                let drawn = previous as f32 + side_glide_left(self.side_tab_glide.as_ref());
+                self.side_tab_glide = Some((drawn - at as f32, crate::motion::Motion::new(crate::motion::TAB)));
             }
-            self.left_tab_at = Some(at);
-            if self.left_tab_glide.is_some() || project.side_motion_running() {
+            self.side_tab_at = Some(at);
+            if self.side_tab_glide.is_some() || project.side_motion_running() {
                 window.request_animation_frame();
             }
         }
@@ -805,9 +891,15 @@ impl Render for Workspace {
             None => self.render_empty(&theme, cx).into_any_element(),
         };
 
+        // The extensions that are on: their key bindings require their flags (spec 13.4).
+        let mut key_context = String::from("Workspace");
+        for flag in crate::extensions::Extensions::context_flags(cx) {
+            key_context.push(' ');
+            key_context.push_str(&flag);
+        }
         div()
             .id("workspace")
-            .key_context("Workspace")
+            .key_context(key_context.as_str())
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::quit_server))
             .on_action(cx.listener(Self::open_remote))
@@ -828,6 +920,7 @@ impl Render for Workspace {
                 this.activate_space(last, window, cx)
             }))
             .on_action(cx.listener(|this, _: &NewTab, window, cx| this.new_tab(window, cx)))
+            .on_action(cx.listener(|this, _: &SelectColorTheme, window, cx| this.open_theme_picker(window, cx)))
             .on_action(cx.listener(Self::on_next_project))
             .on_action(cx.listener(Self::on_previous_project))
             .on_action(cx.listener(Self::on_toggle_files))
@@ -860,6 +953,14 @@ impl Render for Workspace {
                     let id = p.active_group();
                     p.toggle_zoom(id, cx);
                 })
+            }))
+            .on_action(cx.listener(|this, _: &ToggleFloatPane, window, cx| {
+                if let Some(project) = this.active_project().cloned() {
+                    project.update(cx, |p, cx| {
+                        let id = p.active_group();
+                        p.toggle_float(id, window, cx);
+                    });
+                }
             }))
             .on_action(cx.listener(|this, _: &ClearTerminal, _, cx| this.with_active(cx, |p, cx| p.clear_terminal(cx))))
             .on_action(cx.listener(|this, _: &SplitRight, window, cx| this.split(Axis::Row, window, cx)))
@@ -909,6 +1010,13 @@ impl Render for Workspace {
             .when_some(self.project_switcher.clone(), |d, switcher| {
                 d.child(gpui::deferred(div().absolute().top(px(TITLE_BAR_HEIGHT + 2.)).left(px(TRAFFIC_LIGHT_SPACE)).child(switcher)).with_priority(2))
             })
+            // Where Quick Open shows.
+            .when_some(self.theme_picker.clone(), |d, picker| {
+                d.child(
+                    gpui::deferred(div().absolute().top(px(TITLE_BAR_HEIGHT + 4.)).left_0().right_0().flex().justify_center().child(picker))
+                        .with_priority(2),
+                )
+            })
     }
 }
 
@@ -916,24 +1024,31 @@ impl Workspace {
     fn render_title_bar(&self, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let width = f32::from(window.viewport_size().width);
         let active = self.active_project().map(|p| p.read(cx));
-        // Above the left pane while it's shown: its tabs, and the project's tabs after it (4.4).
-        // The part above the left pane follows its drawn width (it grows and shrinks, spec 4.9).
-        let left = active.map(|p| (p.files_drawn(width), p.files_width(), p.left_view)).filter(|(drawn, _, _)| *drawn > 0.5);
+        // The side pane at the right, as drawn now (it grows and shrinks, spec 4.9): the part of
+        // the title bar above it, with its tabs, follows it (4.4).
+        let side = active.map(|p| (p.files_drawn(width), p.files_width(), p.left_view)).filter(|(drawn, _, _)| *drawn > 0.5);
         let (files_on, agent_on) = active.map(|p| (p.show_files, p.show_agent)).unwrap_or((true, true));
         let agent = active.map(|p| (p.agent_drawn_now(width), p.agent_panel.clone())).filter(|(drawn, _)| *drawn > 0.5);
         // Another project's repository changed in the background.
         let activity = self.projects.iter().any(|p| p.read(cx).has_unseen_activity);
         let switcher_open = self.project_switcher.is_some();
 
-        // The project switcher's round button, an icon alone (spec 4.5).
+        // The project switcher's pill button: its icon and the active project's server (spec 4.5).
+        let server: gpui::SharedString = match active.and_then(|p| p.backend.host()) {
+            None => "This Mac".into(),
+            Some(host) => crate::hosts::Location::host_label(host).to_string().into(),
+        };
+        let label_width = switcher_label_width(&server, window, cx);
         let switcher = div()
             .id("project-switcher-button")
             .relative()
             .flex()
             .flex_none()
             .items_center()
-            .justify_center()
-            .size(px(TITLE_BUTTON))
+            .gap(px(SWITCHER_GAP))
+            .h(px(TITLE_BUTTON))
+            .pl(px(SWITCHER_PAD_LEFT))
+            .pr(px(SWITCHER_PAD_RIGHT))
             .mr(px(crate::card_tabs::END_PADDING))
             .rounded_full()
             .border_1()
@@ -942,6 +1057,15 @@ impl Workspace {
             .when(switcher_open, |d| d.bg(theme.button_hover_bg))
             .hover(|s| s.bg(theme.button_hover_bg))
             .child(icon(icons::LAYERS, 16.).text_color(if switcher_open { theme.foreground } else { theme.description }))
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(label_width))
+                    .truncate()
+                    .text_size(px(SWITCHER_TEXT))
+                    .text_color(if switcher_open { theme.foreground } else { theme.description })
+                    .child(server),
+            )
             .when(activity, |d| {
                 d.child(div().absolute().top(px(-1.)).right(px(-1.)).child(icon(icons::CIRCLE_FILLED, 8.).text_color(theme.focus_border)))
             })
@@ -957,45 +1081,16 @@ impl Workspace {
             .bg(theme.title_bar)
             // The tabs' bar border (spec 4.5); the active tab covers it.
             .child(crate::card_tabs::bottom_border(theme))
-            .child({
-                // The traffic lights, toggle left pane and the project switcher (spec 4.4), then
-                // the left pane's tabs when it's shown, in a part as wide as the pane.
-                let toggle = title_button(theme, "toggle-files",
-                    if files_on { icons::LAYOUT_SIDEBAR_LEFT } else { icons::LAYOUT_SIDEBAR_LEFT_OFF }, files_on,
-                    cx.listener(|this, _, window, cx| this.with_active(cx, |p, cx| p.toggle_files(window, cx))));
-                let lead = div()
+            // The traffic lights and the project switcher (spec 4.4).
+            .child(
+                div()
                     .flex()
                     .flex_none()
                     .items_center()
                     .h_full()
                     .child(window_drag_area(div().flex_none().w(px(TRAFFIC_LIGHT_SPACE)).h_full()))
-                    .child(toggle)
-                    .child(div().w(px(4.)))
-                    .child(switcher);
-                match left {
-                    // As wide as the pane, never narrower than the buttons (so it meets the bare
-                    // buttons seamlessly as the pane closes); its tabs fade with the pane.
-                    Some((drawn, files_width, view)) => div()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .h_full()
-                        .map(|d| {
-                            if (drawn - files_width).abs() < 0.5 {
-                                // Settled: at least the pane's width, more if its tabs need it.
-                                d.min_w(px(files_width + 1.))
-                            } else {
-                                d.w(px((drawn + 1.).max(LEAD_WIDTH))).overflow_hidden()
-                            }
-                        })
-                        .border_r_1()
-                        .border_color(theme.card_border)
-                        .child(lead)
-                        .child(div().flex_none().opacity((drawn / files_width).clamp(0., 1.)).child(self.render_left_tabs(view, theme, cx)))
-                        .child(window_drag_area(div().flex_1().h_full())),
-                    None => lead,
-                }
-            })
+                    .child(switcher),
+            )
             // It fills the bar up to the buttons; its empty end moves the window.
             .child(self.tab_strip.clone())
             // A debug build running beside the installed app (developing Scry with Scry).
@@ -1007,13 +1102,14 @@ impl Workspace {
                         .px_1p5()
                         .rounded_full()
                         .bg(theme.mode_visual)
-                        .text_color(gpui::white())
+                        .text_color(theme.on_accent)
                         .text_size(px(10.))
                         .font_weight(gpui::FontWeight::BOLD)
                         .child("DEV"),
                 )
             })
-            .child({
+            // The agent panel's toggle and tabs, while it can be opened (spec Article 14).
+            .when(crate::agent_panel::AGENT_PANEL, |d| d.child({
                 let toggle = title_button(theme, "toggle-agent",
                     if agent_on { icons::LAYOUT_SIDEBAR_RIGHT } else { icons::LAYOUT_SIDEBAR_RIGHT_OFF }, agent_on,
                     cx.listener(|this, _, window, cx| this.with_active(cx, |p, cx| p.toggle_agent(window, cx))));
@@ -1034,6 +1130,36 @@ impl Workspace {
                         .border_color(theme.card_border)
                         .children(self.render_agent_tabs(&panel, theme, cx))
                         .child(window_drag_area(div().flex_1().min_w(px(4.)).h_full()))
+                        .child(toggle)
+                        .into_any_element(),
+                    None => div().flex().flex_none().pr_2().child(toggle).into_any_element(),
+                }
+            }))
+            // Above the side pane while it's shown: its tabs (6.1), then toggle side pane (4.4).
+            .child({
+                let toggle = title_button(theme, "toggle-files",
+                    if files_on { icons::LAYOUT_SIDEBAR_RIGHT } else { icons::LAYOUT_SIDEBAR_RIGHT_OFF }, files_on,
+                    cx.listener(|this, _, window, cx| this.with_active(cx, |p, cx| p.toggle_files(window, cx))));
+                match side {
+                    // As wide as the pane, starting with its 1 px line, never narrower than its
+                    // tabs and button; the tabs fade with the pane.
+                    Some((drawn, files_width, view)) => div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .h_full()
+                        .map(|d| {
+                            if (drawn - files_width).abs() < 0.5 {
+                                d.min_w(px(files_width + 1.))
+                            } else {
+                                d.w(px((drawn + 1.).max(SIDE_PART_MIN))).overflow_hidden()
+                            }
+                        })
+                        .pr_2()
+                        .border_l_1()
+                        .border_color(theme.card_border)
+                        .child(div().flex_none().opacity((drawn / files_width).clamp(0., 1.)).child(self.render_side_tabs(view, theme, cx)))
+                        .child(window_drag_area(div().flex_1().h_full()))
                         .child(toggle)
                         .into_any_element(),
                     None => div().flex().flex_none().pr_2().child(toggle).into_any_element(),
@@ -1164,13 +1290,13 @@ impl Workspace {
             .into_any_element())
     }
 
-    /// The left pane's Explorer / Source Control tabs (spec 6.1): a small pill group of icons.
-    fn render_left_tabs(&self, view: LeftView, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The side pane's Explorer / Source Control tabs (spec 6.1): a small pill group of icons.
+    fn render_side_tabs(&self, view: LeftView, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let tab = |index: usize, glyph: &'static str, tab_view: LeftView, cx: &mut Context<Self>| {
             let active = view == tab_view;
             let fg = if active { theme.tab_active_fg } else { theme.tab_inactive_fg };
-            crate::card_tabs::pill(("left-tab", index), active, false, theme)
-                .w(px(LEFT_PILL))
+            crate::card_tabs::pill(("side-tab", index), active, false, theme)
+                .w(px(SIDE_PILL))
                 .justify_center()
                 .px(px(8.))
                 .child(icon(glyph, 16.).text_color(fg))
@@ -1181,12 +1307,12 @@ impl Workspace {
                 }))
         };
         // The raised background, drawn once behind the pills so it slides between them (4.9).
-        let at = if view == LeftView::Explorer { 0. } else { 1. } + left_glide_left(self.left_tab_glide.as_ref());
+        let at = if view == LeftView::Explorer { 0. } else { 1. } + side_glide_left(self.side_tab_glide.as_ref());
         let raised = div()
             .absolute()
             .top(px(crate::card_tabs::TRACK_PAD))
-            .left(px(crate::card_tabs::TRACK_PAD + at * (LEFT_PILL + 2.)))
-            .w(px(LEFT_PILL))
+            .left(px(crate::card_tabs::TRACK_PAD + at * (SIDE_PILL + 2.)))
+            .w(px(SIDE_PILL))
             .h(px(crate::card_tabs::PILL_HEIGHT))
             .rounded_full()
             .bg(theme.tab_pill_bg)
@@ -1217,7 +1343,7 @@ impl Workspace {
                     .py_1()
                     .rounded_md()
                     .bg(theme.focus_border)
-                    .text_color(gpui::white())
+                    .text_color(theme.on_accent)
                     .cursor_pointer()
                     .child("Open Folder…  ⌘O")
                     .on_click(cx.listener(|this, _, window, cx| this.prompt_open(window, cx))),
@@ -1257,15 +1383,32 @@ fn title_button(
         .on_click(on_click)
 }
 
-/// A left pane tab's width: a 16 px icon and 8 px each side.
-const LEFT_PILL: f32 = 32.0;
-/// The buttons at the title bar's left: the traffic lights, toggle left pane, the switcher.
-const LEAD_WIDTH: f32 = TRAFFIC_LIGHT_SPACE + TITLE_BUTTON + 4.0 + TITLE_BUTTON + crate::card_tabs::END_PADDING;
+/// The project switcher pill: its padding, gap and server name's text.
+const SWITCHER_PAD_LEFT: f32 = 8.0;
+const SWITCHER_PAD_RIGHT: f32 = 12.0;
+const SWITCHER_GAP: f32 = 6.0;
+const SWITCHER_TEXT: f32 = 12.0;
+/// A longer server name is cut short with `…`.
+const SWITCHER_MAX_LABEL: f32 = 140.0;
+
+/// The server name's width in the switcher pill, up to its most.
+fn switcher_label_width(label: &gpui::SharedString, window: &Window, cx: &gpui::App) -> f32 {
+    let font = gpui::font(Fonts::get(cx).ui.clone());
+    let run = gpui::TextRun { len: label.len(), font, color: gpui::black(), background_color: None, underline: None, strikethrough: None };
+    let line = window.text_system().shape_line(label.clone(), px(SWITCHER_TEXT), &[run], None);
+    (f32::from(line.width) + 1.0).ceil().min(SWITCHER_MAX_LABEL)
+}
 /// The title bar's round buttons: as tall as the tabs' track (spec 4.4).
 const TITLE_BUTTON: f32 = 32.0;
+/// A side pane tab's width: a 16 px icon and 8 px each side.
+const SIDE_PILL: f32 = 32.0;
+/// The part of the title bar above the side pane, at its narrowest while the pane slides: the
+/// tabs' track (two pills, 2 px apart, in its padding) and the toggle, with their spacing.
+const SIDE_PART_MIN: f32 =
+    1.0 + crate::card_tabs::END_PADDING + 2.0 * crate::card_tabs::TRACK_PAD + 2.0 * SIDE_PILL + 2.0 + TITLE_BUTTON + 8.0;
 
-/// What's left of the left tabs' slide: its offset (in pills) scaled by the part still to go.
-fn left_glide_left(glide: Option<&(f32, crate::motion::Motion)>) -> f32 {
+/// What's left of the side tabs' slide: its offset (in pills) scaled by the part still to go.
+fn side_glide_left(glide: Option<&(f32, crate::motion::Motion)>) -> f32 {
     glide.map_or(0.0, |(offset, motion)| offset * (1.0 - motion.progress()))
 }
 

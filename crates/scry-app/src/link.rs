@@ -62,7 +62,8 @@ impl Link {
         let welcome = &connection.welcome;
         let link = Arc::new(Link {
             connect: Box::new(connect),
-            restored_terminals: Mutex::new(welcome.terminals.clone()),
+            // An agent's terminals show in its thread, not as tabs (4.9).
+            restored_terminals: Mutex::new(welcome.terminals.iter().filter(|t| t.thread.is_none()).cloned().collect()),
             restored_buffers: Mutex::new(welcome.buffers.iter().map(|b| (b.path.clone(), b.text.clone())).collect()),
             current: Mutex::new(connection.clone()),
             state: Mutex::new(LinkState::Connected),
@@ -178,7 +179,7 @@ impl Link {
 
     /// A project tab detached: its terminals and unsaved text wait for the folder to reopen.
     pub fn keep_for_later(&self, root: &Path, terminals: Vec<u64>, buffers: Vec<(PathBuf, String)>) {
-        self.restored_terminals.lock().unwrap().extend(terminals.into_iter().map(|id| TerminalInfo { id, root: root.to_path_buf() }));
+        self.restored_terminals.lock().unwrap().extend(terminals.into_iter().map(|id| TerminalInfo { id, root: root.to_path_buf(), thread: None }));
         self.restored_buffers.lock().unwrap().extend(buffers);
     }
 }

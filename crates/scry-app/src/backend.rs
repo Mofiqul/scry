@@ -15,7 +15,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use futures::channel::mpsc::{UnboundedReceiver, unbounded};
 use futures::StreamExt as _;
@@ -25,10 +25,10 @@ use scry_core::graph::{self, Commit};
 use scry_core::lsp::{Client, Locator, Resolution, ServerEvent, ServerSpec, servers};
 use scry_core::pty::Pty;
 use scry_core::{Change, CommitOptions, Contents, FileEntry, Head, LspServerConfig, RepoWatcher, Repository, Side, Status, WatchEvent};
-use scry_proto::{Opened, Request};
+use scry_proto::{Opened, Request, ThreadSnapshot};
 use serde::de::DeserializeOwned;
 
-use crate::connection::{CLOSED, Connection, LspReader, LspWriter, TerminalUpdate};
+use crate::connection::{CLOSED, Connection, LspReader, LspWriter, TerminalUpdate, ThreadNotice, ThreadUpdate};
 use crate::hosts::{Hosts, Location};
 use crate::link::Link;
 
@@ -36,7 +36,13 @@ use crate::link::Link;
 /// kill. A local one dies when dropped; a server's keeps running until killed (4.7).
 pub enum TerminalChannel {
     Local(Pty),
-    Remote { connection: Arc<Connection>, id: u64, process: Arc<Mutex<(Option<String>, Option<PathBuf>)>> },
+    Remote {
+        connection: Arc<Connection>,
+        id: u64,
+        process: Arc<Mutex<(Option<String>, Option<PathBuf>)>>,
+        /// The grid (columns, rows) the server's snapshot is laid out for (older servers don't say).
+        snapshot_size: Option<(u16, u16)>,
+    },
 }
 
 impl TerminalChannel {
@@ -44,6 +50,14 @@ impl TerminalChannel {
         match self {
             TerminalChannel::Local(pty) => pty.write(bytes),
             TerminalChannel::Remote { connection, id, .. } => connection.send(scry_proto::Frame::Terminal { id: *id, data: bytes.to_vec() }),
+        }
+    }
+
+    /// The grid the attach snapshot is laid out for: replay it into an engine of this size.
+    pub fn snapshot_size(&self) -> Option<(u16, u16)> {
+        match self {
+            TerminalChannel::Local(_) => None,
+            TerminalChannel::Remote { snapshot_size, .. } => *snapshot_size,
         }
     }
 
@@ -429,6 +443,18 @@ impl Backend {
         }
     }
 
+    /// The newest file in `dir` (`~` for the project machine's home) with extension `ext` changed
+    /// since `since_ms`, and when: an agent's plan file (spec 12.7).
+    pub fn newest_file(&self, dir: PathBuf, ext: String, since_ms: u64) -> Task<Option<(PathBuf, u64)>> {
+        match self.connection() {
+            None => self.inner.executor.spawn(async move { file_ops::newest_file(&dir, &ext, since_ms) }),
+            Some(connection) => {
+                let reply = connection.request(Request::NewestFile { dir, ext, since_ms });
+                self.inner.executor.spawn(async move { decode(reply.await.unwrap_or_else(|_| Err(CLOSED.into()))).unwrap_or(None) })
+            }
+        }
+    }
+
     /// Whether a repo-relative or absolute path is a file. Synchronous.
     pub fn is_file(&self, path: impl AsRef<Path>) -> bool {
         let path = self.root().join(path);
@@ -507,16 +533,17 @@ impl Backend {
         self.link().and_then(|link| link.take_buffer(path))
     }
 
-    /// Tells the server a file's latest unsaved text.
+    /// Tells the server a file's latest unsaved text (in-process: the app's own server, so its
+    /// agents read it too, client-server.md 4.9).
     pub fn buffer_update(&self, path: &Path, text: String) {
-        if let Some(connection) = self.connection() {
+        if let Ok(connection) = self.threads() {
             connection.notify(Request::BufferUpdate { path: path.to_path_buf(), text });
         }
     }
 
     /// Tells the server a file has no unsaved changes any more.
     pub fn buffer_clean(&self, path: &Path) {
-        if let Some(connection) = self.connection() {
+        if let Ok(connection) = self.threads() {
             connection.notify(Request::BufferClean { path: path.to_path_buf() });
         }
     }
@@ -584,12 +611,25 @@ impl Backend {
     /// screen and scrollback (4.7).
     pub fn attach_terminal(&self, id: u64) -> Result<(TerminalChannel, UnboundedReceiver<TerminalOutput>), String> {
         let connection = self.connection().ok_or("Only a server's terminals can be attached")?;
+        self.attach_terminal_on(connection, id)
+    }
+
+    /// Attaches to the terminal an agent's command runs in (spec 14.2), on the server its
+    /// threads run on (the app's in-process one with no daemon).
+    pub fn attach_agent_terminal(&self, id: u64) -> Result<(TerminalChannel, UnboundedReceiver<TerminalOutput>), String> {
+        self.attach_terminal_on(self.threads()?, id)
+    }
+
+    fn attach_terminal_on(&self, connection: Arc<Connection>, id: u64) -> Result<(TerminalChannel, UnboundedReceiver<TerminalOutput>), String> {
         let (updates_tx, mut updates) = unbounded();
         connection.route_terminal(id, updates_tx);
-        if let Err(e) = self.blocking::<()>(&connection, Request::TerminalAttach { id }) {
-            connection.unroute_terminal(id);
-            return Err(e);
-        }
+        let snapshot_size = match self.blocking::<Option<(u16, u16)>>(&connection, Request::TerminalAttach { id }) {
+            Ok(size) => size.filter(|(cols, rows)| *cols > 0 && *rows > 0),
+            Err(e) => {
+                connection.unroute_terminal(id);
+                return Err(e);
+            }
+        };
         let process = Arc::new(Mutex::new((None, None)));
         let (output_tx, output) = unbounded();
         let process_name = process.clone();
@@ -615,7 +655,7 @@ impl Backend {
                 let _ = output_tx.unbounded_send(TerminalOutput::Lost);
             })
             .detach();
-        Ok((TerminalChannel::Remote { connection, id, process }, output))
+        Ok((TerminalChannel::Remote { connection, id, process, snapshot_size }, output))
     }
 
     /// Whether closing the project can leave its terminals and unsaved edits on a server (5.2).
@@ -652,13 +692,24 @@ impl Backend {
         )
     }
 
-    /// Starts a language server in the project root: a child process, or one on the server
-    /// reached through the tunnel (4.8).
-    pub fn start_language_server(&self, spec: &ServerSpec) -> Result<(Client, UnboundedReceiver<ServerEvent>), String> {
+    /// The folder a language server for `file` (absolute) runs in: its project, found from
+    /// marker files no higher than this folder (spec 11.2).
+    pub fn language_root(&self, language: String, file: PathBuf) -> Task<PathBuf> {
+        let backend = self.clone();
+        let repo = self.discover(file.parent().map(Path::to_path_buf).unwrap_or_else(|| file.clone()));
+        self.inner.executor.spawn(async move {
+            let repo = repo.await;
+            servers::server_root(&language, &file, backend.root(), repo.as_deref(), |marker| backend.is_file(marker))
+        })
+    }
+
+    /// Starts a language server in `root` (from [`Backend::language_root`]): a child process, or
+    /// one on the server reached through the tunnel (4.8).
+    pub fn start_language_server(&self, spec: &ServerSpec, root: &Path) -> Result<(Client, UnboundedReceiver<ServerEvent>), String> {
         match self.connection() {
-            None => Client::spawn(&spec.command, &spec.args, self.root()).map_err(|e| e.to_string()),
+            None => Client::spawn(&spec.command, &spec.args, root).map_err(|e| e.to_string()),
             Some(connection) => {
-                let id: u64 = self.blocking(&connection, Request::LspStart { root: self.inner.root.clone(), spec: spec.clone() })?;
+                let id: u64 = self.blocking(&connection, Request::LspStart { root: root.to_path_buf(), spec: spec.clone() })?;
                 let (tx, rx) = std::sync::mpsc::channel();
                 connection.route_lsp(id, tx);
                 let (client, events) = Client::connect(LspReader::new(rx), LspWriter { connection: connection.clone(), id });
@@ -673,100 +724,91 @@ impl Backend {
     }
 }
 
-/// A running agent's stdio (spec 14.1): local, or on the server through the tunnel. Dropping it
-/// stops the agent.
-pub struct AgentProcess {
-    pub reader: Box<dyn std::io::Read + Send>,
-    pub writer: Box<dyn std::io::Write + Send>,
-    /// Why it ended: the last lines of its stderr, once it has.
-    pub stderr: Box<dyn Fn() -> Option<String> + Send + Sync>,
-    /// Stops the agent when dropped.
-    pub stop: Box<dyn std::any::Any + Send>,
-}
-
-enum AgentStop {
-    Local(std::process::Child),
-    Remote(Arc<Connection>, u64),
-}
-
-impl Drop for AgentStop {
-    fn drop(&mut self) {
-        match self {
-            AgentStop::Local(child) => {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-            AgentStop::Remote(connection, id) => {
-                connection.unroute_lsp(*id);
-                connection.notify(Request::LspStop { id: *id });
-            }
-        }
+/// Agent threads run on a server (client-server.md 4.9). Without a daemon, the app runs its own,
+/// in-process: the same code, with threads kept where the daemon keeps them (in memory in tests).
+fn in_process_threads() -> Result<Arc<Connection>, String> {
+    static SERVER: OnceLock<(scry_server::Server, Mutex<Option<Arc<Connection>>>)> = OnceLock::new();
+    let (server, current) = SERVER.get_or_init(|| {
+        let kept = if cfg!(test) { None } else { scry_server::threads_path() };
+        (scry_server::Server::keeping(None, kept), Mutex::new(None))
+    });
+    let mut current = current.lock().unwrap();
+    if let Some(connection) = current.as_ref().filter(|c| !c.is_closed()) {
+        return Ok(connection.clone());
     }
+    let connection = Connection::in_process(server)?;
+    *current = Some(connection.clone());
+    Ok(connection)
 }
 
 impl Backend {
-    // MARK: Agents (Article 14)
+    // MARK: Agents (Article 14, client-server.md 4.9)
 
-    /// The agents found on the project's machine (14.1).
-    pub fn resolve_agents(&self, config: Vec<scry_core::AgentConfig>) -> Task<Vec<scry_core::agents::AgentSpec>> {
-        let request_config = config.clone();
-        self.run_infallible(move |_| scry_core::agents::resolve_here(&config), |_| Request::ResolveAgents { config: request_config }, |_| Vec::new())
+    /// The server the project's agent threads run on: its own, else the app's in-process one.
+    fn threads(&self) -> Result<Arc<Connection>, String> {
+        match self.connection() {
+            Some(connection) => Ok(connection),
+            None => in_process_threads(),
+        }
     }
 
-    /// Starts an agent in the project's folder.
-    pub fn start_agent(&self, spec: &scry_core::agents::AgentSpec) -> Result<AgentProcess, String> {
-        match self.connection() {
-            None => {
-                let mut child = std::process::Command::new(&spec.command)
-                    .args(&spec.args)
-                    .envs(scry_core::agents::environment(spec))
-                    .current_dir(self.root())
-                    .stdin(std::process::Stdio::piped())
-                    .stdout(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::piped())
-                    .spawn()
-                    .map_err(|e| format!("couldn't start {}: {e}", spec.command))?;
-                let reader = child.stdout.take().expect("piped stdout");
-                let writer = child.stdin.take().expect("piped stdin");
-                let tail = Arc::new(Mutex::new(String::new()));
-                if let Some(mut stderr) = child.stderr.take() {
-                    let tail = tail.clone();
-                    std::thread::spawn(move || {
-                        use std::io::Read as _;
-                        let mut buf = [0u8; 4096];
-                        while let Ok(n) = stderr.read(&mut buf) {
-                            if n == 0 {
-                                break;
-                            }
-                            let mut tail = tail.lock().unwrap();
-                            tail.push_str(&String::from_utf8_lossy(&buf[..n]));
-                            if tail.len() > 4000 {
-                                let cut = (tail.len() - 2000..tail.len()).find(|&i| tail.is_char_boundary(i)).unwrap_or(tail.len());
-                                tail.drain(..cut);
-                            }
-                        }
-                    });
-                }
-                Ok(AgentProcess {
-                    reader: Box::new(reader),
-                    writer: Box::new(writer),
-                    stderr: Box::new(move || Some(tail.lock().unwrap().clone())),
-                    stop: Box::new(AgentStop::Local(child)),
-                })
-            }
-            Some(connection) => {
-                let id: u64 = self.blocking(&connection, Request::AgentStart { root: self.inner.root.clone(), spec: spec.clone() })?;
-                let (tx, rx) = std::sync::mpsc::channel();
-                connection.route_lsp(id, tx);
-                let for_stderr = connection.clone();
-                Ok(AgentProcess {
-                    reader: Box::new(LspReader::new(rx)),
-                    writer: Box::new(LspWriter { connection: connection.clone(), id }),
-                    stderr: Box::new(move || for_stderr.take_agent_stderr(id)),
-                    stop: Box::new(AgentStop::Remote(connection, id)),
-                })
+    /// The agents found on the project's machine (14.1). The server remembers them: threads
+    /// start their agent by name.
+    pub fn resolve_agents(&self, config: Vec<scry_core::AgentConfig>) -> Task<Vec<scry_core::agents::AgentSpec>> {
+        let threads = self.threads();
+        self.inner.executor.spawn(async move {
+            let Ok(connection) = threads else { return Vec::new() };
+            let reply = connection.request(Request::ResolveAgents { config }).await;
+            decode(reply.unwrap_or_else(|_| Err(CLOSED.into()))).unwrap_or_default()
+        })
+    }
+
+    /// Starts a thread with the agent named `agent`, working in `cwd`.
+    pub fn new_thread(&self, cwd: PathBuf, agent: &str) -> Result<u64, String> {
+        let connection = self.threads()?;
+        self.blocking(&connection, Request::ThreadNew { root: self.inner.root.clone(), cwd, agent: agent.to_string() })
+    }
+
+    /// Picks up a thread: all of it now, then each change.
+    pub fn attach_thread(&self, id: u64) -> Result<(ThreadSnapshot, UnboundedReceiver<ThreadUpdate>), String> {
+        let connection = self.threads()?;
+        let (tx, updates) = unbounded();
+        // Routed first: the changes after the snapshot arrive as soon as it's sent.
+        connection.route_thread(id, tx);
+        match self.blocking(&connection, Request::ThreadAttach { id }) {
+            Ok(snapshot) => Ok((snapshot, updates)),
+            Err(e) => {
+                connection.unroute_thread(id);
+                Err(e)
             }
         }
+    }
+
+    /// Sends a thread request (prompt, answer, cancel, …) now, so requests keep their order (an
+    /// answer, then the edited plan); the task has the server's answer.
+    pub fn thread_request(&self, request: Request) -> Task<Result<(), String>> {
+        let reply = self.threads().map(|threads| threads.request(request));
+        self.inner.executor.spawn(async move {
+            let reply = reply?.await;
+            decode(reply.unwrap_or_else(|_| Err(CLOSED.into())))
+        })
+    }
+
+    /// Hands threads kept by a client from before Phase 6 to the server; their ids.
+    pub fn import_threads(&self, threads: Vec<scry_core::session::AgentThreadState>) -> Result<Vec<u64>, String> {
+        let connection = self.threads()?;
+        self.blocking(&connection, Request::ThreadImport { root: self.inner.root.clone(), threads })
+    }
+
+    /// The threads under this project the server had when this client connected.
+    pub fn server_threads(&self) -> Vec<u64> {
+        let Ok(connection) = self.threads() else { return Vec::new() };
+        connection.welcome.threads.iter().filter(|t| t.root == self.inner.root).map(|t| t.id).collect()
+    }
+
+    /// What the server tells every client about threads (made, closed, a file an agent wrote).
+    pub fn thread_notices(&self) -> Option<UnboundedReceiver<ThreadNotice>> {
+        self.threads().ok().map(|connection| connection.thread_notices())
     }
 }
 
@@ -830,13 +872,7 @@ pub fn test_link(server: &scry_server::Server) -> Arc<Link> {
 /// A connection to an in-process server over a socket pair, for tests.
 #[cfg(test)]
 pub fn test_connection(server: &scry_server::Server) -> Arc<Connection> {
-    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
-    let server = server.clone();
-    std::thread::spawn(move || {
-        let reader = theirs.try_clone().unwrap();
-        server.serve(reader, theirs);
-    });
-    Connection::handshake(ours).unwrap()
+    Connection::in_process(server).unwrap()
 }
 
 /// A backend for any folder on a server, for tests.

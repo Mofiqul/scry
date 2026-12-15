@@ -5,7 +5,7 @@ the window detaches: agents, terminals and unsaved edits keep running on the ser
 can attach later and pick up where you left off. The server can also run on another machine,
 reached over SSH or Tailscale.
 
-Phases 0–5 are built (8); still to be checked by hand (9): Phases 3–5 through the window, over Tailscale SSH and on a real tailnet. Sections refer to the main spec as "scry.md
+Phases 0–5 are built (8); still to be checked by hand (9): Phases 3–5 through the window, over Tailscale SSH and on a real tailnet. Phase 6 (agents on the server, 4.9) is built: the server runs threads, one process per agent, and their commands' terminals, and the panel draws them; still to be checked by hand (9). Sections refer to the main spec as "scry.md
 N.M". When work starts, follow the main spec's rule: update this spec (and the affected scry.md
 sections) before the code.
 
@@ -57,8 +57,8 @@ window kills everything.
 scry (client, GPUI)  ── framed messages ──  scry-server (headless, no GPUI)
    views, input, drawing,                    Repository / status / diff / graph, watcher,
    vim engine, diff layout,                  file IO and file operations, PTYs (+ ghostty-vt
-   terminal rendering (own ghostty-vt)       mirror), language servers, dirty buffers,
-                                             workspace layout
+   terminal rendering (own ghostty-vt),      mirror), language servers, dirty buffers,
+   agent threads' drawing                    ACP agents and their threads, workspace layout
 ```
 
 - **Client**: everything you see, and everything that has to react to a keystroke at once: views,
@@ -66,8 +66,9 @@ scry (client, GPUI)  ── framed messages ──  scry-server (headless, no GP
   terminal rendering and key encoding (scry.md Article 12).
 - **Server**: everything that touches the project's disk or runs a process: repositories, git
   (scry.md 2.3), file watching (scry.md 2.4), file reads, writes and Explorer operations (scry.md
-  Article 7), terminals, language servers (scry.md Article 11), unsaved buffers, and the workspace
-  layout that the session file holds today (scry.md 3.4).
+  Article 7), terminals, language servers (scry.md Article 11), ACP agents and their threads
+  (scry.md Article 14, 4.9), unsaved buffers, and the workspace layout that the session file holds
+  today (scry.md 3.4).
 - **Typing stays local.** Editing happens in the client's GPUI Kit editor as now. The client sends
   buffer text to the server, debounced at the cadence the LSP sync already uses (scry.md 11.2). On a
   remote host, latency affects saves, git and language-server replies, never keystrokes.
@@ -101,6 +102,7 @@ they cross a wire). Every place the app touches the disk or a process goes throu
 | Watch | `watch()` → a guard and a stream of `WatchEvent` |
 | Terminals | `spawn_terminal(size, agent, env)` → a `TerminalChannel` (`write`, `resize`, `process_name`; kills on drop) and a stream of output chunks |
 | Language servers | `resolve_language_server(language, config)`, `start_language_server(spec)` → a `Client` (in-process: `Client::spawn`; over a server: `Client::connect` on the tunnel, 4.8) |
+| Agents | `resolve_agents(config)`, `new_thread(cwd, agent)` / `attach_thread(id)` → a `ThreadChannel` (`prompt`, `cancel`, `set_mode`, `answer`, `close`) and a stream of thread events (4.9; in-process: the server's thread code run locally) |
 
 - `project.rs`, `explorer.rs`, `quick_open.rs`, `file_editor.rs`, `terminal.rs`, `lsp.rs` hold a
   `Backend` instead of a `Repository` or a root path; `workspace.rs` opens projects with
@@ -139,8 +141,8 @@ tunnel data are raw bytes, so they don't pay for base64.
 ### 4.2 Handshake
 
 The client sends `Hello { protocol_version, client_version }`. The server answers
-`Welcome { projects, buffers, terminals, layout }`, or an error naming both versions if they don't
-match. The client shows that error in a dialog.
+`Welcome { projects, buffers, terminals, threads, layout }` (`threads` from Phase 6, 4.9), or an
+error naming both versions if they don't match. The client shows that error in a dialog.
 
 Requests carry an id and get one response, `Ok(json)` or `Err(message)`; the client decodes the
 JSON into the type its `Backend` method returns, so each request is one enum variant and the
@@ -180,7 +182,9 @@ folder itself without recursing (the Explorer may be at `~`), and every change c
 `read`, `write_atomic`, `stat`, create / rename / move / copy / trash (the `file_ops.rs` set), and
 `upload` for Finder drops onto a remote tree (this replaces `copy_external` for remote projects):
 the client reads the dropped files and folders and sends them, and the server writes them into the
-folder under the same unused names `copy_external` picks.
+folder under the same unused names `copy_external` picks. `newest_file { dir, ext, since_ms }`:
+the newest file of a kind in a folder (`~` for the server's home) changed since a time, and when;
+the client polls it for an agent's plan file (scry.md 12.7; protocol 8).
 
 ### 4.6 Buffers
 
@@ -225,14 +229,88 @@ launch today. The client keeps all of `app/lsp.rs` and builds its `Client` with 
 (`lsp/servers.rs`, scry.md 11.1) runs on the server, so it finds the servers installed on that
 machine.
 
-### 4.9 Agents
+### 4.9 Agents — **Built** (Phase 6)
 
-ACP agents (scry.md Article 14) use the same tunnel: `resolve_agents { config }` lists the agents
-found on the server (built-ins on its `PATH` or through `npx`, plus `[[agents]]`), and
-`agent_start { root, command, args, env }` starts one in `root` and returns a channel id; its
-stdout and stdin flow as tunnel frames and its exit is `lsp_exited`. Like language servers they
-belong to the connection. The last lines of its stderr come with the exit, so the panel can say
-why it failed.
+Agents belong to the server, like terminals (4.7). The server holds each ACP connection (the
+`agent-client-protocol` crate moves from `scry-app` to `scry-server`) and each thread's
+transcript, so closing the window leaves an agent working, and a client that attaches sees each
+thread as it is, mid-turn included. The client draws threads and sends what you do; it no longer
+speaks ACP.
+
+- **Processes.** One process per agent on the server, started when a thread first needs it, in
+  the folder of that thread; each thread is an ACP session on it (`session/new` with the thread's
+  folder). A process that exits ends every thread on it (each offers Continue, scry.md 14.1); it
+  stops when its last thread closes or ends (Stop lets a thread's session go: a turn it runs is
+  cancelled and its waiting questions answered cancelled). An agent whose settings changed starts
+  a new process for new threads. The last lines of its stderr go to its threads, so they can say
+  why it failed
+- **Threads.** Per thread the server keeps: id, project root, agent name, folder, title, status
+  (saved, starting, idle, working, ended with why), transcript, modes, `/` commands, session id
+  and whether the agent can load it, the plan files it wrote (scry.md 14.3), and its unanswered
+  permission requests. The transcript model and the function that folds a `session/update` into
+  it (`apply_update`, today in `agent_panel.rs`) move to `scry-core`, so both sides build the
+  same transcript from the same updates. What an agent replays while loading a session is dropped
+  on the server, as the client drops it today
+- **Requests:**
+  - `resolve_agents { config }` → the agents found on the server (built-ins on its `PATH` or
+    through `npx`, plus `[[agents]]`), as before. The server remembers them by name (a client's
+    newer find replaces the older of that name; others stay): threads name their agent, and it
+    starts the one of that name
+  - `thread_new { root, cwd, agent }` → id: a thread with the named agent, started at once
+    (`root` is the project the thread belongs to)
+  - `thread_attach { id }` → a snapshot (the thread's state and transcript); its live events
+    follow, with nothing lost between
+  - `thread_prompt { id, text, files, after_turn }`: a prompt, with the files it mentions as links
+    (scry.md 14.2). A saved or ended thread starts its agent first, in its session when the agent
+    can load it, and the prompt goes once it's ready. While a turn runs it's refused, unless
+    `after_turn` holds it until the turn ends (an edited plan, scry.md 14.3)
+  - `thread_start { id }`: **Continue** (scry.md 14.1): starts a saved or ended thread's agent
+    again, in its session when it can load it
+  - `thread_cancel { id }` (`session/cancel`), `thread_set_mode { id, mode }`
+  - `thread_answer { id, request, option }`: answers a permission request; with two clients the
+    first answer wins
+  - `thread_stop { id }`: ends its agent and keeps it as saved (Stop when closing a project, 5.2)
+  - `thread_close { id }`: ends its agent and forgets the thread
+  - `thread_import { root, threads }` → ids: threads a client kept from before Phase 6
+- **Events:**
+  - `thread_changed { id, change }`: every change the server makes to a transcript (an agent's
+    `session/update` as sent, a prompt, a permission request, an answer, a notice, the agent
+    becoming ready or ending), which the client applies with the same `scry-core` function, so
+    both hold the same transcript
+  - `thread_status { id, status, load_session }`: saved, starting, idle, working, or ended with
+    why
+  - `thread_opened { thread }` (its id, root, agent, title and status) and `thread_closed { id }`,
+    to every client
+  - `file_written { path }`, to every client (below)
+  - `Welcome` lists every thread; a project tab that opens shows the threads under its root, as
+    it adopts terminals (4.7)
+- **Files.** `fs/read_text_file` is answered from the path's dirty buffer (4.6, at most half a
+  second behind typing), else from disk, so no client is needed; `fs/write_text_file` writes
+  atomically, drops the path's dirty buffer and sends `file_written { path }`, so open tabs reload
+- **Terminals** (`terminal/*`, scry.md 14.2). The server offers the capability.
+  `terminal/create` starts the command in a server terminal (4.7): a PTY with its own mirror,
+  running the command directly (no shell) in the given folder with the given environment, under
+  the thread's root and marked with the thread's id (`TerminalInfo.thread`), at 120×30 until a
+  client shows it and resizes it. Clients see it like any terminal (`Welcome`, `terminal_attach`),
+  but don't adopt it as a tab; `terminal_kill` on it stops the command and keeps the terminal.
+  The tool call that shows it names it (ACP's terminal content), so clients find it there. `terminal/output` returns the screen and scrollback as plain text (the
+  mirror's plain-text formatter), the last `outputByteLimit` bytes cut at a character boundary,
+  with `truncated` and the exit status once it has one; `wait_for_exit` and `kill` do what ACP
+  says. `release` kills it if it still runs and keeps it, ended, until its thread closes, so the
+  tool call still shows it. Stop, and the agent ending, stop its thread's commands; an agent only
+  reaches its own thread's terminals. A kept, ended terminal doesn't keep the server from idling
+  out (5.2). Without a daemon they run on the app's in-process server, like the threads
+- **Kept threads.** The server writes each thread to `threads/<id>.json` (`threads-dev/` in debug
+  builds) next to `config.toml`, half a second after a change, and keeps its id across restarts: its agent by name (its environment
+  can hold keys), folder, title, session and the last 300 entries of its transcript (plans and
+  answered questions left out), as the client's session file keeps them today. After the server
+  restarts they come back with status saved. The layout (4.3) keeps which threads each project
+  shows, and the active one, by id. A client session from before Phase 6 hands its kept threads
+  to the server once (`thread_import { root, threads }`) and stops keeping them
+- **Without a daemon** (1.3) the app runs the server's code in-process (one `Server` for all its
+  windows) and talks to it as to a daemon, so threads work the same and are kept in the same
+  folder, but end when the app quits
+- Protocol version 7
 
 ---
 
@@ -245,7 +323,11 @@ it starts the daemon detached (its own process group, no terminal) and connects,
 few seconds. Locally the daemon is the app's own binary run as `scry --server-daemon`: the
 `scry-server` library is linked into the app, so the bundle needs no second binary for local use
 and the daemon is always the client's own build. The standalone `scry-server` binary is for remote
-hosts (6.2). The single-instance hand-off in `ipc.rs`
+hosts (6.2). In the macOS bundle the daemon runs from a copy of that binary in a helper bundle,
+`Scry.app/Contents/Helpers/Scry Server.app` (its own bundle ID, `LSUIElement`): its menu bar item
+makes it an AppKit app, and run from the main bundle macOS would take it for Scry itself, so opening
+Scry would only activate the daemon and never show a window. Its build is the main executable's, so
+the copy doesn't count as another build. The single-instance hand-off in `ipc.rs`
 (scry.md 3.2) stays as it is, for windows.
 
 ### 5.2 Detach and quit
@@ -253,11 +335,13 @@ hosts (6.2). The single-instance hand-off in `ipc.rs`
 - Closing the window **detaches**. The server keeps running.
 - Closing a **project tab** with running terminals or unsaved edits on a server asks: **Detach**
   (the default: they keep running, and reopening the folder, in this window or another, picks them
-  up), **Stop** (the shells end and the unsaved edits are dropped) or Cancel. With neither, it just
-  closes. Without a server it can't detach, and closes as before.
+  up), **Stop** (the shells end, agents' turns are cancelled and their threads kept as saved, and
+  the unsaved edits are dropped) or Cancel. Agent threads that are working count as running. With
+  none of these, it just closes. Without a server it can't detach, and closes as before.
 - **Quit Server** (app menu) or `scry --kill-server` stops it. Quit Server asks first, since
   running terminals stop and unsaved buffers are lost.
-- A server with no clients, no terminals and no dirty buffers exits after ten idle minutes.
+- A server with no clients, no terminals, no dirty buffers and no agent turn running exits after
+  ten idle minutes; its idle agents stop with it and their threads are kept as saved (4.9).
 
 ### 5.3 Development builds
 
@@ -267,7 +351,7 @@ with Scry (scry.md 3.3) still works. A daemon from an older build keeps running 
 
 ### 5.4 Session
 
-Dirty buffers and terminals live on the server of their host. The layout (every project tab, local
+Dirty buffers, terminals and agent threads (4.9) live on the server of their host. The layout (every project tab, local
 or remote, each with its host) is the client's, kept by the local daemon. The client's session file
 (scry.md 3.4) keeps the client things: the window position and which hosts were open. It still
 holds a copy of the tabs, used only when there's no server layout: the first time a client meets
@@ -413,6 +497,9 @@ lost then; unsaved text in open tabs isn't, since the tabs still have it). Meanw
 When the link is back:
 - Each terminal re-attaches with a fresh engine and the server's snapshot; one the server no
   longer has shows the exited message (Enter starts a new shell)
+- Each agent thread re-attaches and takes the server's snapshot in place of what it showed; after
+  a restarted daemon its threads are the kept ones, saved (4.9)
+- Meanwhile a thread keeps its transcript, shows a dim "Reconnecting…" line, and doesn't send
 - Each project restarts its watcher, refreshes, sends its unsaved text again, and restarts its
   language servers
 - Quit Server stops the local link from reconnecting before it shuts the daemon down
@@ -435,7 +522,7 @@ When the link is back:
 | Side | Keys |
 |---|---|
 | Client | theme, `ui_font`, `code_font`, font sizes, `vim_mode`, `soft_wrap`, key bindings |
-| Server (per host) | `agent_command`, `commit_message_command`, `[lsp.*]`, `[tailscale] allow` |
+| Server (per host) | `agent_command`, `commit_message_command`, `[lsp.*]`, `[[agents]]`, `[tailscale] allow` |
 
 ---
 
@@ -451,6 +538,7 @@ Each phase ships on its own with tests green.
 | 3 SSH remote ✅ | `--stdio`, host in project identity, binary upload, Linux build, version-mismatch error, Reveal in Finder disabled remotely, Finder drops uploaded. Checked with plain SSH and Tailscale SSH | ~1–1.5k lines |
 | 4 Tailscale listener ✅ | 6.4: `--listen tailscale`, the per-connection check, `install-service`, `tailscale://` in the client. Tested with a fake `tailscale` CLI | ~700 lines |
 | 5 Hardening ✅ | 6A: links, heartbeat, reconnect with backoff and a "Reconnecting…" status, terminal re-attach, flow control, base64 uploads | varies |
+| 6 Agents on the server | 4.9. Steps: 6a ✅ transcript model and `apply_update` to `scry-core`; 6b ✅ threads on the server (ACP moves there, files from dirty buffers, kept threads, protocol 7) with a fake agent for tests; 6c ✅ the panel draws server threads (attach, re-attach, import of old session threads), `acp_client.rs` goes; 6d ✅ one process per agent; 6e ✅ `terminal/*` (preview in the tool call, Open in Pane) | ~2.5–3.5k lines changed |
 
 **Agreed scope:** Phases 0–3 first, which give local detach/attach and remote over SSH, with
 Tailscale through Tailscale SSH. Phases 4–5 come later.
@@ -491,6 +579,24 @@ to keep context small, and check the real cost after Phase 1 against this estima
   refused. Manual: drop Wi-Fi (or `sudo ifconfig` the interface down) during an SSH session and
   bring it back; `scry --kill-server` with the window open (a fresh daemon starts, terminals show
   the ended message).
+- Phase 6: `scry-server/tests/agents.rs` drives threads against the fake ACP agent
+  (`scry-app/tests-data/fake_acp_agent.py`): a turn keeps going while no client is attached and
+  the next client's snapshot has it; a permission request asked while detached is answered after
+  attaching, and with two clients the first answer wins; a prompt during a turn is refused unless
+  it waits for the turn (`after_turn`); two attached clients build the same transcript; a file
+  read sees a dirty buffer, and a write drops it with `file_written` to every client; a kept
+  thread comes back saved after a server restart, keeps its id, and starts again on the next
+  prompt (in a new session, since the fake can't load one); Stop keeps a thread and Close
+  forgets it; imported threads are saved; the server doesn't idle out while an agent works.
+  Two threads of one agent share a process, a stopped one joins it again on Continue, and its
+  exit ends both (6d); an agent that isn't one says why it ended, with its environment and folder.
+  `terminal/create` runs a command (with the agent's variables, in the thread's folder) whose
+  output, truncation and exit status come back; the tool call names the terminal; released, it's
+  kept, listed as the thread's and attachable, until the thread closes (6e). In the app
+  (`project.rs`): the command's lines show live in its tool call, Open in Pane opens it once, it
+  isn't saved in the layout, and closing its pane leaves the command running to its end. Manual: give Claude a long task in the panel, close the window
+  mid-turn, reopen; the thread shows what it did meanwhile and is still working (locally and over
+  SSH). Ask an agent to run `cargo test` and open its terminal in a pane.
 - Phase 4: a connection from a different Tailscale user is refused. `scry-server/tests/tailscale.rs`
   runs the real listener on loopback with a fake `tailscale` CLI: the owner reaches the daemon
   (which keeps state between connections), another user is refused and told why until the

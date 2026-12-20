@@ -32,6 +32,7 @@
       <a href="#remote">Remote</a>
       <a href="#config">Config</a>
       <a href="#features">Features</a>
+      <a href="docs.html">Docs</a>
       <a href="https://github.com/Mofiqul/scry">GitHub</a>
     </nav>
     <a class="btn btn-sm btn-primary" href="https://github.com/Mofiqul/scry/releases/latest">Download</a>
@@ -60,6 +61,15 @@
         </a>
       </div>
       <p class="fine mono">Alpha &nbsp;·&nbsp; App: macOS · Apple Silicon &nbsp;·&nbsp; Server: macOS and Linux x86_64</p>
+      <div class="first-run">
+        <div>
+          <h3>First launch</h3>
+          <p>Scry isn't notarized by Apple yet, so macOS blocks it the first time. Open
+            <b>System Settings → Privacy &amp; Security</b> and click <b>Open Anyway</b>, or run:</p>
+        </div>
+        <pre class="mono">xattr -dr com.apple.quarantine /Applications/Scry.app</pre>
+        <a href="docs.html#unverified">More help →</a>
+      </div>
     </div>
 
     <!-- The app window, built in HTML -->
@@ -612,8 +622,10 @@ surfaces = [<span class="s">"file-editor"</span>, <span class="s">"diff-view"</s
     <div class="cta-row center">
       <a class="btn btn-primary" href="https://github.com/Mofiqul/scry/releases/latest">Download for macOS</a>
       <a class="btn btn-ghost" href="https://github.com/Mofiqul/scry/releases/latest">Server for Linux</a>
+      <a class="btn btn-ghost" href="docs.html">Read the docs</a>
       <a class="btn btn-ghost" href="https://github.com/Mofiqul/scry">Star on GitHub</a>
     </div>
+    <p class="fine">First launch blocked? <a href="docs.html#unverified">Here's how to open Scry</a>.</p>
   </section>
 
 </main>
@@ -622,6 +634,7 @@ surfaces = [<span class="s">"file-editor"</span>, <span class="s">"diff-view"</s
   <div class="frame footer-inner mono">
     <span class="brand-sm"><img src="assets/icon.png" width="18" height="18" alt="">Scry</span>
     <span class="dim">macOS · Apple Silicon</span>
+    <a href="docs.html">Docs</a>
     <a href="https://github.com/Mofiqul/scry">GitHub</a>
     <a href="https://github.com/Mofiqul/scry/releases">Releases</a>
   </div>

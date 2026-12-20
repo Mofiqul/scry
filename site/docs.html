@@ -1,0 +1,672 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Documentation — Scry</title>
+  <meta name="description" content="How to install, use and configure Scry: projects, panes, terminals and agents, editing, Source Control, diffs, vim mode, remote projects and every setting.">
+  <meta name="theme-color" content="#fbfaf7" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0e0e13" media="(prefers-color-scheme: dark)">
+  <link rel="icon" type="image/png" href="assets/icon.png">
+  <link rel="apple-touch-icon" href="assets/icon.png">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Scry documentation">
+  <meta property="og:description" content="Install, use and configure Scry, the native code editor for working with AI agents.">
+  <meta property="og:image" content="assets/og.png">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<header class="nav">
+  <div class="frame nav-inner">
+    <a class="brand" href="index.html" aria-label="Scry home">
+      <img src="assets/icon.png" width="26" height="26" alt="">
+      <span>Scry</span>
+    </a>
+    <nav class="nav-links" aria-label="Primary">
+      <a href="index.html#agents">Agents</a>
+      <a href="index.html#remote">Remote</a>
+      <a href="index.html#features">Features</a>
+      <a href="docs.html" aria-current="page">Docs</a>
+      <a href="https://github.com/Mofiqul/scry">GitHub</a>
+    </nav>
+    <a class="btn btn-sm btn-primary" href="https://github.com/Mofiqul/scry/releases/latest">Download</a>
+  </div>
+</header>
+
+<main id="top" class="frame docs">
+
+  <aside class="docs-toc" aria-label="On this page">
+    <details open>
+      <summary class="mono">Contents</summary>
+      <p class="toc-group mono">Start</p>
+      <a href="#install">Install</a>
+      <a href="#unverified" class="toc-sub">Opening an unverified app</a>
+      <a href="#first-steps">First steps</a>
+      <p class="toc-group mono">Use</p>
+      <a href="#projects">Projects</a>
+      <a href="#tabs-panes">Tabs and panes</a>
+      <a href="#agents">Working with agents</a>
+      <a href="#terminals">Terminals</a>
+      <a href="#editing">Editing files</a>
+      <a href="#quick-open">Quick Open</a>
+      <a href="#find">Find and Search</a>
+      <a href="#lsp">Language servers</a>
+      <a href="#problems">Problems</a>
+      <a href="#markdown">Markdown preview</a>
+      <a href="#explorer">Explorer</a>
+      <a href="#scm">Source Control</a>
+      <a href="#diffs">Diffs</a>
+      <a href="#vim">Vim mode</a>
+      <a href="#detach">Detach and restore</a>
+      <a href="#remote">Remote projects</a>
+      <p class="toc-group mono">Reference</p>
+      <a href="#config">Configuration</a>
+      <a href="#themes">Themes</a>
+      <a href="#lsp-config">Language server settings</a>
+      <a href="#extensions">Extensions</a>
+      <a href="#shortcuts">Keyboard shortcuts</a>
+      <a href="#troubleshooting">Troubleshooting</a>
+    </details>
+  </aside>
+
+  <article class="docs-body">
+
+    <header class="docs-head">
+      <p class="label mono">Documentation</p>
+      <h1>Using <em>Scry</em></h1>
+      <p class="lede">Everything you need to install Scry, find your way around, and set it up the
+        way you like. Scry follows VS Code's look and shortcuts, so most of it will feel familiar.</p>
+      <p class="note"><b>Alpha.</b> Scry is early software. Expect rough edges, and please
+        <a href="https://github.com/Mofiqul/scry/issues">report what you find</a>.</p>
+    </header>
+
+    <!-- ───────────── Install ───────────── -->
+    <section id="install">
+      <h2>Install</h2>
+      <p>The app runs on <b>macOS 13 or later</b>. The server, for remote projects, also runs on
+        Linux x86_64.</p>
+
+      <h3>Download</h3>
+      <ol>
+        <li>Download Scry from the <a href="https://github.com/Mofiqul/scry/releases/latest">latest release</a>.</li>
+        <li>Open the <code>.dmg</code> and drag <b>Scry</b> into <b>Applications</b>.</li>
+        <li>Open it. The first time, macOS blocks it: see below.</li>
+      </ol>
+
+      <h3 id="unverified">If macOS says Scry can't be verified</h3>
+      <p>On first launch macOS says <i>"Apple could not verify 'Scry' is free of malware"</i>, or sometimes
+        <i>"'Scry' is damaged and can't be opened"</i>. Scry isn't notarized by Apple yet, so macOS blocks it
+        until you allow it once. Either way works:</p>
+      <ol>
+        <li><b>System Settings.</b> Try to open Scry and close the warning. Then open <b>System Settings → Privacy &amp; Security</b>,
+          scroll down to <i>"Scry" was blocked…</i> and click <b>Open Anyway</b>. Confirm with your password.</li>
+        <li><b>Terminal.</b> This also fixes the "damaged" message:</li>
+      </ol>
+      <pre><code>xattr -dr com.apple.quarantine /Applications/Scry.app</code></pre>
+      <p>After that, Scry opens normally. You only need to do this once per download.</p>
+      <p class="note"><b>Why?</b> Apple only lets apps open without a warning when they are notarized through a paid
+        developer account. Scry is open source, so you can also <a href="#build">build it yourself</a>, and builds from
+        source are never blocked.</p>
+
+      <h3>Add the <code>scry</code> command</h3>
+      <p>To open folders from a terminal, link the command onto your <code>PATH</code>:</p>
+      <pre><code>sudo ln -sf /Applications/Scry.app/Contents/MacOS/scry /usr/local/bin/scry</code></pre>
+      <pre><code>scry .                       <span class="dim"># open this folder</span>
+scry ~/code/api ~/code/web   <span class="dim"># open several projects</span>
+scry                         <span class="dim"># reopen your last session</span>
+scry --new-instance .        <span class="dim"># a throwaway window that doesn't touch your session</span>
+scry --kill-server           <span class="dim"># stop the background server (ends its terminals)</span></code></pre>
+
+      <h3 id="build">Build from source</h3>
+      <p>You need <a href="https://rustup.rs">Rust through rustup</a> (the repository pins the
+        version, and rustup installs it for you), git, and an internet connection on the first build.</p>
+      <pre><code>git clone https://github.com/Mofiqul/scry.git
+cd scry
+scripts/bundle.sh --install    <span class="dim"># build Scry.app and copy it to /Applications</span>
+scripts/install-cli.sh         <span class="dim"># add the `scry` command</span></code></pre>
+      <p>To build the Linux server as well, install Zig 0.17 and <code>cargo-zigbuild</code> first.
+        Without them it's skipped with a warning.</p>
+
+      <h3>Updating</h3>
+      <p>Install the new version, then run <code>scry --kill-server</code> (or <b>Scry → Quit
+        Server</b>) so the background server restarts on it. This ends the terminals it holds, so wait
+        until your agents are done. Remote machines get the new server the next time you connect over SSH.</p>
+    </section>
+
+    <!-- ───────────── First steps ───────────── -->
+    <section id="first-steps">
+      <h2>First steps</h2>
+      <ol class="steps">
+        <li><b>Open a project.</b> Run <code>scry ~/code/my-project</code>, or press <kbd>⌘</kbd><kbd>O</kbd>.</li>
+        <li><b>Start your agent.</b> The project opens on a terminal. Type <code>claude</code>,
+          <code>codex</code>, <code>aider</code> or any other CLI agent.</li>
+        <li><b>Watch the changes.</b> Press <kbd>⌃</kbd><kbd>⇧</kbd><kbd>G</kbd> for Source Control.
+          Files the agent changes appear within about 200 ms.</li>
+        <li><b>Review.</b> Click a file to see its diff. Press <kbd>F7</kbd> to step through the changes.</li>
+        <li><b>Commit.</b> Type a message and press <kbd>⌘</kbd><kbd>↵</kbd>.</li>
+      </ol>
+      <p>Vim mode is on by default. To turn it off, add <code>vim_mode = false</code> to
+        <code>~/.config/scry/config.toml</code> (see <a href="#config">Configuration</a>).</p>
+    </section>
+
+    <!-- ───────────── Projects ───────────── -->
+    <section id="projects">
+      <h2>Projects</h2>
+      <p>A project is a folder. It doesn't have to be a git repository: git features simply appear when it is one.</p>
+      <h3>Opening a project</h3>
+      <ul>
+        <li><code>scry &lt;path&gt;</code> from a terminal. If Scry is already open, the folder goes to the open window.</li>
+        <li><kbd>⌘</kbd><kbd>O</kbd>, or <b>Open Folder…</b> in the project switcher.</li>
+        <li>Drag a folder onto the window or Scry's Dock icon, or use Finder's <b>Open With → Scry</b>.</li>
+        <li><kbd>⌘</kbd><kbd>⇧</kbd><kbd>O</kbd> <b>Open Remote…</b> for a folder on another machine (see <a href="#remote">Remote projects</a>).</li>
+      </ul>
+      <h3>Switching</h3>
+      <p>Click the project switcher at the left of the title bar to see your open projects, grouped by machine,
+        with their branch and number of changed files. A <b>●</b> means files changed in the background, for example
+        because an agent was working there. <kbd>⌃</kbd><kbd>Tab</kbd> and <kbd>⌃</kbd><kbd>⇧</kbd><kbd>Tab</kbd> cycle projects.</p>
+      <p>Every project keeps its own tabs, terminals and layout. Switching away stops nothing.</p>
+    </section>
+
+    <!-- ───────────── Tabs and panes ───────────── -->
+    <section id="tabs-panes">
+      <h2>Tabs and panes</h2>
+      <p>The layout works like tmux or iTerm2. A project has <b>tabs</b>, shown as pills in the title bar.
+        Each tab is split into <b>panes</b>. A tab's pill shows its panes' icons, the focused pane's title and folder,
+        and a <b>●</b> while a file in it is unsaved.</p>
+      <table>
+        <thead><tr><th>To</th><th>Do</th></tr></thead>
+        <tbody>
+          <tr><td>Open a tab</td><td><kbd>⌘</kbd><kbd>T</kbd> or the <b>+</b> button. It starts a terminal in the folder you're in</td></tr>
+          <tr><td>Switch tabs</td><td><kbd>⌘</kbd><kbd>1</kbd>…<kbd>⌘</kbd><kbd>8</kbd>, <kbd>⌘</kbd><kbd>9</kbd> for the last, or <kbd>⌘</kbd><kbd>⇧</kbd><kbd>]</kbd> / <kbd>⌘</kbd><kbd>⇧</kbd><kbd>[</kbd></td></tr>
+          <tr><td>Split right / down</td><td><kbd>⌘</kbd><kbd>\</kbd> / <kbd>⌘</kbd><kbd>K</kbd> <kbd>⌘</kbd><kbd>\</kbd>, or the pane header's buttons</td></tr>
+          <tr><td>Move focus</td><td>Click, or <kbd>⌘</kbd><kbd>K</kbd> and an arrow key</td></tr>
+          <tr><td>Resize</td><td>Drag the line between panes. Double-click it to even them out</td></tr>
+          <tr><td>Zoom</td><td><kbd>⌘</kbd><kbd>⇧</kbd><kbd>↵</kbd> fills the tab with one pane. Again to restore</td></tr>
+          <tr><td>Float</td><td>The floating button lifts a pane into a movable, resizable card. Again to dock it</td></tr>
+          <tr><td>Rearrange</td><td>Drag a pane by its header to another pane's edge, onto its middle to swap, or onto a tab</td></tr>
+          <tr><td>Close</td><td><kbd>⌘</kbd><kbd>W</kbd>. Unsaved files ask first</td></tr>
+        </tbody>
+      </table>
+      <p>Splitting a terminal gives a new terminal in the same folder. Splitting a file gives a second view of it.</p>
+      <h3>Where files open</h3>
+      <p>A file that's already open is focused where it is. Otherwise it replaces a file or diff pane with no unsaved
+        changes, or splits to the right. <b>A terminal is never replaced</b>, so opening a file never hides your agent.</p>
+      <p>A single click opens a <b>preview</b>, with its title in italics, which the next click replaces. To keep it,
+        double-click it, press Enter or start editing.</p>
+    </section>
+
+    <!-- ───────────── Agents ───────────── -->
+    <section id="agents">
+      <h2>Working with agents</h2>
+      <p>Your agent runs in a terminal pane. Everything it changes shows up in the Explorer, Source Control and diffs
+        as soon as it lands on disk.</p>
+      <ul>
+        <li><b>Start one automatically</b> in each new project with <code>agent_command = "claude"</code> in your config.</li>
+        <li><b>Point it at code.</b> <kbd>⌥</kbd><kbd>⌘</kbd><kbd>K</kbd> (<b>Add to Agent</b>) in a file types a mention like
+          <code>@src/main.rs#L10-20</code> into the agent's terminal and focuses it, ready for your question.</li>
+        <li><b>Copy a location.</b> <kbd>⌥</kbd><kbd>⌘</kbd><kbd>C</kbd> copies <code>main.rs:10</code> or <code>main.rs:10-14</code>.</li>
+        <li><b>Plans open beside it.</b> When Claude Code writes a plan file, Scry opens it to the right of the terminal
+          without taking focus. Edit and save it there, and Claude Code reads your version when you approve the plan.</li>
+        <li><b>It keeps going without you.</b> Close the window and the agent carries on. See <a href="#detach">Detach and restore</a>.</li>
+      </ul>
+      <p class="note">The native agent panel (a chat UI over the Agent Client Protocol) is turned off for now while it's
+        reworked. Agents in terminals are the way to work today.</p>
+    </section>
+
+    <!-- ───────────── Terminals ───────────── -->
+    <section id="terminals">
+      <h2>Terminals</h2>
+      <p>Terminals are full panes, powered by Ghostty's terminal engine, with full colour, mouse support, scrollback, the
+        Kitty keyboard protocol and bracketed paste.</p>
+      <ul>
+        <li><b>Titles and icons</b> follow the running program: <code>zsh</code>, <code>claude</code>, <code>nvim</code>, <code>cargo</code>.</li>
+        <li><b>Select</b> by dragging. Hold <kbd>⌥</kbd> for a rectangle, double-click a word, triple-click a line.
+          Hold <kbd>⇧</kbd> to select inside programs that use the mouse.</li>
+        <li><kbd>⌘</kbd><kbd>C</kbd> copies (wrapped lines are joined), <kbd>⌘</kbd><kbd>V</kbd> pastes and <kbd>⌘</kbd><kbd>A</kbd> selects all.</li>
+        <li><b>Right-click</b> for copy, paste, split, float, zoom, Clear Terminal and close.</li>
+        <li>When the shell exits, press <b>Enter</b> to start a new one.</li>
+        <li><b>The folder follows you.</b> When you <code>cd</code>, the Explorer and Source Control follow the terminal you used last.</li>
+      </ul>
+      <p><b>Keys:</b> everything goes to the program except <kbd>⌘</kbd> shortcuts and <kbd>⌃</kbd><kbd>⇧</kbd>+letter chords,
+        which reach Scry. <kbd>Esc</kbd> goes to the program, so you can interrupt an agent.</p>
+    </section>
+
+    <!-- ───────────── Editing ───────────── -->
+    <section id="editing">
+      <h2>Editing files</h2>
+      <ul>
+        <li>Syntax highlighting for Rust, JavaScript / JSX, TypeScript / TSX, Python, Go, JSON, TOML, YAML, Bash, CSS, HTML, C and Markdown.</li>
+        <li>Line numbers, folding, multiple cursors and soft wrap.</li>
+        <li><kbd>⌘</kbd><kbd>S</kbd> saves. Files are written atomically, so a crash never leaves half a file.</li>
+        <li>If an agent changes a file you haven't edited, it reloads by itself. If you have edits, Scry asks.</li>
+        <li><b>Git gutter:</b> marks beside the line numbers show lines added (green), changed (blue) or deleted (red), as you type.</li>
+        <li><b>Right-click</b> for Go to Definition, Rename, Code Actions, Cut, Copy, Paste, Copy Location and Add to Agent.</li>
+      </ul>
+    </section>
+
+    <!-- ───────────── Quick Open ───────────── -->
+    <section id="quick-open">
+      <h2>Quick Open</h2>
+      <p>Press <kbd>⌘</kbd><kbd>P</kbd> to jump anywhere.</p>
+      <table>
+        <thead><tr><th>Type</th><th>To</th></tr></thead>
+        <tbody>
+          <tr><td><i>nothing</i></td><td>see recently opened files</td></tr>
+          <tr><td><code>main</code></td><td>find files by name. Letters only need to be in order: <code>fl</code> finds <code>file_list.rs</code></td></tr>
+          <tr><td><code>app/src/main</code></td><td>include <code>/</code> to match the whole path</td></tr>
+          <tr><td><code>main.rs:42</code></td><td>open a file at line 42 (<code>:42:7</code> for a column)</td></tr>
+          <tr><td><code>:42</code></td><td>go to line 42 in the current file</td></tr>
+          <tr><td><code>@</code></td><td>jump to a symbol in the current file (needs a language server)</td></tr>
+          <tr><td><i>a pasted path</i></td><td>open it directly: absolute, <code>~/…</code>, <code>file://…</code> or project-relative</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <!-- ───────────── Find ───────────── -->
+    <section id="find">
+      <h2>Find and Search</h2>
+      <h3>In one file</h3>
+      <p><kbd>⌘</kbd><kbd>F</kbd> finds, and <kbd>⌥</kbd><kbd>⌘</kbd><kbd>F</kbd> finds and replaces. The toggles are <b>Aa</b> match case, <b>ab</b>
+        whole word and <b>.*</b> regular expression. <kbd>↵</kbd> / <kbd>⇧</kbd><kbd>↵</kbd> go to the next / previous match,
+        <kbd>⌥</kbd><kbd>↵</kbd> selects every match, and <kbd>⌘</kbd><kbd>↵</kbd> replaces all.</p>
+      <h3>Across the project</h3>
+      <p><kbd>⇧</kbd><kbd>⌘</kbd><kbd>F</kbd> opens <b>Search</b> in the side pane. It searches as you type.
+        <b>files to include</b> and <b>files to exclude</b> take text or globs such as <code>*.rs, src/**</code>.
+        Open the replace field with the chevron, then replace one match, one file, or everything with
+        <b>Replace All</b>, which asks first. Open files get the change as unsaved edits.</p>
+    </section>
+
+    <!-- ───────────── LSP ───────────── -->
+    <section id="lsp">
+      <h2>Language servers</h2>
+      <p>With a language server you get:</p>
+      <table>
+        <tbody>
+          <tr><td>Diagnostics</td><td>squiggles, scrollbar marks and status-bar counts. Hover for the message. <kbd>F8</kbd> / <kbd>⇧</kbd><kbd>F8</kbd> step through them</td></tr>
+          <tr><td>Completion</td><td>as you type, or <kbd>⌃</kbd><kbd>Space</kbd>, with a details panel</td></tr>
+          <tr><td>Hover</td><td>rest the mouse on a word, or <code>K</code> in vim</td></tr>
+          <tr><td>Go to definition</td><td><kbd>F12</kbd>, <kbd>⌘</kbd>-click or <code>gd</code></td></tr>
+          <tr><td>Code actions</td><td><kbd>⌘</kbd><kbd>.</kbd> or <code>gra</code></td></tr>
+          <tr><td>Rename</td><td><kbd>F2</kbd>, <code>grn</code> or <code>:rename</code>. Changes across files stay unsaved so you can review them</td></tr>
+          <tr><td>Symbols</td><td><code>@</code> in Quick Open</td></tr>
+        </tbody>
+      </table>
+      <p><b>Scry never downloads servers.</b> It uses ones on your <code>PATH</code>, or the servers bundled inside your
+        installed VS Code or Cursor extensions. If a language works in your VS Code, it most likely works in Scry with no
+        setup. To choose or turn off a server, see <a href="#lsp-config">Language server settings</a>.</p>
+    </section>
+
+    <!-- ───────────── Problems ───────────── -->
+    <section id="problems">
+      <h2>Problems</h2>
+      <p><kbd>⇧</kbd><kbd>⌘</kbd><kbd>M</kbd>, or a click on the error counts in the status bar, opens Problems in the bottom panel.
+        It lists every diagnostic in the project, grouped by file, including files that aren't open. Click one to preview it,
+        and double-click or press Enter to go there. Filter by text, or show errors only.</p>
+    </section>
+
+    <!-- ───────────── Markdown ───────────── -->
+    <section id="markdown">
+      <h2>Markdown preview</h2>
+      <p>In a Markdown file, <kbd>⌘</kbd><kbd>K</kbd> <kbd>V</kbd> shows the preview beside the editor and
+        <kbd>⌘</kbd><kbd>⇧</kbd><kbd>V</kbd> shows it in place. Press the same keys again to go back. The preview updates as you type and
+        scrolls with the editor both ways.</p>
+    </section>
+
+    <!-- ───────────── Explorer ───────────── -->
+    <section id="explorer">
+      <h2>Explorer</h2>
+      <p><kbd>⇧</kbd><kbd>⌘</kbd><kbd>E</kbd> shows the file tree of the folder your last terminal is in. Gitignored files are dimmed,
+        changed files are coloured by git status, and the tree selects the file you're editing. A single click previews
+        and a double-click keeps.</p>
+      <table>
+        <thead><tr><th>Action</th><th>Key</th></tr></thead>
+        <tbody>
+          <tr><td>New File / New Folder</td><td><kbd>A</kbd> / <kbd>⇧</kbd><kbd>A</kbd></td></tr>
+          <tr><td>Open to the Side</td><td><kbd>V</kbd></td></tr>
+          <tr><td>Rename</td><td><kbd>R</kbd></td></tr>
+          <tr><td>Cut / Copy / Paste</td><td><kbd>X</kbd> / <kbd>Y</kbd> / <kbd>⌘</kbd><kbd>V</kbd></td></tr>
+          <tr><td>Delete (to the Trash)</td><td><kbd>⌘</kbd><kbd>⌫</kbd></td></tr>
+          <tr><td>Copy Path / Relative Path</td><td><kbd>⌥</kbd><kbd>⌘</kbd><kbd>C</kbd> / <kbd>⌥</kbd><kbd>⇧</kbd><kbd>⌘</kbd><kbd>R</kbd></td></tr>
+          <tr><td>Reveal in Finder</td><td><kbd>⌥</kbd><kbd>⌘</kbd><kbd>R</kbd></td></tr>
+        </tbody>
+      </table>
+      <p>Drag files onto a folder to move them (Scry asks first), or drag them in from Finder to copy them in. This works
+        for remote projects too.</p>
+    </section>
+
+    <!-- ───────────── SCM ───────────── -->
+    <section id="scm">
+      <h2>Source Control</h2>
+      <p><kbd>⌃</kbd><kbd>⇧</kbd><kbd>G</kbd> shows the repository you're in, grouped as <b>Staged Changes</b>, <b>Changes</b> and
+        <b>Merge Changes</b>, with the status letters <b>M</b>odified, <b>A</b>dded, <b>D</b>eleted, <b>R</b>enamed, <b>U</b>ntracked and <b>C</b>onflict.
+        It updates live, and rows that just changed flash.</p>
+      <ul>
+        <li><b>List or tree:</b> the toggle in the title row.</li>
+        <li><b>Filter</b> (<kbd>/</kbd>): plain text, or globs like <code>*.rs</code> and <code>src/**/mod.rs</code>.</li>
+        <li><b>Stage / unstage</b> with the row's <b>+</b> / <b>−</b> buttons or <kbd>Space</kbd>. The buttons also work on groups and folders.</li>
+        <li><b>Discard</b> with the row's button or <kbd>⌘</kbd><kbd>⌫</kbd>. It always asks first, and new files go to the <b>Trash</b>, never deleted outright.</li>
+        <li><b>Commit</b> with <kbd>⌘</kbd><kbd>↵</kbd>. The arrow beside the button offers <b>Commit (Amend)</b> and <b>Commit &amp; Push</b>.
+          With nothing staged, Scry offers to stage everything. Hooks run in the background.</li>
+        <li><b>✨ Generate Commit Message</b> writes a message from the staged diff with <code>claude -p</code>, or your
+          <code>commit_message_command</code>. The diff is sent only when you click it.</li>
+        <li><b>Graph:</b> the commit history with lanes and branch badges. Click a commit to see its files and their diffs.</li>
+      </ul>
+    </section>
+
+    <!-- ───────────── Diffs ───────────── -->
+    <section id="diffs">
+      <h2>Diffs</h2>
+      <ul>
+        <li><b>Side by side</b> (<kbd>⌃</kbd><kbd>⌘</kbd><kbd>1</kbd>) or <b>inline</b> (<kbd>⌃</kbd><kbd>⌘</kbd><kbd>2</kbd>). Clicking the mode in the status bar also switches.</li>
+        <li>Changed words are highlighted inside changed lines, with syntax colours on both sides. Long unchanged stretches fold.</li>
+        <li><kbd>F7</kbd> / <kbd>⇧</kbd><kbd>F7</kbd> jump between changes (<code>]c</code> / <code>[c</code> in vim).</li>
+        <li><kbd>⌘</kbd><kbd>E</kbd>, Enter or a double-click opens the real file at that line, ready to edit.</li>
+      </ul>
+      <table>
+        <thead><tr><th>Group</th><th>Compares</th></tr></thead>
+        <tbody>
+          <tr><td>Staged Changes</td><td>last commit → staged</td></tr>
+          <tr><td>Changes</td><td>staged → working files</td></tr>
+          <tr><td>Merge Changes</td><td>last commit → file with conflict markers</td></tr>
+          <tr><td>A commit in the Graph</td><td>its parent → the commit</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <!-- ───────────── Vim ───────────── -->
+    <section id="vim">
+      <h2>Vim mode</h2>
+      <p>On by default in files, diffs and lists, using Scry's own engine. The mode shows in the status bar. Outside Insert mode
+        files are read-only, so stray keys never type into your code. <kbd>⌘</kbd>, <kbd>⌃</kbd><kbd>⇧</kbd> and <kbd>⌃</kbd><kbd>⌥</kbd> chords
+        always reach Scry.</p>
+      <table>
+        <tbody>
+          <tr><td>Modes</td><td>Normal, Insert, Visual <code>v</code>, Visual Line <code>V</code>, Visual Block <code>⌃v</code></td></tr>
+          <tr><td>Motions</td><td><code>hjkl w b e 0 ^ $ gg G { } f t F T ; , % ⌃d ⌃u ⌃f ⌃b</code>, with counts</td></tr>
+          <tr><td>Search</td><td><code>/ ? n N * #</code> (smart-case)</td></tr>
+          <tr><td>Editing</td><td><code>i a I A o O s S x X r J ~ p P</code>, operators <code>d c y &gt; &lt;</code>, <code>dd cc yy D C Y</code></td></tr>
+          <tr><td>Text objects</td><td><code>iw aw i" a" i' a' i( a( i[ i{ i&lt;</code></td></tr>
+          <tr><td>Undo / repeat</td><td><code>u</code>, <code>⌃r</code>, <code>.</code></td></tr>
+          <tr><td>Registers</td><td><code>"a</code>–<code>"z</code> (<code>"A</code> appends), <code>"+</code> / <code>"*</code> the clipboard. Yanks also go to the clipboard</td></tr>
+          <tr><td>Language servers</td><td><code>gd K grn gra ]d [d</code></td></tr>
+          <tr><td>Diffs</td><td><code>]c [c</code>, folds <code>zo za zc zM zR</code>, <code>⌃w h</code> / <code>⌃w l</code> other side</td></tr>
+          <tr><td>Lists</td><td><code>j k gg G</code>, <code>h l</code> fold, <code>o</code> open, <code>/</code> filter, <code>d</code> discard</td></tr>
+          <tr><td>Ex commands</td><td><code>:w :q :wq :x :e &lt;file&gt; :42 :s/a/b/g :rename :tabnext :tabprev :split :inline</code></td></tr>
+        </tbody>
+      </table>
+      <p>Not yet supported: vim's window keys (<code>⌃w v</code>, <code>⌃w s</code>, moving between panes).</p>
+    </section>
+
+    <!-- ───────────── Detach ───────────── -->
+    <section id="detach">
+      <h2>Detach and restore</h2>
+      <p>Scry has two parts: the window, and a <b>background server</b> that runs your terminals and holds your unsaved edits.</p>
+      <ul>
+        <li><b>Closing the window</b> detaches. Everything keeps running, and reopening Scry brings back every project, tab, terminal screen and unsaved edit.</li>
+        <li><b>Closing a project</b> with running work asks <b>Detach</b> (keep it), <b>Stop</b> (end it) or Cancel.</li>
+        <li><b>Quit Server</b> (Scry menu) or <code>scry --kill-server</code> stops it all.</li>
+        <li>The server stops itself after ten idle minutes once there are no windows, terminals or unsaved edits left.</li>
+      </ul>
+    </section>
+
+    <!-- ───────────── Remote ───────────── -->
+    <section id="remote">
+      <h2>Remote projects</h2>
+      <p>Open a folder on another machine and work on it as if it were local. <b>Typing stays local</b>: only saves,
+        git and language-server replies travel over the network. Tools (agents, language servers) come from the
+        machine the code is on.</p>
+
+      <h3>Over SSH</h3>
+      <pre><code>scry ssh://me@box/~/code/api     <span class="dim"># ~ is your home on box</span>
+scry ssh://box/srv/app           <span class="dim"># user and port from ~/.ssh/config</span></code></pre>
+      <p>SSH must work <b>without a password prompt</b> (a key in your agent or SSH config). The remote can be macOS or
+        Linux x86_64. On first connect Scry uploads its server to <code>~/.scry/bin/</code>: there's nothing to install by hand.</p>
+
+      <h3>Over Tailscale</h3>
+      <p>On the machine you want to reach, install the listener once:</p>
+      <pre><code>scry-server install-service      <span class="dim"># launchd on macOS, systemd user unit on Linux</span>
+scry-server uninstall-service</code></pre>
+      <p>Then open <code>scry tailscale://box/home/me/api</code>. Only the machine owner's own Tailscale user may connect.
+        Add others with <code>[tailscale] allow = [...]</code> on that machine. Tagged devices are never let in.</p>
+
+      <h3>Open Remote…</h3>
+      <p><kbd>⌘</kbd><kbd>⇧</kbd><kbd>O</kbd> lists your servers, their status and recent folders. Type an address to add one,
+        browse a server's folders, and open one. Hover a server to disconnect or stop it.</p>
+
+      <h3>Dropped connections</h3>
+      <p>Scry reconnects by itself, retrying with backoff. Meanwhile the status bar says <b>Reconnecting to ‹host›…</b> and
+        terminals keep their screens. When the link is back, everything picks up where it was.</p>
+    </section>
+
+    <!-- ───────────── Config ───────────── -->
+    <section id="config">
+      <h2>Configuration</h2>
+      <p>Settings live in <code>~/.config/scry/config.toml</code>. Every key is optional. <b>Saving applies the changes at once</b>,
+        and a mistake keeps your current settings and shows the error in the status bar.</p>
+      <pre><code><span class="dim"># ~/.config/scry/config.toml</span>
+vim_mode = true                       <span class="dim"># vim keys in editors, diffs and lists</span>
+soft_wrap = true                      <span class="dim"># wrap long lines</span>
+animations = true                     <span class="dim"># panes and tabs glide</span>
+agent_command = "claude"              <span class="dim"># run in each project's first terminal</span>
+commit_message_command = "claude -p"  <span class="dim"># ✨ Generate Commit Message</span>
+
+ui_font = "SF Pro"                    <span class="dim"># sidebar, tabs, status bar</span>
+code_font = "Menlo"                   <span class="dim"># editor, diffs, terminal</span>
+symbol_font = "Symbols Nerd Font"     <span class="dim"># icons the code font lacks</span>
+code_font_size = 12                   <span class="dim"># 8–32</span>
+terminal_font_size = 12               <span class="dim"># 8–32</span>
+terminal_line_spacing = 1.0           <span class="dim"># 1–2</span>
+font_thicken = false                  <span class="dim"># macOS font smoothing (restart)</span></code></pre>
+
+      <table>
+        <thead><tr><th>Key</th><th>Default</th><th>What it does</th></tr></thead>
+        <tbody>
+          <tr><td><code>vim_mode</code></td><td><code>true</code></td><td>Vim keys everywhere except the terminal</td></tr>
+          <tr><td><code>soft_wrap</code></td><td><code>true</code></td><td>Wraps long lines at the editor's edge</td></tr>
+          <tr><td><code>animations</code></td><td><code>true</code></td><td>Panes and tabs glide. Also off with macOS Reduce Motion</td></tr>
+          <tr><td><code>agent_command</code></td><td>none</td><td>Runs in the first terminal of each new project, then leaves a normal shell</td></tr>
+          <tr><td><code>commit_message_command</code></td><td><code>claude -p</code> if installed</td><td>Gets instructions and the staged diff on stdin, and prints the message</td></tr>
+          <tr><td><code>ui_font</code></td><td>system font</td><td>Side pane, tabs, status bar</td></tr>
+          <tr><td><code>code_font</code></td><td>Menlo</td><td>Editor, diffs, terminal</td></tr>
+          <tr><td><code>symbol_font</code></td><td>Symbols Nerd Font</td><td>Prompt and status-line icons your code font doesn't have (bundled)</td></tr>
+          <tr><td><code>code_font_size</code></td><td><code>12</code></td><td>8–32, decimals allowed</td></tr>
+          <tr><td><code>terminal_font_size</code></td><td><code>12</code></td><td>8–32, decimals allowed</td></tr>
+          <tr><td><code>terminal_line_spacing</code></td><td><code>1</code></td><td>1–2, row height as a multiple of the font's. <code>1.24</code> matches Ghostty's 24%</td></tr>
+          <tr><td><code>font_thicken</code></td><td><code>false</code></td><td>Lets macOS thicken text. Off draws text the way Ghostty does. Needs a restart</td></tr>
+        </tbody>
+      </table>
+      <p>For remote projects, the look (theme, fonts, vim, wrap) comes from your Mac's config. The tools
+        (<code>agent_command</code>, <code>commit_message_command</code>, <code>[lsp.*]</code>, <code>[tailscale]</code>) come from
+        the remote machine's config.</p>
+    </section>
+
+    <!-- ───────────── Themes ───────────── -->
+    <section id="themes">
+      <h2>Themes</h2>
+      <p>Scry ships <b>Scry Dark</b> and <b>Scry Light</b> (VS Code's 2026 themes) and follows the system appearance.
+        <kbd>⌘</kbd><kbd>K</kbd> <kbd>⌘</kbd><kbd>T</kbd> opens the picker: each theme previews live, Enter keeps it and writes it to your config,
+        and Esc goes back.</p>
+      <pre><code>theme = "Scry Dark"       <span class="dim"># one theme always, or:</span>
+
+[theme]                   <span class="dim"># follow light / dark mode</span>
+dark = "Tokyo Night"
+light = "Scry Light"</code></pre>
+      <p><b>Add themes</b> to <code>~/.config/scry/themes/</code>:</p>
+      <ul>
+        <li><b>VS Code themes</b> (<code>.json</code>) work as they are. Copy one from an extension's <code>themes/</code> folder.</li>
+        <li><b>Scry themes</b> (<code>.toml</code>): named colours in <code>[ui]</code>, <code>[syntax]</code>, <code>[terminal]</code>,
+          <code>[diff]</code>, <code>[git]</code>, <code>[diagnostics]</code> and <code>[vim]</code>. Anything you leave out comes from
+          <code>extends</code> or the built-in theme, so a theme can be a few lines.</li>
+      </ul>
+      <pre><code>name = "My Dark"
+appearance = "dark"
+extends = "Scry Dark"
+
+[ui]
+editor = "#101418"
+focus_border = "#5ea1ff"
+
+[syntax]
+keyword = "#c792ea"
+string = "#c3e88d"</code></pre>
+      <p>Saving a theme file applies it at once. For every key, see the built-in
+        <a href="https://github.com/Mofiqul/scry/blob/main/crates/scry-core/themes/scry-dark.toml">scry-dark.toml</a>.</p>
+    </section>
+
+    <!-- ───────────── LSP config ───────────── -->
+    <section id="lsp-config">
+      <h2>Language server settings</h2>
+      <p>Scry looks for servers in your config, then on <code>PATH</code> (plus <code>~/.cargo/bin</code>, <code>~/go/bin</code> and
+        Homebrew), then inside installed VS Code, VS Code Insiders and Cursor extensions.</p>
+      <table>
+        <thead><tr><th>Language</th><th>Server</th></tr></thead>
+        <tbody>
+          <tr><td>Rust</td><td><code>rust-analyzer</code></td></tr>
+          <tr><td>TypeScript / JavaScript</td><td><code>typescript-language-server --stdio</code></td></tr>
+          <tr><td>Python</td><td><code>pyright-langserver --stdio</code>, else <code>pylsp</code></td></tr>
+          <tr><td>Go</td><td><code>gopls</code></td></tr>
+          <tr><td>C</td><td><code>clangd</code></td></tr>
+        </tbody>
+      </table>
+      <pre><code>[lsp.python]
+command = "pylsp"        <span class="dim"># a name on PATH, a path, or a whole command line</span>
+args = []
+
+[lsp.typescript]
+enabled = false          <span class="dim"># turn a language's server off</span></code></pre>
+      <p>Any language Scry highlights can be given a server this way.</p>
+    </section>
+
+    <!-- ───────────── Extensions ───────────── -->
+    <section id="extensions">
+      <h2>Extensions</h2>
+      <p>Extensions are sandboxed WebAssembly components with Scry's own API. They sit idle while you aren't typing. Vim mode
+        is one, built in. All are on unless you turn them off:</p>
+      <pre><code>[extensions]
+vim = false              <span class="dim"># off</span>
+
+[extensions.my-ext]      <span class="dim"># on, with settings</span>
+enabled = true
+level = 2</code></pre>
+      <p>Your own extensions go in <code>~/.config/scry/extensions/&lt;id&gt;/</code>, each an <code>extension.toml</code> plus
+        its <code>.wasm</code>. VS Code extensions themselves don't run, but the language servers they bundle do.</p>
+    </section>
+
+    <!-- ───────────── Shortcuts ───────────── -->
+    <section id="shortcuts">
+      <h2>Keyboard shortcuts</h2>
+      <p>VS Code's defaults, wherever there is one.</p>
+      <div class="kb-grid">
+        <div>
+          <h3>Window and tabs</h3>
+          <table class="kb">
+            <tr><td><kbd>⌘</kbd><kbd>O</kbd></td><td>open a folder</td></tr>
+            <tr><td><kbd>⌘</kbd><kbd>⇧</kbd><kbd>O</kbd></td><td>Open Remote…</td></tr>
+            <tr><td><kbd>⌃</kbd><kbd>Tab</kbd></td><td>next project</td></tr>
+            <tr><td><kbd>⌘</kbd><kbd>T</kbd></td><td>new terminal tab</td></tr>
+            <tr><td><kbd>⌘</kbd><kbd>W</kbd></td><td>close pane</td></tr>
+            <tr><td><kbd>⌘</kbd><kbd>1</kbd>…<kbd>9</kbd></td><td>go to tab</td></tr>
+            <tr><td><kbd>⌘</kbd><kbd>\</kbd></td><td>split right</td></tr>
+            <tr><td><kbd>⌘</kbd><kbd>K</kbd> <kbd>⌘</kbd><kbd>\</kbd></td><td>split down</td></tr>
+            <tr><td><kbd>⌘</kbd><kbd>K</kbd> <kbd>⌘</kbd><kbd>←</kbd></td><td>focus neighbour</td></tr>
+            <tr><td><kbd>⌘</kbd><kbd>⇧</kbd><kbd>↵</kbd></td><td>zoom pane</td></tr>
+            <tr><td><kbd>⌘</kbd><kbd>`</kbd></td><td>to terminal and back</td></tr>
+            <tr><td><kbd>⌘</kbd><kbd>K</kbd> <kbd>⌘</kbd><kbd>T</kbd></td><td>colour theme</td></tr>
+          </table>
+        </div>
+        <div>
+          <h3>Side pane and panels</h3>
+          <table class="kb">
+            <tr><td><kbd>⌘</kbd><kbd>B</kbd></td><td>side pane</td></tr>
+            <tr><td><kbd>⇧</kbd><kbd>⌘</kbd><kbd>E</kbd></td><td>Explorer</td></tr>
+            <tr><td><kbd>⌃</kbd><kbd>⇧</kbd><kbd>G</kbd></td><td>Source Control</td></tr>
+            <tr><td><kbd>⇧</kbd><kbd>⌘</kbd><kbd>F</kbd></td><td>Search</td></tr>
+            <tr><td><kbd>⌘</kbd><kbd>J</kbd></td><td>bottom panel</td></tr>
+            <tr><td><kbd>⇧</kbd><kbd>⌘</kbd><kbd>M</kbd></td><td>Problems</td></tr>
+            <tr><td><kbd>Space</kbd></td><td>stage / unstage</td></tr>
+            <tr><td><kbd>⌘</kbd><kbd>⌫</kbd></td><td>discard</td></tr>
+            <tr><td><kbd>⌘</kbd><kbd>↵</kbd></td><td>commit</td></tr>
+          </table>
+        </div>
+        <div>
+          <h3>Files and code</h3>
+          <table class="kb">
+            <tr><td><kbd>⌘</kbd><kbd>P</kbd></td><td>Quick Open</td></tr>
+            <tr><td><kbd>⌘</kbd><kbd>S</kbd></td><td>save</td></tr>
+            <tr><td><kbd>⌘</kbd><kbd>F</kbd></td><td>find</td></tr>
+            <tr><td><kbd>⌥</kbd><kbd>⌘</kbd><kbd>F</kbd></td><td>find and replace</td></tr>
+            <tr><td><kbd>F12</kbd></td><td>go to definition</td></tr>
+            <tr><td><kbd>F2</kbd></td><td>rename</td></tr>
+            <tr><td><kbd>⌘</kbd><kbd>.</kbd></td><td>code actions</td></tr>
+            <tr><td><kbd>⌃</kbd><kbd>Space</kbd></td><td>completions</td></tr>
+            <tr><td><kbd>F8</kbd></td><td>next problem</td></tr>
+            <tr><td><kbd>⌥</kbd><kbd>⌘</kbd><kbd>C</kbd></td><td>copy location</td></tr>
+            <tr><td><kbd>⌥</kbd><kbd>⌘</kbd><kbd>K</kbd></td><td>add to agent</td></tr>
+            <tr><td><kbd>⌘</kbd><kbd>K</kbd> <kbd>V</kbd></td><td>Markdown preview</td></tr>
+          </table>
+        </div>
+        <div>
+          <h3>Diffs</h3>
+          <table class="kb">
+            <tr><td><kbd>F7</kbd></td><td>next change</td></tr>
+            <tr><td><kbd>⇧</kbd><kbd>F7</kbd></td><td>previous change</td></tr>
+            <tr><td><kbd>⌃</kbd><kbd>⌘</kbd><kbd>1</kbd></td><td>side by side</td></tr>
+            <tr><td><kbd>⌃</kbd><kbd>⌘</kbd><kbd>2</kbd></td><td>inline</td></tr>
+            <tr><td><kbd>⌘</kbd><kbd>E</kbd></td><td>open the file here</td></tr>
+          </table>
+        </div>
+      </div>
+      <p>The complete list, including the Explorer, Search and Problems keys, is in
+        <a href="https://github.com/Mofiqul/scry/blob/main/docs/keyboard-shortcuts.md">keyboard-shortcuts.md</a>.</p>
+    </section>
+
+    <!-- ───────────── Troubleshooting ───────────── -->
+    <section id="troubleshooting">
+      <h2>Troubleshooting</h2>
+      <table>
+        <thead><tr><th>Problem</th><th>Try</th></tr></thead>
+        <tbody>
+          <tr><td>macOS says Scry can't be verified, or is damaged</td><td>Run <code>xattr -dr com.apple.quarantine /Applications/Scry.app</code>, or use <b>Open Anyway</b>. See <a href="#unverified">Opening an unverified app</a></td></tr>
+          <tr><td>The app changed but behaves as before</td><td>Run <code>scry --kill-server</code> so the background server restarts on the new version</td></tr>
+          <tr><td>No language features in a file</td><td>Check the status bar for the server's state. Install the server, or point <code>[lsp.&lt;language&gt;]</code> at it</td></tr>
+          <tr><td>A setting didn't apply</td><td>Look for an error in the status bar after saving. Font sizes must be 8–32 and line spacing 1–2</td></tr>
+          <tr><td>SSH fails at once</td><td>Make <code>ssh box</code> work with no prompt first: <code>ssh-add</code>, or name your key in <code>~/.ssh/config</code></td></tr>
+          <tr><td>Tailscale connection refused</td><td>Use the same Tailscale user as the machine's owner, or add your login to <code>[tailscale] allow</code> there</td></tr>
+          <tr><td>A tool is missing on a remote machine</td><td>Install it there, on the <code>PATH</code> of a login shell</td></tr>
+        </tbody>
+      </table>
+      <p>Still stuck? <a href="https://github.com/Mofiqul/scry/issues">Open an issue</a>.</p>
+    </section>
+
+  </article>
+</main>
+
+<footer class="footer">
+  <div class="frame footer-inner mono">
+    <span class="brand-sm"><img src="assets/icon.png" width="18" height="18" alt="">Scry</span>
+    <span class="dim">macOS · Apple Silicon</span>
+    <a href="docs.html">Docs</a>
+    <a href="https://github.com/Mofiqul/scry">GitHub</a>
+    <a href="https://github.com/Mofiqul/scry/releases">Releases</a>
+  </div>
+</footer>
+
+<script>
+  // Highlight the section in view in the contents (the page works without it).
+  (() => {
+    // On narrow screens the contents start folded.
+    if (matchMedia('(max-width: 1000px)').matches) document.querySelector('.docs-toc details').open = false;
+    const links = new Map([...document.querySelectorAll('.docs-toc a')].map(a => [a.hash.slice(1), a]));
+    const io = new IntersectionObserver(entries => {
+      for (const e of entries) if (e.isIntersecting) {
+        links.forEach(a => a.classList.remove('on'));
+        links.get(e.target.id)?.classList.add('on');
+      }
+    }, { rootMargin: '-80px 0px -70% 0px' });
+    links.forEach((_, id) => { const s = document.getElementById(id); if (s) io.observe(s); });
+  })();
+</script>
+
+</body>
+</html>

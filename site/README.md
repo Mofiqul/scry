@@ -4,7 +4,8 @@ The landing page for Scry. Plain HTML and CSS with one small script (`main.js`, 
 
 ```
 site/
-  index.html   the page
+  index.html   the landing page
+  docs.html    the user documentation (one page, contents on the left)
   style.css    styles (light and dark follow the system)
   main.js      animated vim demo; the page works without it
   assets/      app icon and the Open Graph image
